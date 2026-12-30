@@ -37,7 +37,7 @@ Standing still, the graphics card is the limit. Driving fast, the card waits abo
 1. Get `GoldWolf-win-x64.zip` from [Releases](../../releases) and unpack it into an empty folder on an SSD.
 2. Start `GoldWolf.exe` and pick your game folder.
 3. Press **Prepare shaders** and let it finish. It is done once for each card, driver and engine version. It took 14 minutes on our PC (RX 580, i5-9600K).
-4. Press **Play**. The launcher tells you when a new version is out.
+4. Press **Play**. Keep the launcher open while you play: closing it closes the game. It tells you when a new version is out.
 
 ## Requirements
 
