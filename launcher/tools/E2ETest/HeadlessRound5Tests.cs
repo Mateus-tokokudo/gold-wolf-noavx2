@@ -714,7 +714,9 @@ internal static class HeadlessRound5Tests
             }
             bool hwAllOk =
                 CheckHw("gpu=Radeon RX 570;vram=4;vulkan=1.3;driver=31.0;ram=32;hdd=0;free_gb=26", false, "4 GB cards are not supported yet")
-                && CheckHw("gpu=NVIDIA GeForce RTX 3060;vram=12;vulkan=1.3;driver=31.0;ram=32;hdd=0;free_gb=26", false, "Not tested on this card")
+                && CheckHw("gpu=NVIDIA GeForce RTX 3060;vram=12;vulkan=1.3;driver=31.0;ram=32;hdd=0;free_gb=26", false, "Nvidia cards do not work yet")
+                && CheckHw("gpu=Radeon HD 7850;vram=2;vulkan=1.3;driver=31.0;ram=32;hdd=0;free_gb=26", false, "Too little video memory")
+                && CheckHw("gpu=Radeon RX 5700 XT;vram=8;vulkan=1.3;driver=31.0;ram=32;hdd=0;free_gb=26", false, "Not tested on this card")
                 && CheckHw("gpu=Radeon RX 580;vram=8;vulkan=1.2;driver=31.0;ram=32;hdd=0;free_gb=26", true, "No Vulkan 1.3 driver found")
                 && CheckHw("gpu=Radeon RX 580;vram=8;vulkan=1.3;driver=31.0;ram=32;hdd=1;free_gb=26", false, "hard drive (HDD)")
                 && CheckHw("gpu=Radeon RX 580;vram=8;vulkan=1.3;driver=31.0;ram=8;hdd=0;free_gb=26", false, "Under 16 GB RAM")
@@ -780,7 +782,7 @@ internal static class HeadlessRound5Tests
             bool noBom = !(liveRaw.Length >= 3 && liveRaw[0] == 0xEF && liveRaw[1] == 0xBB && liveRaw[2] == 0xBF);
             string liveStr = Encoding.UTF8.GetString(liveRaw);
             bool foreignPreserved = noBom && liveStr.StartsWith(foreignSeed, StringComparison.Ordinal) && liveStr.Contains("LOOK_AMBIENT_OUTSIDE=0\n");
-            string brokenSeed = "NO_EQUALS\nUPSCALER=0\nRENDER_SCALE=abc\nLOOK_OBJECTS=99999\n";
+            string brokenSeed = "NO_EQUALS\nUPSCALER=99\nRENDER_SCALE=abc\nLOOK_OBJECTS=99999\n";
             File.WriteAllText(paths.LiveFilePath, brokenSeed, new UTF8Encoding(false));
             var brokenRead = LiveSettingsService.Read(paths.LiveFilePath);
             bool brokenOk = brokenRead.Upscaler == 1 && brokenRead.RenderScale == 66 && brokenRead.QualityPreset == QualityPreset.Console

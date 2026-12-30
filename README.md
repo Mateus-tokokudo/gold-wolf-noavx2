@@ -67,9 +67,10 @@ Standing still, the graphics card is the limit. Driving fast, the card waits abo
 - Rooms look flatter than on the console, because ray tracing is off
 - Drops on a wet windscreen look hollow, and islands are missing in the sea's mirror
 - A new resolution or upscaler only counts from the next start of the game
+- PCs with 16 GB of RAM or less can freeze when the memory is full, often in a cutscene. A repair is being tested. Until then: render resolution 50 % and quality Potato in the launcher
 - Frame generation is in the menu, but it is not smooth yet
 
-Found something else? Press **Make a report** in the launcher and attach the zip to an [issue](../../issues), with what you were doing.
+Found something else? Press **Make a report** in the launcher (Settings > Launcher) and attach the zip to an [issue](../../issues), with what you were doing.
 
 ## Why a new engine
 

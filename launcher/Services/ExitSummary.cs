@@ -61,7 +61,7 @@ public static partial class ExitSummary
         [0xC000012D] = "out of memory (commit limit reached)",
         [0xC0000374] = "heap corruption",
         [0xC000001D] = "illegal instruction",
-        [0x887A0005] = "GPU device removed (driver reset)",
+        [0x887A0005] = "GPU device removed (the engine gave up on the card; a driver reset only if event 4101 above is not 0)",
         [0x887A0006] = "GPU device hung",
         [0x887A0007] = "GPU device reset",
         [0x8007000E] = "out of GPU memory",

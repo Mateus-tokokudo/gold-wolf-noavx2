@@ -109,6 +109,7 @@ public static class HardwareCheck
 
         string gpuShort = ShortenGpuName(rawGpuName);
         bool isRx580 = rawGpuName.Contains("RX 580", StringComparison.OrdinalIgnoreCase);
+        bool isNvidia = new[] { "NVIDIA", "GeForce", "Quadro" }.Any(n => rawGpuName.Contains(n, StringComparison.OrdinalIgnoreCase));
 
         if (string.IsNullOrWhiteSpace(gpuShort))
         {
@@ -117,6 +118,22 @@ public static class HardwareCheck
                 "Not detected",
                 CheckLevel.Warn,
                 "Not tested on this card. You can still continue."));
+        }
+        else if (isNvidia)
+        {
+            items.Add(new HardwareItem(
+                "Graphics card",
+                vramGb > 0 ? $"{gpuShort} ({vramGb:0.#} GB)" : gpuShort,
+                CheckLevel.Warn,
+                "Nvidia cards do not work yet: the game stays on the start screen."));
+        }
+        else if (vramGb > 0 && vramGb < 3.0)
+        {
+            items.Add(new HardwareItem(
+                "Graphics card",
+                $"{gpuShort} ({vramGb:0.#} GB)",
+                CheckLevel.Warn,
+                "Too little video memory: the game needs more than 5 GB and will most likely not start."));
         }
         else if (vramGb > 0 && vramGb < 5.0)
         {

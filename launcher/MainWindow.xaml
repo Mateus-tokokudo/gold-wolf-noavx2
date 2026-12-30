@@ -48,12 +48,13 @@
         <Grid>
             <Grid.RowDefinitions>
                 <RowDefinition Height="40"/>
+                <RowDefinition Height="Auto"/>
                 <RowDefinition Height="*"/>
                 <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
 
             <!-- RICH DARK GOLD CUSTOM-DRAWN ATMOSPHERIC BACKDROP (spans main content area) -->
-            <Grid x:Name="AmbientBackdrop" Grid.Row="1" ClipToBounds="True" IsHitTestVisible="False">
+            <Grid x:Name="AmbientBackdrop" Grid.Row="1" Grid.RowSpan="2" ClipToBounds="True" IsHitTestVisible="False">
                 <!-- Base dark obsidian to subtle warm charcoal gradient -->
                 <Rectangle>
                     <Rectangle.Fill>
@@ -189,8 +190,137 @@
                 </StackPanel>
             </Grid>
 
+            <!-- UPDATE BANNER, above every screen (collapsed unless an update is available, downloading, just finished, or failed) -->
+            <Grid x:Name="HomeUpdateBanner" Grid.Row="1" Visibility="Collapsed" Margin="24,12,24,0">
+                <Border x:Name="UpdateBannerBorder"
+                        MaxWidth="732"
+                        Background="#EC17191D"
+                        BorderBrush="#4A3B1C"
+                        BorderThickness="1"
+                        CornerRadius="6"
+                        Padding="16,12">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="4"/>
+                            <ColumnDefinition Width="12"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+
+                        <Border x:Name="UpdateBannerBar"
+                                Grid.Column="0"
+                                Background="{StaticResource GoldMidBrush}"
+                                CornerRadius="2"/>
+
+                        <StackPanel Grid.Column="2" VerticalAlignment="Center" Margin="0,0,16,0">
+                            <TextBlock x:Name="UpdateBannerTitleText"
+                                       Text="Gold Wolf 0.2.0 is out"
+                                       FontSize="13" FontWeight="SemiBold"
+                                       Foreground="{StaticResource TextPrimaryBrush}"
+                                       TextWrapping="Wrap"/>
+                            <TextBlock x:Name="UpdateBannerDetailText"
+                                       Text="You have 0.1.0 · 68.5 MB · Your saves and settings stay"
+                                       FontSize="12"
+                                       Foreground="{StaticResource TextSecondaryBrush}"
+                                       TextWrapping="Wrap"
+                                       Margin="0,4,0,0"/>
+                            <TextBlock x:Name="UpdateBusyReasonText"
+                                       FontSize="12"
+                                       Foreground="{StaticResource StatusWarnBrush}"
+                                       TextWrapping="Wrap"
+                                       Visibility="Collapsed"
+                                       Margin="0,4,0,0"/>
+
+                            <!-- Download progress (shown only while downloading) -->
+                            <StackPanel x:Name="UpdateProgressPanel" Visibility="Collapsed" Margin="0,8,0,0">
+                                <ProgressBar x:Name="UpdateDownloadProgressBar"
+                                             Style="{StaticResource GoldProgressBar}"
+                                             Height="6"
+                                             Minimum="0" Maximum="100"/>
+                                <Grid Margin="0,6,0,0">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock x:Name="UpdateDownloadMetricsText"
+                                               Grid.Column="0"
+                                               FontSize="12"
+                                               Foreground="{StaticResource TextSecondaryBrush}"
+                                               VerticalAlignment="Center"/>
+                                    <Button x:Name="UpdateCancelButton"
+                                            Grid.Column="1"
+                                            Style="{StaticResource SecondaryButton}"
+                                            Height="28" Padding="12,0"
+                                            Content="Cancel"
+                                            Click="UpdateCancelDownload_Click"/>
+                                </Grid>
+                            </StackPanel>
+                        </StackPanel>
+
+                        <!-- Available actions -->
+                        <StackPanel x:Name="UpdateAvailableButtons"
+                                    Grid.Column="3"
+                                    Orientation="Horizontal"
+                                    VerticalAlignment="Center">
+                            <Button x:Name="UpdateWhatsNewButton"
+                                    Style="{StaticResource GhostButton}"
+                                    Content="What's new"
+                                    Click="UpdateWhatsNew_Click"/>
+                            <Button x:Name="UpdateLaterButton"
+                                    Style="{StaticResource GhostButton}"
+                                    Margin="4,0,0,0"
+                                    Content="Later"
+                                    Click="UpdateLater_Click"/>
+                            <Button x:Name="UpdateSkipButton"
+                                    Style="{StaticResource GhostButton}"
+                                    Margin="4,0,8,0"
+                                    Content="Skip this version"
+                                    Click="UpdateSkip_Click"/>
+                            <Button x:Name="UpdateNowButton"
+                                    Style="{StaticResource SecondaryButton}"
+                                    Height="32" Padding="14,0"
+                                    BorderBrush="{StaticResource GoldMidBrush}"
+                                    Content="Update"
+                                    Click="UpdateNow_Click"/>
+                        </StackPanel>
+
+                        <!-- Error actions -->
+                        <StackPanel x:Name="UpdateErrorButtons"
+                                    Grid.Column="3"
+                                    Orientation="Horizontal"
+                                    VerticalAlignment="Center"
+                                    Visibility="Collapsed">
+                            <Button x:Name="UpdateErrorReleaseButton"
+                                    Style="{StaticResource GhostButton}"
+                                    Content="Open release page"
+                                    Click="UpdateWhatsNew_Click"/>
+                            <Button x:Name="UpdateErrorRetryButton"
+                                    Style="{StaticResource SecondaryButton}"
+                                    Height="30" Padding="12,0"
+                                    Margin="8,0,0,0"
+                                    Content="Try again"
+                                    Click="UpdateErrorRetry_Click"/>
+                            <Button x:Name="UpdateErrorCloseButton"
+                                    Style="{StaticResource GhostButton}"
+                                    Margin="4,0,0,0"
+                                    Content="Close"
+                                    Click="UpdateDismiss_Click"/>
+                        </StackPanel>
+
+                        <!-- Updated confirmation dismiss -->
+                        <Button x:Name="UpdateDoneDismissButton"
+                                Grid.Column="3"
+                                Style="{StaticResource GhostButton}"
+                                VerticalAlignment="Center"
+                                Visibility="Collapsed"
+                                Content="Close"
+                                Click="UpdateDismiss_Click"/>
+                    </Grid>
+                </Border>
+            </Grid>
+
             <!-- SCREEN 1: FIRST START (fits completely without scrolling at default 780x544) -->
-            <Grid x:Name="FirstStartView" Grid.Row="1" Visibility="Collapsed">
+            <Grid x:Name="FirstStartView" Grid.Row="2" Visibility="Collapsed">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="*"/>
                     <RowDefinition Height="Auto"/>
@@ -321,7 +451,7 @@
 
             <!-- SCREEN 2: PREPARE SHADERS (centered centerpiece matching Home) -->
             <ScrollViewer x:Name="PrepareView"
-                          Grid.Row="1"
+                          Grid.Row="2"
                           Visibility="Collapsed"
                           VerticalScrollBarVisibility="Auto"
                           HorizontalScrollBarVisibility="Disabled">
@@ -446,143 +576,9 @@
                 </Grid>
             </ScrollViewer>
 
-            <!-- SCREEN 3: HOME (update banner above hero, NEVER over Play; large wolf, big centered Play, one short status line below) -->
-            <Grid x:Name="HomeView" Grid.Row="1" Visibility="Visible">
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="*"/>
-                </Grid.RowDefinitions>
-
-                <!-- UPDATE BANNER (collapsed unless an update is available, downloading, just finished, or failed) -->
-                <Grid x:Name="HomeUpdateBanner" Grid.Row="0" Visibility="Collapsed" Margin="24,12,24,0">
-                    <Border x:Name="UpdateBannerBorder"
-                            MaxWidth="732"
-                            Background="#EC17191D"
-                            BorderBrush="#4A3B1C"
-                            BorderThickness="1"
-                            CornerRadius="6"
-                            Padding="16,12">
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="4"/>
-                                <ColumnDefinition Width="12"/>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
-
-                            <Border x:Name="UpdateBannerBar"
-                                    Grid.Column="0"
-                                    Background="{StaticResource GoldMidBrush}"
-                                    CornerRadius="2"/>
-
-                            <StackPanel Grid.Column="2" VerticalAlignment="Center" Margin="0,0,16,0">
-                                <TextBlock x:Name="UpdateBannerTitleText"
-                                           Text="Gold Wolf 0.2.0 is out"
-                                           FontSize="13" FontWeight="SemiBold"
-                                           Foreground="{StaticResource TextPrimaryBrush}"
-                                           TextWrapping="Wrap"/>
-                                <TextBlock x:Name="UpdateBannerDetailText"
-                                           Text="You have 0.1.0 · 68.5 MB · Your saves and settings stay"
-                                           FontSize="12"
-                                           Foreground="{StaticResource TextSecondaryBrush}"
-                                           TextWrapping="Wrap"
-                                           Margin="0,4,0,0"/>
-                                <TextBlock x:Name="UpdateBusyReasonText"
-                                           FontSize="12"
-                                           Foreground="{StaticResource StatusWarnBrush}"
-                                           TextWrapping="Wrap"
-                                           Visibility="Collapsed"
-                                           Margin="0,4,0,0"/>
-
-                                <!-- Download progress (shown only while downloading) -->
-                                <StackPanel x:Name="UpdateProgressPanel" Visibility="Collapsed" Margin="0,8,0,0">
-                                    <ProgressBar x:Name="UpdateDownloadProgressBar"
-                                                 Style="{StaticResource GoldProgressBar}"
-                                                 Height="6"
-                                                 Minimum="0" Maximum="100"/>
-                                    <Grid Margin="0,6,0,0">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                        </Grid.ColumnDefinitions>
-                                        <TextBlock x:Name="UpdateDownloadMetricsText"
-                                                   Grid.Column="0"
-                                                   FontSize="12"
-                                                   Foreground="{StaticResource TextSecondaryBrush}"
-                                                   VerticalAlignment="Center"/>
-                                        <Button x:Name="UpdateCancelButton"
-                                                Grid.Column="1"
-                                                Style="{StaticResource SecondaryButton}"
-                                                Height="28" Padding="12,0"
-                                                Content="Cancel"
-                                                Click="UpdateCancelDownload_Click"/>
-                                    </Grid>
-                                </StackPanel>
-                            </StackPanel>
-
-                            <!-- Available actions -->
-                            <StackPanel x:Name="UpdateAvailableButtons"
-                                        Grid.Column="3"
-                                        Orientation="Horizontal"
-                                        VerticalAlignment="Center">
-                                <Button x:Name="UpdateWhatsNewButton"
-                                        Style="{StaticResource GhostButton}"
-                                        Content="What's new"
-                                        Click="UpdateWhatsNew_Click"/>
-                                <Button x:Name="UpdateLaterButton"
-                                        Style="{StaticResource GhostButton}"
-                                        Margin="4,0,0,0"
-                                        Content="Later"
-                                        Click="UpdateLater_Click"/>
-                                <Button x:Name="UpdateSkipButton"
-                                        Style="{StaticResource GhostButton}"
-                                        Margin="4,0,8,0"
-                                        Content="Skip this version"
-                                        Click="UpdateSkip_Click"/>
-                                <Button x:Name="UpdateNowButton"
-                                        Style="{StaticResource SecondaryButton}"
-                                        Height="32" Padding="14,0"
-                                        BorderBrush="{StaticResource GoldMidBrush}"
-                                        Content="Update"
-                                        Click="UpdateNow_Click"/>
-                            </StackPanel>
-
-                            <!-- Error actions -->
-                            <StackPanel x:Name="UpdateErrorButtons"
-                                        Grid.Column="3"
-                                        Orientation="Horizontal"
-                                        VerticalAlignment="Center"
-                                        Visibility="Collapsed">
-                                <Button x:Name="UpdateErrorReleaseButton"
-                                        Style="{StaticResource GhostButton}"
-                                        Content="Open release page"
-                                        Click="UpdateWhatsNew_Click"/>
-                                <Button x:Name="UpdateErrorRetryButton"
-                                        Style="{StaticResource SecondaryButton}"
-                                        Height="30" Padding="12,0"
-                                        Margin="8,0,0,0"
-                                        Content="Try again"
-                                        Click="UpdateErrorRetry_Click"/>
-                                <Button x:Name="UpdateErrorCloseButton"
-                                        Style="{StaticResource GhostButton}"
-                                        Margin="4,0,0,0"
-                                        Content="Close"
-                                        Click="UpdateDismiss_Click"/>
-                            </StackPanel>
-
-                            <!-- Updated confirmation dismiss -->
-                            <Button x:Name="UpdateDoneDismissButton"
-                                    Grid.Column="3"
-                                    Style="{StaticResource GhostButton}"
-                                    VerticalAlignment="Center"
-                                    Visibility="Collapsed"
-                                    Content="Close"
-                                    Click="UpdateDismiss_Click"/>
-                        </Grid>
-                    </Border>
-                </Grid>
-
-                <ScrollViewer Grid.Row="1"
+            <!-- SCREEN 3: HOME (large wolf, big centered Play, one short status line below) -->
+            <Grid x:Name="HomeView" Grid.Row="2" Visibility="Visible">
+                <ScrollViewer
                               VerticalScrollBarVisibility="Auto"
                               HorizontalScrollBarVisibility="Disabled">
                     <Grid VerticalAlignment="Center" Margin="32,16">
@@ -701,7 +697,7 @@
 
             <!-- SCREEN 4: SETTINGS (Game tab shown first, Launcher tab second; reachable from every screen) -->
             <ScrollViewer x:Name="SettingsView"
-                          Grid.Row="1"
+                          Grid.Row="2"
                           Visibility="Collapsed"
                           VerticalScrollBarVisibility="Auto"
                           HorizontalScrollBarVisibility="Disabled">
@@ -754,7 +750,7 @@
                                     <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
                                         <TextBlock Text="Upscaler" FontSize="13" FontWeight="SemiBold"
                                                    Foreground="{StaticResource TextPrimaryBrush}"/>
-                                        <TextBlock Text="What scales the picture up. Restart the game after a change for full speed."
+                                        <TextBlock Text="If the game does not start with FSR, try the game's own (people glow red)."
                                                    FontSize="12" Foreground="{StaticResource TextSecondaryBrush}"
                                                    TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
                                     </StackPanel>
@@ -1000,11 +996,20 @@
                                                    FontSize="12"
                                                    Foreground="{StaticResource TextSecondaryBrush}"
                                                    Margin="0,4,0,0"/>
+                                        <TextBlock x:Name="SettingsReportResultText"
+                                                   FontSize="12" TextWrapping="Wrap"
+                                                   Margin="0,4,0,0" Visibility="Collapsed"/>
                                     </StackPanel>
                                     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Button x:Name="SettingsMakeReportButton"
+                                                Style="{StaticResource SecondaryButton}"
+                                                Height="32"
+                                                Content="Make a report"
+                                                Click="SettingsMakeReport_Click"/>
                                         <Button x:Name="SettingsOpenLogsButton"
                                                 Style="{StaticResource SecondaryButton}"
                                                 Height="32"
+                                                Margin="8,0,0,0"
                                                 Content="Open logs"
                                                 Click="OpenLogs_Click"/>
                                         <Button x:Name="SettingsOpenSavesButton"
@@ -1073,7 +1078,7 @@
 
             <!-- SCREEN 5: AFTER THE GAME (CRASH, centered matching Home) -->
             <ScrollViewer x:Name="CrashView"
-                          Grid.Row="1"
+                          Grid.Row="2"
                           Visibility="Collapsed"
                           VerticalScrollBarVisibility="Auto"
                           HorizontalScrollBarVisibility="Disabled">
@@ -1149,7 +1154,7 @@
             </ScrollViewer>
 
             <!-- FOOTER -->
-            <Border Grid.Row="2"
+            <Border Grid.Row="3"
                     Background="{StaticResource BgCanvasBrush}"
                     BorderBrush="{StaticResource BorderLineBrush}"
                     BorderThickness="0,1,0,0"

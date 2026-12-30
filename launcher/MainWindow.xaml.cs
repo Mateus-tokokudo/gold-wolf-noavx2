@@ -436,8 +436,8 @@ public partial class MainWindow : Window
         try
         {
             PopulateCombo(GameUpscalerCombo,
-                [(1, Loc.T("FSR 3.1"))],
-                live.Upscaler);
+                [(0, Loc.T("Game's own")), (1, Loc.T("FSR 3.1"))],
+                _settings.TitleUpscaler ? 0 : 1);
 
             PopulateCombo(GameRenderScaleCombo,
                 [
@@ -998,6 +998,7 @@ public partial class MainWindow : Window
         PreparePauseButton.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
         PrepareResumeButton.Visibility = running ? Visibility.Collapsed : Visibility.Visible;
         PrepareCancelButton.IsEnabled = true;
+        RefreshUpdateBannerBusyState();
     }
 
     private void MarkPrepareCompleted(EngineProfile profile)
@@ -1049,7 +1050,7 @@ public partial class MainWindow : Window
             var profile = _profileResult.Profile!;
             var args = profile.ExpandArguments(profile.Play, _paths, _settings.GameFolder);
             var env = profile.BuildEnvironment(_paths, _settings.GameFolder, _hardware.Under24GbRam);
-            var live = LiveSettingsService.Read(_paths.LiveFilePath);
+            var live = LiveSettingsService.Read(_paths.LiveFilePath) with { Upscaler = _settings.TitleUpscaler ? 0 : 1 };
             if (LiveSettingsService.NeedsRenderRoom(live.RenderScale))
             {
                 env["VICTORY_RENDER_ROOM"] = "1";
@@ -1411,6 +1412,8 @@ public partial class MainWindow : Window
             return;
         }
 
+        _settings.TitleUpscaler = val == 0;
+        _settings.Save(_paths.SettingsPath);
         LiveSettingsService.WriteSingle(_paths.LiveFilePath, LiveSettingsService.KeyUpscaler, val);
     }
 
@@ -1481,6 +1484,7 @@ public partial class MainWindow : Window
         LiveSettingsService.WriteAllDefaults(_paths.LiveFilePath);
         _settings.HudMode = "off";
         _settings.TrainerEnabled = false;
+        _settings.TitleUpscaler = false;
         _settings.Save(_paths.SettingsPath);
         LoadGameSettingsIntoUi();
     }
@@ -1508,25 +1512,24 @@ public partial class MainWindow : Window
     private void MakeReport_Click(object sender, RoutedEventArgs e)
     {
         CrashMakeReportButton.IsEnabled = false;
+        CrashReportDivider.Visibility = Visibility.Visible;
+        CrashMakeReportButton.IsEnabled = !MakeReport(CrashReportResultText);
+    }
+
+    /// <summary>For what is no crash: a wrong picture, a start that hangs.</summary>
+    private void SettingsMakeReport_Click(object sender, RoutedEventArgs e) => MakeReport(SettingsReportResultText);
+
+    private bool MakeReport(TextBlock said)
+    {
         string engineVer = _profileResult.Profile?.Version ?? string.Empty;
         var result = ReportZipService.CreateReport(_paths, _hardware, _launcherVersion, engineVer, _lastCrashReport);
-
-        CrashReportDivider.Visibility = Visibility.Visible;
-        CrashReportResultText.Visibility = Visibility.Visible;
-        if (result.Ok && result.ZipPath is not null)
-        {
-            CrashReportResultText.Foreground = (Brush)FindResource("StatusOkBrush");
-            CrashReportResultText.Text = string.Format(
-                CultureInfo.InvariantCulture,
-                Loc.T("Report saved to desktop: {0}"),
-                Path.GetFileName(result.ZipPath));
-        }
-        else
-        {
-            CrashReportResultText.Foreground = (Brush)FindResource("StatusErrBrush");
-            CrashReportResultText.Text = result.Error ?? Loc.T("Could not create report.");
-            CrashMakeReportButton.IsEnabled = true;
-        }
+        bool ok = result.Ok && result.ZipPath is not null;
+        said.Visibility = Visibility.Visible;
+        said.Foreground = (Brush)FindResource(ok ? "StatusOkBrush" : "StatusErrBrush");
+        said.Text = ok
+            ? string.Format(CultureInfo.InvariantCulture, Loc.T("Report saved to desktop: {0}"), Path.GetFileName(result.ZipPath))
+            : result.Error ?? Loc.T("Could not create report.");
+        return ok;
     }
 
     private void Minimize_Click(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
