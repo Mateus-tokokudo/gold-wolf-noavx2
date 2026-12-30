@@ -1,0 +1,10 @@
+# Credits
+
+- **VIctory** (https://github.com/Marvisak/VIctory) by Marvisak and contributors, and its community forks: the loader, HLE, and shader front end this runtime builds on.
+- **OldWolf Special runtime**: bymsec and the Old Wolf dev-chat.
+- **libdeflate** (https://github.com/ebiggers/libdeflate, version 1.26, Eric Biggers, **MIT**): `crates/victory-hle/src/modules/inflate.rs` is its decoder written again in Rust; the notice is in that file.
+- **Mandy** (https://github.com/MandyFR/mandy, commit `138bd8c`, author: Mandy `<mandy@noreply.getmandy.ch>` and contributors, **GPL-3.0-or-later**):
+  - Title-side event-driven mip streaming function replacements (`crates/oldwolf/src/title/mips.rs`, `crates/oldwolf/src/title/mips/pool_count.rs`), ported from `apps/leonida/src/mips.rs` and `apps/leonida/src/mips/pool_count.rs`.
+  - Per-build mip hook address/hash tables (`crates/victory-game/src/mips.rs`), ported from `crates/leonida-game/src/mips.rs` and `crates/leonida-game/src/hooks.rs`.
+  - Code-hash verification and function replacement/stub hooks (`crates/victory-core/src/title_code.rs`, `crates/victory-loader/src/detour.rs`), ported from `crates/leonida-core/src/title_code.rs` and `crates/leonida-loader/src/detour.rs`.
+  - Handle/change/buffer/kept-texture state machine and DirectStorage destination/landed protocol (`crates/oldwolf/src/direct/mip_events.rs`, `crates/victory-hle/src/mip_events.rs`), adapted from `crates/leonida-gpu/src/mips.rs`, `crates/leonida-gpu/src/texevents.rs`, and `crates/leonida-hle/src/modules/dstorage.rs` for Oldwolf's Vulkan backend.

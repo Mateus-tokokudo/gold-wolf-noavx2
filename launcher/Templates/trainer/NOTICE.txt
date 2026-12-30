@@ -1,0 +1,29 @@
+TRAINER THIRD-PARTY NOTICES AND CREDITS
+=======================================
+
+This folder contains the local ScriptHook VI trainer profile (F4 in game):
+  shvi\shvi_core.dll
+  shvi\plugins\trainer.asi
+  shvi\natives\1794606036.json
+  shvi\trainer_vehicle_catalog.txt
+
+No game files, assets, or copyrighted title data are included.
+
+1. ScriptHook VI (core + sample trainer)
+   Author / Source: modpapi/scripthook-vi
+   https://github.com/modpapi/scripthook-vi
+   Pinned commit: 57b1946d1a72ef055766ac76f2145151ee53feb6
+
+2. VIctoryTrainer (hosted adapter + trainer vehicle/catalog edits)
+   Author / Source: Keel62155/VIctoryTrainer
+   https://github.com/Keel62155/VIctoryTrainer
+   License: GNU General Public License v3.0 or later (GPL-3.0-or-later).
+   Full GPL-3.0 text is included in the LICENSE.txt file in this folder.
+
+3. GTA VI NativeDB (shvi\natives\1794606036.json)
+   GTA VI NativeDB from ScriptHook VI (https://github.com/modpapi/scripthook-vi),
+   licensed under Creative Commons Attribution 4.0 International (CC BY 4.0):
+   https://creativecommons.org/licenses/by/4.0/
+   Included as an unmodified copy of nativedb/db/1794606036/native_table_full.json
+   (confidence values retained). The CC BY 4.0 license covers only the NativeDB
+   data and grants nothing over GTA VI or other third-party material or trademarks.

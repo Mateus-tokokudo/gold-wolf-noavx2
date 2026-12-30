@@ -1,0 +1,141 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="1069" viewBox="0 0 880 1069" role="img" aria-label="Gold Wolf progress" font-family="Segoe UI Variable, Segoe UI, -apple-system, Helvetica, Arial, sans-serif">
+  <defs>
+    <linearGradient id="gold" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#F3D58A"/>
+      <stop offset="0.55" stop-color="#D4A84B"/>
+      <stop offset="1" stop-color="#A97C2C"/>
+    </linearGradient>
+    <linearGradient id="goldbar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#B8893A"/>
+      <stop offset="1" stop-color="#E7C46E"/>
+    </linearGradient>
+    <pattern id="stripe" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="3" height="6" fill="#D4A84B" fill-opacity="0.55"/>
+    </pattern>
+    <style>
+      .t1{font-size:22px;font-weight:600;fill:#ECEEF2}
+      .sub{font-size:13px;fill:#9BA3B0}
+      .h{font-size:13px;font-weight:600;fill:#ECEEF2}
+      .row{font-size:13px;fill:#ECEEF2}
+      .todo{font-size:13px;fill:#9BA3B0}
+      .st{font-size:12px;fill:#676F7D}
+      .stg{font-size:12px;fill:#D4A84B}
+      .mono{font-family:Cascadia Mono, Consolas, Menlo, monospace;font-size:12px;fill:#9BA3B0}
+      .pct{font-family:Cascadia Mono, Consolas, Menlo, monospace;font-size:13px;font-weight:600;fill:#ECEEF2}
+      .foot{font-size:12px;fill:#676F7D}
+    </style>
+  </defs>
+
+  <!-- window -->
+  <rect x="0.5" y="0.5" width="879" height="1068" rx="8" fill="#111214" stroke="#262A32"/>
+  <path d="M8.5 0.5 H871.5 A8 8 0 0 1 879.5 8.5 V128 H0.5 V8.5 A8 8 0 0 1 8.5 0.5 Z" fill="#17191D"/>
+  <line x1="0" y1="128.5" x2="880" y2="128.5" stroke="#262A32"/>
+
+  <!-- header -->
+  <text x="32" y="54" class="t1">Gold <tspan fill="url(#gold)">Wolf</tspan></text>
+  <text x="32" y="77" class="sub">Native Vulkan runtime for the RX 580. Old GPUs still hunt.</text>
+  <circle cx="37" cy="101" r="4" fill="#3D9970"/>
+  <text x="49" y="105" class="row">Xbox Series S settings, ray tracing off: a crowded city with 10,000 draws at 18 fps, 13 fps driving fast</text>
+  <rect x="716.5" y="38.5" width="131" height="28" rx="4" fill="#221C10" stroke="#5A4520"/>
+  <text x="782" y="57" class="stg" text-anchor="middle" font-weight="600">7 / 12 milestones</text>
+  <text x="848" y="105" class="mono" text-anchor="end">2026-12-30</text>
+
+  <!-- milestones card -->
+  <rect x="24.5" y="152.5" width="831" height="255" rx="6" fill="#17191D" stroke="#262A32"/>
+  <text x="48" y="182" class="h">Milestones</text>
+  <text x="832" y="182" class="st" text-anchor="end">done · in progress · next</text>
+  <line x1="40" y1="196.5" x2="840" y2="196.5" stroke="#262A32"/>
+  <line x1="440.5" y1="208" x2="440.5" y2="396" stroke="#262A32"/>
+
+  <g>
+    <circle cx="52" cy="216" r="4" fill="#3D9970"/><text x="66" y="220" class="row">Boot</text><text x="424" y="220" class="st" text-anchor="end">done</text>
+    <line x1="48" y1="232.5" x2="424" y2="232.5" stroke="#1F2228"/>
+    <circle cx="52" cy="248" r="4" fill="#3D9970"/><text x="66" y="252" class="row">Menus</text><text x="424" y="252" class="st" text-anchor="end">done, 30 fps</text>
+    <line x1="48" y1="264.5" x2="424" y2="264.5" stroke="#1F2228"/>
+    <circle cx="52" cy="280" r="4" fill="#3D9970"/><text x="66" y="284" class="row">World loads</text><text x="424" y="284" class="st" text-anchor="end">Jason save, player control</text>
+    <line x1="48" y1="296.5" x2="424" y2="296.5" stroke="#1F2228"/>
+    <circle cx="52" cy="312" r="4" fill="#3D9970"/><text x="66" y="316" class="row">Texture memory</text><text x="424" y="316" class="st" text-anchor="end">done, 0M VRAM spill on RX 580</text>
+    <line x1="48" y1="328.5" x2="424" y2="328.5" stroke="#1F2228"/>
+    <circle cx="52" cy="344" r="4" fill="#3D9970"/><text x="66" y="348" class="row">Compute</text><text x="424" y="348" class="st" text-anchor="end">done, demand PSO (0s startup)</text>
+    <line x1="48" y1="360.5" x2="424" y2="360.5" stroke="#1F2228"/>
+    <circle cx="52" cy="376" r="4" fill="#3D9970"/><text x="66" y="380" class="row">Trees and plants</text><text x="424" y="380" class="st" text-anchor="end">done, near and far</text>
+  </g>
+  <g>
+    <circle cx="468" cy="216" r="4" fill="#D4A84B"/><text x="482" y="220" class="row">Graphics pipelines</text><text x="832" y="220" class="stg" text-anchor="end">not-native 26,837 → 1,551, 0 offline</text>
+    <line x1="464" y1="232.5" x2="832" y2="232.5" stroke="#1F2228"/>
+    <circle cx="468" cy="248" r="4" fill="#D4A84B"/><text x="482" y="252" class="row">Mesh path</text><text x="832" y="252" class="stg" text-anchor="end">8,613 / 8,765 as vertex shaders</text>
+    <line x1="464" y1="264.5" x2="832" y2="264.5" stroke="#1F2228"/>
+    <circle cx="468" cy="280" r="4" fill="#3D9970"/><text x="482" y="284" class="row">First 3D world frame</text><text x="832" y="284" class="st" text-anchor="end">done, lit sky &amp; world on RX 580</text>
+    <line x1="464" y1="296.5" x2="832" y2="296.5" stroke="#1F2228"/>
+    <circle cx="468" cy="312" r="3.5" fill="none" stroke="#4A515E"/><text x="482" y="316" class="todo">30 fps cap off</text><text x="832" y="316" class="st" text-anchor="end">switch built</text>
+    <line x1="464" y1="328.5" x2="832" y2="328.5" stroke="#1F2228"/>
+    <circle cx="468" cy="344" r="4" fill="#D4A84B"/><text x="482" y="348" class="row">RAM + pagefile under 16 GB</text><text x="832" y="348" class="stg" text-anchor="end">15 to 17.6 GB, open</text>
+    <line x1="464" y1="360.5" x2="832" y2="360.5" stroke="#1F2228"/>
+    <circle cx="468" cy="376" r="4" fill="#D4A84B"/><text x="482" y="380" class="row">Console picture, RT off</text><text x="832" y="380" class="stg" text-anchor="end">package seen in the game, dust and sea open</text>
+  </g>
+
+  <!-- speed card -->
+  <g transform="translate(0 32)">
+  <rect x="24.5" y="399.5" width="831" height="215" rx="6" fill="#17191D" stroke="#262A32"/>
+  <text x="48" y="429" class="h">Frame time</text>
+  <text x="832" y="429" class="st" text-anchor="end">RX 580, 1080p output, median ms per frame · shorter is better</text>
+  <line x1="40" y1="443.5" x2="840" y2="443.5" stroke="#262A32"/>
+  <text x="48" y="470" class="row">22 Dec</text><text x="104" y="470" class="st">crowded city, old core, low settings</text>
+  <rect x="336" y="462" width="304" height="8" rx="2" fill="#1F2228"/><rect x="336" y="462" width="304" height="8" rx="2" fill="#4A515E"/>
+  <text x="740" y="470" class="pct" text-anchor="end">698 ms</text><text x="832" y="470" class="mono" text-anchor="end">1.4 fps</text>
+  <line x1="48" y1="482.5" x2="832" y2="482.5" stroke="#1F2228"/>
+  <text x="48" y="502" class="row">23 Dec</text><text x="104" y="502" class="st">crowded city, console settings</text>
+  <rect x="336" y="494" width="304" height="8" rx="2" fill="#1F2228"/><rect x="336" y="494" width="52" height="8" rx="2" fill="url(#goldbar)"/>
+  <text x="740" y="502" class="pct" text-anchor="end">120 ms</text><text x="832" y="502" class="mono" text-anchor="end">8.4 fps</text>
+  <line x1="48" y1="514.5" x2="832" y2="514.5" stroke="#1F2228"/>
+  <text x="48" y="534" class="row">29 Dec</text><text x="104" y="534" class="st">crowded city, driving fast</text>
+  <rect x="336" y="526" width="304" height="8" rx="2" fill="#1F2228"/><rect x="336" y="526" width="34" height="8" rx="2" fill="url(#goldbar)"/>
+  <text x="740" y="534" class="pct" text-anchor="end">79 ms</text><text x="832" y="534" class="mono" text-anchor="end">12.7 fps</text>
+  <line x1="48" y1="546.5" x2="832" y2="546.5" stroke="#1F2228"/>
+  <text x="48" y="566" class="row">29 Dec</text><text x="104" y="566" class="st">crowded city, standing still</text>
+  <rect x="336" y="558" width="304" height="8" rx="2" fill="#1F2228"/><rect x="336" y="558" width="24" height="8" rx="2" fill="url(#goldbar)"/>
+  <text x="740" y="566" class="pct" text-anchor="end">56 ms</text><text x="832" y="566" class="mono" text-anchor="end">17.9 fps</text>
+  <line x1="48" y1="578.5" x2="832" y2="578.5" stroke="#1F2228"/>
+  <text x="48" y="598" class="row">Goal</text><text x="104" y="598" class="st">locked 30 fps</text>
+  <rect x="336" y="590" width="304" height="8" rx="2" fill="#1F2228"/><rect x="336" y="590" width="14" height="8" rx="2" fill="#3D9970"/>
+  <text x="740" y="598" class="pct" text-anchor="end">33 ms</text><text x="832" y="598" class="mono" text-anchor="end">30 fps</text>
+  </g>
+
+  <g transform="translate(0 271)">
+  <!-- coverage card -->
+  <rect x="24.5" y="399.5" width="831" height="329" rx="6" fill="#17191D" stroke="#262A32"/>
+  <text x="48" y="429" class="h">Shader translator coverage</text>
+  <text x="832" y="429" class="st" text-anchor="end">programs that translate to native SPIR-V</text>
+  <line x1="40" y1="443.5" x2="840" y2="443.5" stroke="#262A32"/>
+
+  <!-- bar track x 560..832 (272 px) -->
+  <text x="48" y="470" class="row">Compute</text><text x="48" y="488" class="st">all compute programs</text>
+  <text x="760" y="470" class="mono" text-anchor="end">2,503 / 2,734</text><text x="832" y="470" class="pct" text-anchor="end">92%</text>
+  <rect x="560" y="482" width="272" height="4" rx="2" fill="#262A32"/><rect x="560" y="482" width="249" height="4" rx="2" fill="url(#goldbar)"/>
+  <line x1="48" y1="504.5" x2="832" y2="504.5" stroke="#1F2228"/>
+
+  <text x="48" y="526" class="row">Whole game</text><text x="48" y="544" class="st">every program in shaders.rpf (precompile)</text>
+  <text x="760" y="526" class="mono" text-anchor="end">25,679 / 25,889</text><text x="832" y="526" class="pct" text-anchor="end">99%</text>
+  <rect x="560" y="538" width="272" height="4" rx="2" fill="#262A32"/><rect x="560" y="538" width="270" height="4" rx="2" fill="url(#goldbar)"/>
+  <line x1="48" y1="560.5" x2="832" y2="560.5" stroke="#1F2228"/>
+
+  <text x="48" y="582" class="row">Vertex</text><text x="48" y="600" class="st">vertex programs</text>
+  <text x="760" y="582" class="mono" text-anchor="end">1,013 / 1,034</text><text x="832" y="582" class="pct" text-anchor="end">98%</text>
+  <rect x="560" y="594" width="272" height="4" rx="2" fill="#262A32"/><rect x="560" y="594" width="267" height="4" rx="2" fill="url(#goldbar)"/>
+  <line x1="48" y1="616.5" x2="832" y2="616.5" stroke="#1F2228"/>
+
+  <text x="48" y="638" class="row">Pixel</text><text x="48" y="656" class="st">pixel programs</text>
+  <text x="760" y="638" class="mono" text-anchor="end">1,236 / 1,238</text><text x="832" y="638" class="pct" text-anchor="end">99%</text>
+  <rect x="560" y="650" width="272" height="4" rx="2" fill="#262A32"/><rect x="560" y="650" width="272" height="4" rx="2" fill="url(#goldbar)"/>
+  <line x1="48" y1="672.5" x2="832" y2="672.5" stroke="#1F2228"/>
+
+  <text x="48" y="694" class="row">Graphics pipelines</text><text x="48" y="712" class="st">recorded keys built offline (EDS: 152,093 keys into 19,797 pipelines)</text>
+  <text x="760" y="694" class="mono" text-anchor="end">18,944 / 19,797</text><text x="832" y="694" class="pct" text-anchor="end">96%</text>
+  <rect x="560" y="706" width="272" height="4" rx="2" fill="#262A32"/><rect x="560" y="706" width="260" height="4" rx="2" fill="url(#goldbar)"/>
+
+  <!-- footer -->
+  <line x1="0" y1="752.5" x2="880" y2="752.5" stroke="#262A32"/>
+  <text x="32" y="779" class="foot">per stage: spirv-census over 5,006 programs of a menu + first-load run · whole game: oldwolf precompile</text>
+  <text x="848" y="779" class="foot" text-anchor="end">Native Vulkan · no DX12 layer · no DXIL</text>
+  </g>
+</svg>

@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Version>0.1.0</Version>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\..\Models\LauncherSettings.cs" Link="LauncherSettings.cs" />
+    <Compile Include="..\..\Services\PackagePaths.cs" Link="PackagePaths.cs" />
+    <Compile Include="..\..\Services\HardwareCheck.cs" Link="HardwareCheck.cs" />
+    <Compile Include="..\..\Services\SystemMemory.cs" Link="SystemMemory.cs" />
+    <Compile Include="..\..\Services\ExitSummary.cs" Link="ExitSummary.cs" />
+    <Compile Include="..\..\Services\ReportZipService.cs" Link="ReportZipService.cs" />
+    <Compile Include="..\..\Services\UpdateService.cs" Link="UpdateService.cs" />
+    <Compile Include="..\..\Services\UpdateApplier.cs" Link="UpdateApplier.cs" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,87 @@
+#version 460
+// One workgroup per VkDrawIndexedIndirectCommand. The prefix of binding 6
+// belongs to the pixel shader's usage bits. All offsets are in dwords.
+layout(local_size_x=128) in;
+layout(set=0, binding=6, std430) buffer Workspace { uint w[]; };
+const uint H = 262144;
+shared vec4 clip[128];
+shared uint referenced[4], keep[4], triples[128];
+
+// Replaced before assembly by the captured vertex program.
+vec4 positionOf(uint id) { return vec4(id); }
+
+bool reject(vec4 a, vec4 b, vec4 c) {
+    if (any(isnan(a)) || any(isnan(b)) || any(isnan(c)) ||
+        any(isinf(a)) || any(isinf(b)) || any(isinf(c)) ||
+        min(a.w, min(b.w,c.w)) < 1e-5) return false;
+    precise vec3 p = a.xyz/a.w, q = b.xyz/b.w, r = c.xyz/c.w;
+    vec3 lo = min(p,min(q,r)), hi = max(p,max(q,r));
+    if (any(greaterThan(lo,vec3(1.0001))) ||
+        any(lessThan(hi,vec3(-1.0001,-1.0001,-0.0001)))) return true;
+    // Leave clipping, including near-plane intersections, to the rasterizer.
+    if (any(lessThan(lo,vec3(-0.9999,-0.9999,0.0001))) ||
+        any(greaterThan(hi,vec3(0.9999)))) return false;
+    vec2 size = vec2(1280,720);
+    if (w[H+6]!=0) size.y = -size.y;
+    precise vec2 x = p.xy * (size*0.5) + vec2(640,360);
+    precise vec2 y = q.xy * (size*0.5) + vec2(640,360);
+    precise vec2 z = r.xy * (size*0.5) + vec2(640,360);
+    // Standard 1x sample centres only. Allow 1/32 pixel on each axis
+    // for snapping and arithmetic. An empty interval proves no coverage.
+    const float pad = 0.03125;
+    vec2 first = ceil(min(x,min(y,z)) - (0.5+pad));
+    vec2 last = floor(max(x,max(y,z)) - (0.5-pad));
+    if (any(greaterThan(first,last))) return true;
+    precise vec2 e = y-x, f = z-x;
+    precise float det = e.x*f.y - e.y*f.x;
+    float bound = 2*pad*dot(abs(e)+abs(f),vec2(1)) + 0.5;
+    if (abs(det)<=bound) return false;
+    // Positive determinant is clockwise in framebuffer coordinates.
+    bool front = (det>0) == (w[H+5]==1);
+    return (w[H+4] & (front ? 1u : 2u))!=0;
+}
+
+void main() {
+    uint g=gl_WorkGroupID.x, i=gl_LocalInvocationIndex;
+    uint src=w[H]+5*g, dst=w[H+2]+5*g;
+    if (i<4) { referenced[i]=0; keep[i]=0; }
+    triples[i]=0;
+    barrier();
+    uint t=0;
+    bool valid=i*3<w[src];
+    if (valid) {
+        uint b=w[src+2]+3*i, at=w[H+1]+(b>>2), shift=(b&3)*8;
+        t=w[at]>>shift;
+        if (shift>8) t|=w[at+1]<<(32-shift);
+        t &= 0xffffff;
+        for (uint k=0;k<24;k+=8) {
+            uint v=(t>>k)&255;
+            atomicOr(referenced[v>>5],1u<<(v&31));
+        }
+    }
+    barrier();
+    uint word=i>>5, bit=1u<<(i&31);
+    if ((referenced[word]&bit)!=0)
+        clip[i]=positionOf(w[src+3]+i);
+    barrier();
+    if (valid && !reject(clip[t&255],clip[(t>>8)&255],clip[t>>16]))
+        atomicOr(keep[word],bit);
+    barrier();
+    uint rank=bitCount(keep[word]&(bit-1)), count=0;
+    for (uint k=0;k<4;k++) {
+        uint n=bitCount(keep[k]);
+        if(k<word) rank+=n;
+        count+=n;
+    }
+    if ((keep[word]&bit)!=0) triples[rank]=t;
+    barrier();
+    if (i==0) {
+        w[dst]=3*count; w[dst+1]=w[src+1]; w[dst+2]=384*g;
+        w[dst+3]=w[src+3]; w[dst+4]=w[src+4];
+    }
+    if (4*i<count) {
+        uint at=w[H+3]+96*g+3*i;
+        uint a=triples[4*i], b=triples[4*i+1], c=triples[4*i+2], d=triples[4*i+3];
+        w[at]=a|(b<<24); w[at+1]=(b>>8)|(c<<16); w[at+2]=(c>>16)|(d<<8);
+    }
+}

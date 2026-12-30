@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <AssemblyName>GoldWolf</AssemblyName>
+    <RootNamespace>GoldWolf</RootNamespace>
+    <Version>0.1.0</Version>
+    <Product>Gold Wolf</Product>
+    <Description>Gold Wolf launcher.</Description>
+    <ApplicationIcon>Assets\GoldWolf.ico</ApplicationIcon>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <DefaultItemExcludes>$(DefaultItemExcludes);tools\**</DefaultItemExcludes>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\logo.png" />
+    <EmbeddedResource Include="Lang\*.json" />
+  </ItemGroup>
+
+</Project>
