@@ -868,7 +868,7 @@ try
         else
         {
             ClickButton(w, "TopNavButton"); // Opens Settings on Game tab
-            SelectComboByIndex(w, "GameUpscalerCombo", 1);    // FSR 3.1 -> UPSCALER=1
+            SelectComboByIndex(w, "GameUpscalerCombo", 0);    // FSR 3.1 -> UPSCALER=1
             SelectComboByIndex(w, "GameRenderScaleCombo", 5); // 75% -> RENDER_SCALE=75
             SelectComboByIndex(w, "GameQualityCombo", 1);     // Balanced -> 11 LOOK_* lines
             SelectComboByIndex(w, "GameFrameGenCombo", 1);    // On (experimental) -> FRAME_GEN=2

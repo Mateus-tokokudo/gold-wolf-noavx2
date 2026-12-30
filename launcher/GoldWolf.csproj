@@ -9,7 +9,7 @@
     <UseWPF>true</UseWPF>
     <AssemblyName>GoldWolf</AssemblyName>
     <RootNamespace>GoldWolf</RootNamespace>
-    <Version>0.1.1</Version>
+    <Version>0.1.2</Version>
     <Product>Gold Wolf</Product>
     <Description>Gold Wolf launcher.</Description>
     <ApplicationIcon>Assets\GoldWolf.ico</ApplicationIcon>

@@ -30,7 +30,9 @@ public static class LiveSettingsService
     public const int DefaultUpscaler = 1;
     public const int DefaultRenderScale = 66;
     public static readonly int[] ValidRenderScales = [20, 33, 50, 66, 0, 75, 100];
-    public static readonly int[] ValidUpscalers = [0, 1];
+    // Not 0, the title's own upscaler: it draws a red glow over people. The presets of the in-game
+    // menu write 0, and it only counts from the next start, so it is read as FSR here.
+    public static readonly int[] ValidUpscalers = [1];
     public static readonly int[] ValidFrameGens = [0, 2];
 
     public static bool NeedsRenderRoom(int renderScale) => renderScale is 75 or 100;

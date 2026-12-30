@@ -436,7 +436,7 @@ public partial class MainWindow : Window
         try
         {
             PopulateCombo(GameUpscalerCombo,
-                [(0, Loc.T("Game's own")), (1, Loc.T("FSR 3.1"))],
+                [(1, Loc.T("FSR 3.1"))],
                 live.Upscaler);
 
             PopulateCombo(GameRenderScaleCombo,
@@ -1374,6 +1374,11 @@ public partial class MainWindow : Window
         Loc.Set(code);
         _settings.Language = code;
         _settings.Save(_paths.SettingsPath);
+        if (_availableUpdate is { } update && HomeUpdateBanner.Visibility == Visibility.Visible && UpdateAvailableButtons.Visibility == Visibility.Visible)
+        {
+            ShowUpdateAvailableBanner(update);
+        }
+
         if (_inPrepareFlow)
         {
             UpdateFooterSummary();
