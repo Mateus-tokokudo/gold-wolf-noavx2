@@ -43,7 +43,7 @@ Standing still, the graphics card is the limit. Driving fast, the card waits abo
 
 | | |
 |---|---|
-| Graphics card | **AMD RX 580 8 GB**, the only card it has been tested on. **Nvidia cards do not work**, and neither do 4 GB cards |
+| Graphics card | **AMD RX 580 8 GB**, the only card it has been tested on. **Nvidia cards do not work.** 4 GB cards are not supported yet: the launcher lets you try, but expect crashes and missing textures |
 | Memory | 32 GB recommended. 16 GB works, but it is tight: two testers got a complete picture at 12 to 18 fps |
 | Disk | SSD |
 | System | Windows 10 or 11, a driver with Vulkan 1.3 |

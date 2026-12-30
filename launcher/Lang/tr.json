@@ -144,7 +144,7 @@
   "SSD detected.": "SSD algılandı.",
   "Enough space for shaders and logs.": "Shader ve loglar için yeterli boş yer var.",
   "Not tested on this card. You can still continue.": "Bu kartta test edilmedi, yine de devam edebilirsin.",
-  "4 GB cards do not work yet. The game needs more video memory.": "4 GB kartlar henüz çalışmıyor, oyuna daha fazla VRAM lazım.",
+  "4 GB cards are not supported yet. You can try, but expect crashes and missing textures.": "4 GB kartlar henüz desteklenmiyor. Deneyebilirsin ama çökme ve eksik doku olabilir.",
   "No Vulkan 1.3 driver found. Update your graphics driver.": "Vulkan 1.3 sürücüsü yok. Ekran kartı sürücünü güncelle.",
   "The game is on a hard drive (HDD). Loading will be slow. Move it to an SSD if you can.": "Oyun HDD'de, yüklemeler yavaş olur. Mümkünse SSD'ye taşı.",
   "Under 16 GB RAM. The game may close out of memory.": "16 GB altı RAM. Oyun bellek yetersizliğinden kapanabilir.",

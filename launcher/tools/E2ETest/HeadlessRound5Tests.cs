@@ -704,7 +704,7 @@ internal static class HeadlessRound5Tests
             if (backupOk) Pass("R4 SavesBackupService preserves originals", $"Backed up {backupRes.FilesCopied} save files from engine\\oldwolf-title\\data\\saves & game saves without touching originals");
             else Fail("R4 SavesBackupService preserves originals", $"savesPathOk={savesPathOk} ran={backupRes.Ran} copied={backupRes.FilesCopied} err={backupRes.Error}");
 
-            // R5: HardwareCheck rules (4 GB block, non-RX 580 warn, Vulkan 1.2 block, HDD warn, 8 GB RAM warn, 16 GB RAM warn, <2 GB disk block)
+            // R5: HardwareCheck rules (4 GB warn, non-RX 580 warn, Vulkan 1.2 block, HDD warn, 8 GB RAM warn, 16 GB RAM warn, <2 GB disk block)
             bool CheckHw(string ov, bool expectBlocks, string expectHintSubstr)
             {
                 Environment.SetEnvironmentVariable("GOLDWOLF_HW_OVERRIDE", ov);
@@ -713,7 +713,7 @@ internal static class HeadlessRound5Tests
                 return rep.Blocks == expectBlocks && hasHint;
             }
             bool hwAllOk =
-                CheckHw("gpu=Radeon RX 570;vram=4;vulkan=1.3;driver=31.0;ram=32;hdd=0;free_gb=26", true, "4 GB cards do not work yet")
+                CheckHw("gpu=Radeon RX 570;vram=4;vulkan=1.3;driver=31.0;ram=32;hdd=0;free_gb=26", false, "4 GB cards are not supported yet")
                 && CheckHw("gpu=NVIDIA GeForce RTX 3060;vram=12;vulkan=1.3;driver=31.0;ram=32;hdd=0;free_gb=26", false, "Not tested on this card")
                 && CheckHw("gpu=Radeon RX 580;vram=8;vulkan=1.2;driver=31.0;ram=32;hdd=0;free_gb=26", true, "No Vulkan 1.3 driver found")
                 && CheckHw("gpu=Radeon RX 580;vram=8;vulkan=1.3;driver=31.0;ram=32;hdd=1;free_gb=26", false, "hard drive (HDD)")

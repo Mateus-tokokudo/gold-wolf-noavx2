@@ -704,8 +704,8 @@ try
     string goodSettingsPath = Path.Combine(pkgDir, "data", "settings.json");
     string goodSettingsBackup = File.ReadAllText(goodSettingsPath);
 
-    CheckHomeAlertCase("T8 4 GB card blocked", "4 GB cards do not work yet",
-        new() { ["GOLDWOLF_HW_OVERRIDE"] = "gpu=Radeon RX 570;vram=4;vulkan=1.3;driver=31.0.21921.1000;ram=32;hdd=0;free_gb=26" }, false);
+    CheckHomeAlertCase("T8 4 GB card warning", "4 GB cards are not supported yet",
+        new() { ["GOLDWOLF_HW_OVERRIDE"] = "gpu=Radeon RX 570;vram=4;vulkan=1.3;driver=31.0.21921.1000;ram=32;hdd=0;free_gb=26" }, true);
     CheckHomeAlertCase("T9 Non-RX 580 card warning", "Not tested on this card",
         new() { ["GOLDWOLF_HW_OVERRIDE"] = "gpu=NVIDIA GeForce RTX 3060;vram=12;vulkan=1.3;driver=31.0.21921.1000;ram=32;hdd=0;free_gb=26" }, true);
     CheckHomeAlertCase("T10 No Vulkan 1.3 blocked", "No Vulkan 1.3 driver found",

@@ -123,8 +123,8 @@ public static class HardwareCheck
             items.Add(new HardwareItem(
                 "Graphics card",
                 $"{gpuShort} ({vramGb:0.#} GB)",
-                CheckLevel.Block,
-                "4 GB cards do not work yet. The game needs more video memory."));
+                CheckLevel.Warn,
+                "4 GB cards are not supported yet. You can try, but expect crashes and missing textures."));
         }
         else if (isRx580 && vramGb >= 7.0)
         {
