@@ -1612,20 +1612,22 @@ impl RecordArenaPool {
     }
 
     /// Drop every idle pooled arena immediately (memory pressure / shutdown).
-    pub(super) fn trim_all(&self) {
-        let to_drop: Vec<Buffer> = {
+    /// Returns the bytes freed.
+    pub(super) fn trim_all(&self) -> u64 {
+        let (to_drop, freed): (Vec<Buffer>, u64) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let drained: Vec<Buffer> = st.free.drain(..).map(|(b, _)| b).collect();
             let freed: u64 = drained.iter().map(|b| b.size).sum();
             st.free_bytes = st.free_bytes.saturating_sub(freed);
             st.total_bytes = st.total_bytes.saturating_sub(freed);
             st.drop_count += drained.len() as u64;
-            drained
+            (drained, freed)
         };
         if !to_drop.is_empty() {
             drop(to_drop);
             self.gpu.trim_memory_blocks();
         }
+        freed
     }
 }
 
@@ -1704,18 +1706,20 @@ pub(super) fn return_copy_staging(pool: &Mutex<Vec<Arc<Buffer>>>, returned: Vec<
     }
 }
 
-pub(super) fn trim_copy_staging(pool: &Mutex<Vec<Arc<Buffer>>>, keep: usize, gpu: &Gpu) {
+pub(super) fn trim_copy_staging(pool: &Mutex<Vec<Arc<Buffer>>>, keep: usize, gpu: &Gpu) -> u64 {
     let dropped: Vec<Arc<Buffer>> = {
         let mut cache = pool.lock().unwrap_or_else(|e| e.into_inner());
         if cache.len() <= keep {
-            return;
+            return 0;
         }
         cache.split_off(keep)
     };
+    let freed: u64 = dropped.iter().map(|b| b.size).sum();
     if !dropped.is_empty() {
         drop(dropped);
         gpu.trim_memory_blocks();
     }
+    freed
 }
 
 struct LaneSlot {
@@ -3407,7 +3411,71 @@ fn record_and_enqueue_segment(
             if timeline.is_shutdown() || owner.removed.load(Ordering::Acquire) {
                 return Err(error);
             }
-            trim_copy_staging(copy_staging, 0, gpu);
+            if crate::copy_backing::memory_recover_on() {
+                let mut recover = crate::copy_backing::MemoryRecover::new(false);
+                let mut recovered = false;
+                while recover.step(
+                    || {
+                        let _ = trim_copy_staging(copy_staging, 0, gpu);
+                        timeline.wait_any_retire(Duration::from_millis(32));
+                        crate::copy_backing::reclaim_idle_buffers();
+                        gpu.trim_memory_blocks();
+                        crate::copy_backing::note_memory_wait(&error);
+                    },
+                    |stage| match stage {
+                        crate::copy_backing::ReclaimStage::RestingTargets => 0,
+                        crate::copy_backing::ReclaimStage::SpareBuffers => {
+                            let mut b = trim_copy_staging(copy_staging, 0, gpu);
+                            b = b.saturating_add(crate::copy_backing::reclaim_all_idle_buffers());
+                            b = b.saturating_add(super::reclaim_spare_host_buffers());
+                            b = b.saturating_add(super::mesh::evict_all_idle(owner));
+                            gpu.trim_memory_blocks();
+                            b
+                        }
+                        crate::copy_backing::ReclaimStage::LoadsKept => {
+                            victory_hle::modules::kept::reclaim_all()
+                        }
+                        crate::copy_backing::ReclaimStage::HotBlocks => {
+                            crate::guest::core_memory::hot::reclaim_all_blocks(gpu)
+                        }
+                        crate::copy_backing::ReclaimStage::TextureMips => {
+                            super::mip_events::reclaim_kept(Some(gpu))
+                        }
+                    },
+                ) {
+                    if recover.any_reclaimed() {
+                        recovered = true;
+                        break;
+                    }
+                }
+                if recovered {
+                    recover.log(None);
+                    continue;
+                }
+                let label = cmds
+                    .first()
+                    .map(|c| checkpoints::command_label(0, c))
+                    .unwrap_or_else(|| String::from("command"));
+                recover.log(Some(&label));
+                for (fence, value) in trailing_signals.drain(..) {
+                    #[cfg(test)]
+                    trace::push(lane_id, RecordedOp::FenceSignal { value });
+                    *lane_seq += 1;
+                    let waits = std::mem::take(&mut scratch.pending_waits);
+                    let label_waits = std::mem::take(&mut scratch.pending_label_waits);
+                    submit_queue.push(SubmitMsg::SignalFence {
+                        lane_id,
+                        lane_seq: *lane_seq,
+                        lane_submitted_seq: lane_submitted_seq.clone(),
+                        fence,
+                        value,
+                        waits,
+                        label_waits,
+                    });
+                }
+                return Ok(());
+            }
+            let _ = trim_copy_staging(copy_staging, 0, gpu);
             timeline.wait_any_retire(Duration::from_millis(32));
             crate::copy_backing::reclaim_idle_buffers();
             gpu.trim_memory_blocks();
@@ -5761,23 +5829,61 @@ fn submit_loop(
     };
 
     let submit_with_retry = |infos: &[vk::SubmitInfo2<'_>]| -> ash::prelude::VkResult<()> {
+        let mut recover: Option<crate::copy_backing::MemoryRecover> = None;
         loop {
             let res = {
                 let _qlock = queue_submit_lock.lock().unwrap_or_else(|e| e.into_inner());
                 unsafe { crate::copy_backing::submit_infos(&gpu, infos, vk::Fence::null()) }
             };
             match res {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    if let Some(done) = recover.take() {
+                        done.log(None);
+                    }
+                    return Ok(());
+                }
                 Err(
                     err @ (vk::Result::ERROR_OUT_OF_HOST_MEMORY
                     | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY),
                 ) if !timeline.is_shutdown() && !owner.removed.load(Ordering::Acquire) => {
-                    arena_pool.trim_all();
-                    trim_copy_staging(&copy_staging, 0, &gpu);
-                    timeline.wait_any_retire(Duration::from_millis(32));
-                    crate::copy_backing::reclaim_idle_buffers();
-                    gpu.trim_memory_blocks();
-                    crate::copy_backing::note_memory_wait(&anyhow::Error::from(err));
+                    let e = anyhow::Error::from(err);
+                    let state = recover
+                        .get_or_insert_with(|| crate::copy_backing::MemoryRecover::new(false));
+                    let keep_trying = state.step(
+                        || {
+                            let _ = arena_pool.trim_all();
+                            let _ = trim_copy_staging(&copy_staging, 0, &gpu);
+                            timeline.wait_any_retire(Duration::from_millis(32));
+                            crate::copy_backing::reclaim_idle_buffers();
+                            gpu.trim_memory_blocks();
+                            crate::copy_backing::note_memory_wait(&e);
+                        },
+                        |stage| match stage {
+                            crate::copy_backing::ReclaimStage::RestingTargets => 0,
+                            crate::copy_backing::ReclaimStage::SpareBuffers => {
+                                let mut b = arena_pool.trim_all();
+                                b = b.saturating_add(trim_copy_staging(&copy_staging, 0, &gpu));
+                                b = b.saturating_add(crate::copy_backing::reclaim_all_idle_buffers());
+                                b = b.saturating_add(super::reclaim_spare_host_buffers());
+                                b = b.saturating_add(super::mesh::evict_all_idle(&owner));
+                                gpu.trim_memory_blocks();
+                                b
+                            }
+                            crate::copy_backing::ReclaimStage::LoadsKept => {
+                                victory_hle::modules::kept::reclaim_all()
+                            }
+                            crate::copy_backing::ReclaimStage::HotBlocks => {
+                                crate::guest::core_memory::hot::reclaim_all_blocks(&gpu)
+                            }
+                            crate::copy_backing::ReclaimStage::TextureMips => {
+                                super::mip_events::reclaim_kept(Some(&gpu))
+                            }
+                        },
+                    );
+                    if !keep_trying {
+                        state.log(Some("core_threads_submit"));
+                        return Err(err);
+                    }
                 }
                 Err(err) => return Err(err),
             }

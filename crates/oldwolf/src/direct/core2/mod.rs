@@ -511,6 +511,8 @@ struct Shared {
     copy_times: Mutex<Vec<vk::QueryPool>>,
     slots_made: AtomicUsize,
     tickets: Mutex<Tickets>,
+    /// When memory was last given back because it was full, and how much.
+    given: Mutex<Option<(Instant, u64)>>,
     arenas: Arc<RecordArenaPool>,
     copy_staging: Mutex<Vec<Arc<Buffer>>>,
     depth_scratch: OnceLock<Result<Arc<Buffer>>>,
@@ -606,6 +608,77 @@ impl Shared {
         while self.retired.load(Ordering::Acquire) == before && Instant::now() < until && !self.stopping() {
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// Drops all idle pooled buffers (arenas, copy staging, copy cache, upload
+    /// arenas, list spares, decoded mesh cache, and empty Vulkan pool blocks).
+    pub(super) fn reclaim_spare_buffers(&self) -> u64 {
+        let mut freed = 0u64;
+        freed = freed.saturating_add(self.arenas.trim_all());
+        freed = freed.saturating_add(super::core_threads::trim_copy_staging(
+            &self.copy_staging,
+            0,
+            &self.gpu,
+        ));
+        freed = freed.saturating_add(crate::copy_backing::reclaim_all_idle_buffers());
+        freed = freed.saturating_add(super::reclaim_spare_host_buffers());
+        freed = freed.saturating_add(super::mesh::evict_all_idle(self.owner()));
+        self.gpu.trim_memory_blocks();
+        freed
+    }
+
+    /// Runs one staged memory reclaim step from a recorder thread.
+    /// `SpareBuffers` and `LoadsKept` run immediately; GPU-synchronized stages
+    /// (`RestingTargets`, `HotBlocks`, `TextureMips`) run on the order thread
+    /// with a bounded 2 s wait so they never deadlock or freeze.
+    ///
+    /// `failed` is when the memory was refused. When the card is full several
+    /// recorders come here at once: what one of them got back since then is for
+    /// all of them, and they try again before anything more goes.
+    pub(super) fn reclaim_memory_stage(&self, stage: crate::copy_backing::ReclaimStage, failed: Instant) -> u64 {
+        use crate::copy_backing::ReclaimStage;
+        if let Some(bytes) = self.given_since(failed) {
+            return bytes;
+        }
+        match stage {
+            ReclaimStage::SpareBuffers => self.note_given(self.reclaim_spare_buffers()),
+            ReclaimStage::LoadsKept => self.note_given(victory_hle::modules::kept::reclaim_all()),
+            ReclaimStage::RestingTargets | ReclaimStage::HotBlocks | ReclaimStage::TextureMips => {
+                const WAIT_LIMIT: Duration = Duration::from_secs(2);
+                if on_order_thread() || self.stopping() || self.owner().removed.load(Ordering::Acquire) {
+                    return 0;
+                }
+                let done = Arc::new((Mutex::new(None), Condvar::new()));
+                self.send([Mail::ReclaimMemory { stage, failed, done: done.clone() }]);
+                let started = Instant::now();
+                let (mtx, cv) = &*done;
+                let mut guard = mtx.lock().unwrap_or_else(|e| e.into_inner());
+                while guard.is_none() {
+                    if self.stopping() || self.owner().removed.load(Ordering::Acquire) {
+                        return 0;
+                    }
+                    if started.elapsed() >= WAIT_LIMIT {
+                        return 0;
+                    }
+                    let (next, _) = cv
+                        .wait_timeout(guard, Duration::from_millis(25))
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = next;
+                }
+                guard.unwrap_or(0)
+            }
+        }
+    }
+
+    fn given_since(&self, failed: Instant) -> Option<u64> {
+        lock(&self.given).filter(|&(at, _)| at > failed).map(|(_, bytes)| bytes)
+    }
+
+    fn note_given(&self, bytes: u64) -> u64 {
+        if bytes != 0 {
+            *lock(&self.given) = Some((Instant::now(), bytes));
+        }
+        bytes
     }
 
     fn open_ticket(&self) -> u64 {
@@ -760,6 +833,7 @@ impl Core {
             copy_times: Mutex::default(),
             slots_made: AtomicUsize::new(0),
             tickets: Mutex::default(),
+            given: Mutex::default(),
             arenas: Arc::new(RecordArenaPool::new(gpu.clone())),
             copy_staging: Mutex::default(),
             depth_scratch: OnceLock::new(),
@@ -1573,8 +1647,21 @@ fn report_vram(shared: &Shared, frame: u64, compact: bool) {
     let hot = crate::guest::core_memory::hot::whole_bytes();
     let mesh_work = super::mesh::work_bytes(shared.owner());
     let alloc = |kind| mib(gpu.allocation_bytes(kind));
+    // The system memory the card may use. `used` without `ours` is the driver's,
+    // and what Windows took off the card: it goes there, and half the RAM of a PC
+    // with 16 GB is soon full.
+    let heaps = gpu.memory.memory_heaps_as_slice().iter().enumerate();
+    let system = heaps
+        .filter(|(_, heap)| !heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+        .max_by_key(|(_, heap)| heap.size)
+        .and_then(|(heap, _)| gpu.raw_heap_budget(heap as u32));
+    let spilled = crate::image::spilled_live_bytes();
+    let ours: u64 = [K::CoreImport, K::HostImport, K::MappedBuffer, K::HostCopy, K::ScratchHost]
+        .map(|kind| gpu.allocation_bytes(kind))
+        .iter()
+        .sum();
     eprintln!(
-        "oldwolf vram MiB | frame={frame} compact={} pageable={} raw={} owned={} beside={} idle={} awake_rt={} image_free={} hot_blocks={} lent={} mesh_work={} | local={} local_free={} guard={} guard_free={} | slots={} pairs={} slot_kib={} fallbacks={}",
+        "oldwolf vram MiB | frame={frame} compact={} pageable={} raw={} owned={} beside={} idle={} awake_rt={} image_free={} hot_blocks={} lent={} mesh_work={} | local={} local_free={} guard={} guard_free={} | slots={} pairs={} slot_kib={} fallbacks={} | shared used={} budget={} ours={} images={}",
         u8::from(compact), u8::from(gpu.resting.is_some()), raw.map_or(-1, |(used, _)| mib(used) as i64),
         mib(owned), mib(beside), mib(idle),
         mib(targets.saturating_sub(idle)), mib(crate::image_memory::local_holes()), mib(hot),
@@ -1582,6 +1669,8 @@ fn report_vram(shared: &Shared, frame: u64, compact: bool) {
         alloc(K::LocalBuffer), mib(free), alloc(K::Guard), mib(guard_free),
         shared.slots_made.load(Ordering::Relaxed), indirect_guard::SLOT_PAIRS.load(Ordering::Relaxed),
         indirect_guard::SLOT_BYTES.load(Ordering::Relaxed) >> 10, indirect_guard::GUARD_FALLBACKS.load(Ordering::Relaxed),
+        system.map_or(-1, |(used, _)| mib(used) as i64), system.map_or(-1, |(_, budget)| mib(budget) as i64),
+        mib(ours + spilled), mib(spilled),
     );
 }
 

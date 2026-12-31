@@ -105,8 +105,8 @@ const BUTTONS: &[(&str, u32)] = &[
 const AXES: [&str; 6] = ["LT", "RT", "MoveLeft", "MoveRight", "MoveDown", "MoveUp"];
 
 /// Mouse wheel pseudo virtual keys (unassigned Windows VK codes 0x0E and 0x0F).
-const WHEEL_UP: u8 = 0x0E;
-const WHEEL_DOWN: u8 = 0x0F;
+pub(super) const WHEEL_UP: u8 = 0x0E;
+pub(super) const WHEEL_DOWN: u8 = 0x0F;
 /// One wheel notch (`WHEEL_DELTA`).
 const WHEEL_DELTA: i32 = 120;
 /// Each wheel notch pulses for 70 ms with a 40 ms gap between queued notches.
@@ -173,10 +173,52 @@ pub(crate) fn wheel_scroll(hwnd: HWND, delta: i32) {
     }
 }
 
-struct Bindings {
-    buttons: Vec<(u8, u32)>,
-    axes: [Vec<u8>; 6],
-    sensitivity: f32,
+#[derive(Clone, Debug)]
+pub(super) struct Bindings {
+    pub(super) buttons: Vec<(u8, u32)>,
+    pub(super) axes: [Vec<u8>; 6],
+    pub(super) buttons_specified: u32,
+    pub(super) axes_specified: [bool; 6],
+    pub(super) sensitivity: f32,
+}
+
+impl Bindings {
+    fn vk_matches(bound_vk: u8, vk: u8) -> bool {
+        match bound_vk {
+            0x10 => matches!(vk, 0x10 | 0xA0 | 0xA1),
+            0x11 => matches!(vk, 0x11 | 0xA2 | 0xA3),
+            0x12 => matches!(vk, 0x12 | 0xA4 | 0xA5),
+            0xA0 | 0xA1 if vk == 0x10 => true,
+            0xA2 | 0xA3 if vk == 0x11 => true,
+            0xA4 | 0xA5 if vk == 0x12 => true,
+            _ => bound_vk == vk,
+        }
+    }
+
+    pub(super) fn uses_key(&self, vk: u8) -> bool {
+        self.buttons
+            .iter()
+            .any(|&(bvk, _)| Self::vk_matches(bvk, vk))
+            || self.axes_use_key(vk)
+    }
+
+    pub(super) fn axes_use_key(&self, vk: u8) -> bool {
+        self.axes
+            .iter()
+            .any(|keys| keys.iter().any(|&bvk| Self::vk_matches(bvk, vk)))
+    }
+
+    pub(super) fn buttons_other_than_use_key(&self, excluded_bit: u32, vk: u8) -> bool {
+        self.buttons
+            .iter()
+            .any(|&(bvk, bit)| bit != excluded_bit && Self::vk_matches(bvk, vk))
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct ParseResult {
+    pub(super) bindings: Bindings,
+    pub(super) skipped: Vec<String>,
 }
 
 fn key(name: &str) -> Option<u8> {
@@ -203,57 +245,153 @@ fn key(name: &str) -> Option<u8> {
         "SHIFT" => 16,
         "CTRL" => 17,
         "ALT" => 18,
+        "CAPSLOCK" | "CAPS" => 0x14,
         "ESC" => 27,
         "SPACE" => 32,
+        "PAGEUP" | "PGUP" => 0x21,
+        "PAGEDOWN" | "PGDN" => 0x22,
+        "END" => 0x23,
+        "HOME" => 0x24,
         "LEFT" => 37,
         "UP" => 38,
         "RIGHT" => 39,
         "DOWN" => 40,
+        "INSERT" | "INS" => 0x2D,
+        "DELETE" | "DEL" => 0x2E,
+        "NUMPAD0" => 0x60,
+        "NUMPAD1" => 0x61,
+        "NUMPAD2" => 0x62,
+        "NUMPAD3" => 0x63,
+        "NUMPAD4" => 0x64,
+        "NUMPAD5" => 0x65,
+        "NUMPAD6" => 0x66,
+        "NUMPAD7" => 0x67,
+        "NUMPAD8" => 0x68,
+        "NUMPAD9" => 0x69,
+        "F1" => 0x70,
+        "F2" => 0x71,
+        "F3" => 0x72,
+        "F4" => 0x73,
+        "F5" => 0x74,
+        "F6" => 0x75,
+        "F7" => 0x76,
+        "F8" => 0x77,
+        "F9" => 0x78,
+        "F10" => 0x79,
+        "F11" => 0x7A,
+        "F12" => 0x7B,
+        "LSHIFT" => 0xA0,
+        "RSHIFT" => 0xA1,
+        "LCTRL" => 0xA2,
+        "RCTRL" => 0xA3,
+        "LALT" => 0xA4,
+        "RALT" => 0xA5,
         _ => return None,
     })
 }
 
-fn parse(file: &str) -> Result<Bindings, String> {
+/// Parses `bindings.ini`, skipping any invalid lines so one bad line does not
+/// disable keyboard and mouse controls. An empty value (`Action =`) is valid
+/// and explicitly unbinds that action.
+pub(super) fn parse_lenient(file: &str) -> ParseResult {
     let mut b = Bindings {
         buttons: Vec::new(),
         axes: Default::default(),
+        buttons_specified: 0,
+        axes_specified: [false; 6],
         sensitivity: 0.045,
     };
-    for (i, line) in file.lines().enumerate() {
-        let line = line.split('#').next().unwrap_or("").trim();
+    let mut skipped = Vec::new();
+    for (i, raw_line) in file.lines().enumerate() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
         }
-        let err = || format!("Invalid binding on line {}: {}", i + 1, line);
-        let (out, input) = line.split_once('=').ok_or_else(err)?;
+        let line_no = i + 1;
+        let Some((out, input)) = line.split_once('=') else {
+            skipped.push(format!("line {line_no}: {line}"));
+            continue;
+        };
         let out = out.trim();
         if out.eq_ignore_ascii_case("Sensitivity") {
-            b.sensitivity = input
+            match input
                 .trim()
                 .parse::<f32>()
                 .ok()
                 .filter(|s| s.is_finite() && *s > 0.0)
-                .ok_or_else(err)?;
+            {
+                Some(sens) => b.sensitivity = sens,
+                None => skipped.push(format!("line {line_no}: {line}")),
+            }
             continue;
         }
-        let keys = input
-            .split(',')
-            .map(|k| key(k).ok_or_else(err))
-            .collect::<Result<Vec<_>, _>>()?;
-        if let Some((_, bit)) = BUTTONS
+        let target_button = BUTTONS
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(out))
-        {
-            b.buttons.extend(keys.into_iter().map(|k| (k, *bit)));
+            .map(|&(_, bit)| bit);
+        let target_axis = if target_button.is_none() {
+            AXES.iter().position(|s| s.eq_ignore_ascii_case(out))
         } else {
-            let index = AXES
-                .iter()
-                .position(|s| s.eq_ignore_ascii_case(out))
-                .ok_or_else(err)?;
+            None
+        };
+        if target_button.is_none() && target_axis.is_none() {
+            skipped.push(format!("line {line_no}: {line}"));
+            continue;
+        }
+        let trimmed_input = input.trim();
+        let keys = if trimmed_input.is_empty() {
+            Vec::new()
+        } else {
+            match trimmed_input
+                .split(',')
+                .map(key)
+                .collect::<Option<Vec<_>>>()
+            {
+                Some(k) => k,
+                None => {
+                    skipped.push(format!("line {line_no}: {line}"));
+                    continue;
+                }
+            }
+        };
+        if let Some(bit) = target_button {
+            b.buttons_specified |= bit;
+            b.buttons.extend(keys.into_iter().map(|k| (k, bit)));
+        } else if let Some(index) = target_axis {
+            b.axes_specified[index] = true;
             b.axes[index].extend(keys);
         }
     }
-    Ok(b)
+    ParseResult {
+        bindings: b,
+        skipped,
+    }
+}
+
+fn load_from_path(file: &Path) -> Option<(Bindings, Vec<String>)> {
+    match std::fs::read_to_string(file) {
+        Ok(s) => {
+            let parsed = parse_lenient(&s);
+            if !parsed.skipped.is_empty() {
+                tracing::warn!(
+                    path = %file.display(),
+                    skipped_count = parsed.skipped.len(),
+                    skipped = %parsed.skipped.join("; "),
+                    "skipped invalid line(s) in bindings.ini"
+                );
+            }
+            tracing::info!(path = %file.display(), "loaded mouse and keyboard bindings");
+            Some((parsed.bindings, parsed.skipped))
+        }
+        Err(e) => {
+            tracing::warn!(
+                path = %file.display(),
+                error = %e,
+                "mouse and keyboard disabled: could not read bindings.ini"
+            );
+            None
+        }
+    }
 }
 
 /// Writes the default `bindings.ini` to `file` only if nothing is there (`create_new`),
@@ -306,24 +444,16 @@ pub(crate) fn bindings_path() -> Option<PathBuf> {
 
 fn load() -> Option<Bindings> {
     let file = bindings_path()?;
-    match std::fs::read_to_string(&file)
-        .map_err(|e| format!("{}: {e}", file.display()))
-        .and_then(|s| parse(&s))
-    {
-        Ok(b) => {
-            tracing::info!(path = %file.display(), "loaded mouse and keyboard bindings");
-            Some(b)
-        }
-        Err(e) => {
-            eprintln!("Mouse and keyboard disabled: {e}");
-            None
-        }
-    }
+    load_from_path(&file).map(|(b, _)| b)
 }
 
 fn config() -> Option<Arc<Bindings>> {
     static CONFIG: OnceLock<Option<Arc<Bindings>>> = OnceLock::new();
     CONFIG.get_or_init(|| load().map(Arc::new)).clone()
+}
+
+pub(super) fn current_bindings() -> Option<Arc<Bindings>> {
+    config()
 }
 
 /// Ensures `bindings.ini` is initialized and loaded, returning its path if active.
@@ -384,21 +514,13 @@ pub(crate) fn bound_buttons() -> Option<Vec<(u8, u32)>> {
     config().map(|b| b.buttons.clone())
 }
 
-/// Polls any queued `WheelUp` / `WheelDown` bindings into button bits for the native mouse path.
-pub(crate) fn sample_wheel_buttons() -> u32 {
-    let Some(b) = config() else {
-        return 0;
-    };
+/// Polls any queued `WheelUp` / `WheelDown` pulse once per input tick.
+pub(super) fn poll_wheel_key() -> Option<u8> {
+    config()?;
     static START: OnceLock<Instant> = OnceLock::new();
     let now = Instant::now();
     let ms = now.duration_since(*START.get_or_init(|| now)).as_millis() as u64;
-    let Some(wheel_key) = wheel().poll(ms) else {
-        return 0;
-    };
-    b.buttons
-        .iter()
-        .filter(|&&(vk, _)| vk == wheel_key)
-        .fold(0, |v, &(_, bit)| v | bit)
+    wheel().poll(ms)
 }
 
 pub(crate) fn enabled() -> bool {
@@ -614,8 +736,9 @@ mod tests {
 
     #[test]
     fn prompts_name_the_bound_keys() {
-        let b = parse("A = Shift, Enter\nRT = Mouse1\nMoveUp = W").unwrap();
-        let keys = bound_controls(&b);
+        let parsed = parse_lenient("A = Shift, Enter\nRT = Mouse1\nMoveUp = W");
+        assert!(parsed.skipped.is_empty());
+        let keys = bound_controls(&parsed.bindings);
         let of = |control| {
             keys.iter()
                 .find(|(c, _)| *c == control)
@@ -648,11 +771,69 @@ mod tests {
 
     #[test]
     fn shipped_profile_maps_triggers_and_vehicle() {
-        let b = parse(DEFAULT_BINDINGS).unwrap();
+        let parsed = parse_lenient(DEFAULT_BINDINGS);
+        assert!(parsed.skipped.is_empty());
+        let b = parsed.bindings;
         assert_eq!(b.axes[1], [1]);
         assert_eq!(b.axes[0], [2]);
         assert!(b.buttons.contains(&(b'F', Y)));
-        assert!(parse("RT=NotAKey").is_err());
+        assert_eq!(b.axes_specified, [true; 6]);
+    }
+
+    #[test]
+    fn bad_lines_are_skipped_without_disabling_valid_bindings() {
+        let text = "\
+# Comment line
+Sensitivity = 0.2
+MoveUp = W
+RT = NotAKey
+BadLineWithoutEquals
+UnknownAction = F
+Sensitivity = -5
+RS = Mouse4
+A = Shift, Enter
+B =
+";
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("bindings.ini");
+        std::fs::write(&file, text).unwrap();
+
+        let (b, skipped) = load_from_path(&file).expect("valid lines stay active");
+        assert_eq!(skipped.len(), 4);
+        assert!(skipped[0].contains("line 4"));
+        assert!(skipped[1].contains("line 5"));
+        assert!(skipped[2].contains("line 6"));
+        assert!(skipped[3].contains("line 7"));
+        assert!((b.sensitivity - 0.2).abs() < 1e-6);
+        assert_eq!(b.axes[5], vec![b'W']);
+        assert!(!b.axes_specified[1], "bad RT line was skipped");
+        assert!(b.buttons.contains(&(5, RIGHT_STICK)));
+        assert!(b.buttons.contains(&(16, A)));
+        assert!(b.buttons.contains(&(13, A)));
+        assert_ne!(b.buttons_specified & B, 0, "empty B = is valid and specified");
+        assert!(!b.buttons.iter().any(|&(_, bit)| bit == B));
+    }
+
+    #[test]
+    fn extended_key_names_parse_cleanly() {
+        let parsed = parse_lenient(
+            "A = F1, F12\nB = CapsLock, Delete, Insert\nX = Home, End, PageUp, PageDown\nY = LShift, RCtrl, LAlt, Numpad0, Numpad9",
+        );
+        assert!(parsed.skipped.is_empty());
+        assert!(parsed.bindings.buttons.contains(&(0x70, A)));
+        assert!(parsed.bindings.buttons.contains(&(0x7B, A)));
+        assert!(parsed.bindings.buttons.contains(&(0x14, B)));
+        assert!(parsed.bindings.buttons.contains(&(0x2E, B)));
+        assert!(parsed.bindings.buttons.contains(&(0x2D, B)));
+        assert!(parsed.bindings.buttons.contains(&(0x24, X)));
+        assert!(parsed.bindings.buttons.contains(&(0x23, X)));
+        assert!(parsed.bindings.buttons.contains(&(0x21, X)));
+        assert!(parsed.bindings.buttons.contains(&(0x22, X)));
+        assert!(parsed.bindings.buttons.contains(&(0xA0, Y)));
+        assert!(parsed.bindings.buttons.contains(&(0xA3, Y)));
+        assert!(parsed.bindings.buttons.contains(&(0xA4, Y)));
+        assert!(parsed.bindings.buttons.contains(&(0x60, Y)));
+        assert!(parsed.bindings.buttons.contains(&(0x69, Y)));
     }
 
     #[test]
@@ -684,7 +865,9 @@ mod tests {
 
     #[test]
     fn wheel_names_parse_and_bind() {
-        let b = parse("DpadUp = Up, WheelUp\nDpadDown = wheeldown").unwrap();
+        let parsed = parse_lenient("DpadUp = Up, WheelUp\nDpadDown = wheeldown");
+        assert!(parsed.skipped.is_empty());
+        let b = parsed.bindings;
         assert!(b.buttons.contains(&(WHEEL_UP, UP)));
         assert!(b.buttons.contains(&(WHEEL_DOWN, DOWN)));
         assert!(b.buttons.contains(&(38, UP)));

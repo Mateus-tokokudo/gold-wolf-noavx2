@@ -288,9 +288,10 @@ pub(crate) enum Id {
     /// The title's automatic white balance.
     WhiteBalance,
     MemoryByRoom,
+    LookAmbientOwn,
 }
 
-pub(crate) const COUNT: usize = 253;
+pub(crate) const COUNT: usize = 254;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Kind {
@@ -1060,7 +1061,7 @@ pub(crate) static DEFS: [Def; COUNT] = [
     },
     Def { id: Id::FrameGen, name: "FRAME_GEN", kind: Kind::Int { default: 0, min: 0, max: 2, step: 2, trim: true, clamp: true }, startup_only: false,
         desc: "2: one made picture is shown between each two of the title's, on a second graphics card if there is one, else on the title's. The present copies each finished picture into memory and waits for nothing. The log line 'oldwolf frame gen' says how many a second. 0: off, no window, thread or copy." },
-    Def { id: Id::Upscaler, name: "UPSCALER", kind: Kind::Int { default: 0, min: 0, max: 1, step: 1, trim: true, clamp: true }, startup_only: false,
+    Def { id: Id::Upscaler, name: "UPSCALER", kind: Kind::Int { default: 1, min: 0, max: 1, step: 1, trim: true, clamp: true }, startup_only: false,
         desc: "What scales the drawn picture up (needs OLDWOLF_QUALITY_MENU=1 and OLDWOLF_CORE2=1). 1: FSR 3.1; the title changes to its FidelityFX path and makes its targets again, with the same render scale. 0: the title's own." },
     b(Id::ShaderNotice, "SHADER_NOTICE", true,
         "A line at the top of the picture while a shader is translated or a pipeline built, even a single one, and a moment after. What comes from the cache does not count."),
@@ -1092,6 +1093,8 @@ pub(crate) static DEFS: [Def; COUNT] = [
         desc: "1: the title turns its picture back towards white light as its time cycle says for the place and the hour. 0: it does not, for a picture that is too yellow or too blue because the light measured around the camera is wrong. The log line 'oldwolf white balance' has the title's numbers." },
     b(Id::MemoryByRoom, "AMBIENT_MEMORY_BY_ROOM", true,
         "What AMBIENT_MEMORY has seen out of doors does not count in a room, nor the other way round. Off: a dark room is taken for as bright as the street before it until the camera has looked everywhere, and dust and floors in it may be that bright."),
+    Def { id: Id::LookAmbientOwn, name: "LOOK_AMBIENT_OWN", kind: Kind::Int { default: 0, min: 0, max: 400, step: 20, trim: true, clamp: true }, startup_only: false,
+        desc: "How much of its own light in shadows the title keeps indoors: up to this much of the light seen in the room, in percent, however low LOOK_AMBIENT is. 0: up to four times LOOK_AMBIENT, so 5 leaves it a fifth. 400: as with LOOK_AMBIENT=100." },
 ];
 
 pub(crate) const fn def(id: Id) -> &'static Def {
@@ -1998,9 +2001,9 @@ mod tests {
         assert_eq!(choices(text, &given).0, [picked[0], picked[2], picked[3]], "the environment wins");
         // What a power cut can leave of the file.
         assert!(choices("\0\0\0\0", &given).0.is_empty());
-        let ours = format_file(&preset_values(&[(Id::Upscaler, 1), (Id::PassStats, 1)]));
+        let ours = format_file(&preset_values(&[(Id::Upscaler, 0), (Id::PassStats, 1)]));
         let (values, errors) = choices(&ours, &[false; COUNT]);
-        assert!(errors.is_empty() && values.contains(&(Id::Upscaler, 1)));
+        assert!(errors.is_empty() && values.contains(&(Id::Upscaler, 0)));
         assert!(!values.iter().any(|v| v.0 == Id::PassStats), "a DEVELOPER switch came back");
     }
 

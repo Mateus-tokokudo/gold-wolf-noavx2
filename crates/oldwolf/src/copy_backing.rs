@@ -488,6 +488,152 @@ pub(crate) fn submit_part(part: usize, from: std::time::Instant) -> std::time::I
 }
 pub(crate) static MEMORY_WAITS: AtomicU64 = AtomicU64::new(0);
 
+/// `OLDWOLF_MEMORY_RECOVER=0`: keep retrying for ever on refused memory, as before.
+pub(crate) fn memory_recover_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OLDWOLF_MEMORY_RECOVER").is_none_or(|v| v != "0"))
+}
+
+/// Reclaim order from least visual impact to most visual impact.
+/// Resting/dead render targets go first (on 4 GB cards they hold >50% of VRAM).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReclaimStage {
+    RestingTargets = 0,
+    SpareBuffers = 1,
+    LoadsKept = 2,
+    HotBlocks = 3,
+    TextureMips = 4,
+}
+
+impl ReclaimStage {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::RestingTargets,
+        Self::SpareBuffers,
+        Self::LoadsKept,
+        Self::HotBlocks,
+        Self::TextureMips,
+    ];
+
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::RestingTargets => "resting_targets",
+            Self::SpareBuffers => "spare_buffers",
+            Self::LoadsKept => "loads_kept",
+            Self::HotBlocks => "hot_blocks",
+            Self::TextureMips => "texture_mips",
+        }
+    }
+}
+
+/// Bounded retry and staged memory reclaim controller for allocation failures.
+/// Never constructed or touched while allocations succeed (zero per-frame cost).
+pub(crate) struct MemoryRecover {
+    enabled: bool,
+    brief_limit: u8,
+    brief_tries: u8,
+    next_stage: usize,
+    reclaimed: [u64; ReclaimStage::ALL.len()],
+}
+
+impl MemoryRecover {
+    pub(crate) const DEFAULT_BRIEF_RETRIES: u8 = 2;
+
+    pub(crate) fn new(fast_exhausted: bool) -> Self {
+        Self::with_enabled(
+            memory_recover_on(),
+            if fast_exhausted { 0 } else { Self::DEFAULT_BRIEF_RETRIES },
+        )
+    }
+
+    pub(crate) fn with_enabled(enabled: bool, brief_limit: u8) -> Self {
+        Self {
+            enabled,
+            brief_limit,
+            brief_tries: 0,
+            next_stage: 0,
+            reclaimed: [0; ReclaimStage::ALL.len()],
+        }
+    }
+
+    /// Advances recovery after a refused allocation.
+    /// Returns `true` to retry the operation, or `false` when all reclaim stages
+    /// are exhausted and this operation must be left out.
+    pub(crate) fn step(
+        &mut self,
+        mut brief_wait: impl FnMut(),
+        mut reclaim: impl FnMut(ReclaimStage) -> u64,
+    ) -> bool {
+        if !self.enabled {
+            brief_wait();
+            return true;
+        }
+        if self.brief_tries < self.brief_limit {
+            self.brief_tries += 1;
+            brief_wait();
+            return true;
+        }
+        while self.next_stage < ReclaimStage::ALL.len() {
+            let stage = ReclaimStage::ALL[self.next_stage];
+            self.next_stage += 1;
+            let bytes = reclaim(stage);
+            self.reclaimed[stage as usize] = self.reclaimed[stage as usize].saturating_add(bytes);
+            if bytes > 0 {
+                // Some of it is free only when the recordings and the work on the
+                // card that may use it are through: wait for that before more goes.
+                self.brief_tries = 0;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn any_reclaimed(&self) -> bool {
+        self.reclaimed.iter().any(|&b| b != 0)
+    }
+
+    pub(crate) fn total_reclaimed(&self) -> u64 {
+        self.reclaimed.iter().copied().sum()
+    }
+
+    /// Formats the single-line log summary reporting what was given back,
+    /// how many MiB, and what was left out.
+    pub(crate) fn format_line(&self, left_out: Option<&str>) -> String {
+        let mut parts = Vec::new();
+        for stage in ReclaimStage::ALL {
+            let bytes = self.reclaimed[stage as usize];
+            if bytes != 0 {
+                parts.push(format!("{}:{:.1}MiB", stage.name(), bytes as f64 / (1024.0 * 1024.0)));
+            }
+        }
+        let gave_back = if parts.is_empty() {
+            String::from("none")
+        } else {
+            parts.join(",")
+        };
+        let total_mib = self.total_reclaimed() as f64 / (1024.0 * 1024.0);
+        let left = left_out.unwrap_or("none");
+        format!(
+            "oldwolf memory full | gave_back={gave_back} total_mib={total_mib:.1} left_out={left}"
+        )
+    }
+
+    pub(crate) fn log(&self, left_out: Option<&str>) {
+        if left_out.is_none() && !self.any_reclaimed() {
+            return;
+        }
+        static DROPS: AtomicU64 = AtomicU64::new(0);
+        let print = if self.any_reclaimed() {
+            true
+        } else {
+            let n = DROPS.fetch_add(1, Relaxed) + 1;
+            n <= 16 || n.is_power_of_two()
+        };
+        if print {
+            eprintln!("{}", self.format_line(left_out));
+        }
+    }
+}
+
 pub(crate) fn note_memory_wait(error: &anyhow::Error) {
     let n = MEMORY_WAITS.fetch_add(1, Relaxed) + 1;
     if n <= 4 || n.is_power_of_two() {
@@ -495,12 +641,41 @@ pub(crate) fn note_memory_wait(error: &anyhow::Error) {
     }
 }
 
-pub(crate) fn wait_for_memory(gpu: &Gpu, error: &anyhow::Error) {
-    note_memory_wait(error);
-    reclaim_idle_buffers();
-    gpu.trim_memory_blocks();
-    crate::direct::service_window_paint();
-    std::thread::sleep(std::time::Duration::from_millis(32));
+pub(crate) fn wait_for_memory_recover(
+    gpu: &Arc<Gpu>,
+    error: &anyhow::Error,
+    recover: &mut MemoryRecover,
+    left_out_label: &str,
+) -> bool {
+    let keep_trying = recover.step(
+        || {
+            note_memory_wait(error);
+            reclaim_idle_buffers();
+            gpu.trim_memory_blocks();
+            crate::direct::service_window_paint();
+            std::thread::sleep(std::time::Duration::from_millis(32));
+        },
+        |stage| {
+            let freed = match stage {
+                ReclaimStage::SpareBuffers => {
+                    let mut b = reclaim_all_idle_buffers();
+                    b = b.saturating_add(crate::direct::reclaim_spare_host_buffers());
+                    gpu.trim_memory_blocks();
+                    b
+                }
+                ReclaimStage::LoadsKept => victory_hle::modules::kept::reclaim_all(),
+                ReclaimStage::HotBlocks => crate::guest::core_memory::hot::reclaim_all_blocks(gpu),
+                ReclaimStage::TextureMips => crate::direct::mip_events::reclaim_kept(Some(gpu)),
+                ReclaimStage::RestingTargets => 0,
+            };
+            crate::direct::service_window_paint();
+            freed
+        },
+    );
+    if !keep_trying {
+        recover.log(Some(left_out_label));
+    }
+    keep_trying
 }
 
 pub(crate) unsafe fn submit(
@@ -1356,6 +1531,35 @@ pub(crate) fn reclaim_idle_buffers() {
         let _time = timing::measure(timing::Phase::Residency);
         evict(&mut CACHE.lock().unwrap_or_else(|e| e.into_inner()), true);
     }
+}
+
+/// Evicts every currently idle cached copy buffer (`Arc::strong_count == 1`),
+/// scanning the full cache without the per-pass 64 MiB cap or frame age gate.
+/// Returns the bytes freed.
+pub(crate) fn reclaim_all_idle_buffers() -> u64 {
+    let mut dropped = Vec::new();
+    let mut freed = 0u64;
+    {
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<CacheKey> = cache
+            .entries
+            .iter()
+            .filter_map(|(&key, value)| {
+                (Arc::strong_count(&value.buffer) == 1).then_some(key)
+            })
+            .collect();
+        for key in keys {
+            if let Some(value) = cache.remove(&key) {
+                crate::fault::disposition(value.buffer.handle, "evicted-copy-oom");
+                EVICTIONS.fetch_add(1, Relaxed);
+                EVICT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+                freed = freed.saturating_add(value.buffer.size);
+                dropped.push(value);
+            }
+        }
+    }
+    drop(dropped);
+    freed
 }
 
 pub(crate) fn trim(gpu: &Gpu) {
@@ -3804,5 +4008,68 @@ mod copy_alias_tests {
             &[],
             &[],
         ));
+    }
+
+    #[test]
+    fn memory_recover_stage_order_and_single_line_log() {
+        const MIB: u64 = 1 << 20;
+        let mut recover = MemoryRecover::with_enabled(true, 2);
+        let mut waits = 0u32;
+        let mut visited = Vec::new();
+
+        // First 2 steps are brief retries without touching reclaim stages.
+        assert!(recover.step(|| waits += 1, |s| { visited.push(s); 0 }));
+        assert!(recover.step(|| waits += 1, |s| { visited.push(s); 0 }));
+        assert_eq!(waits, 2);
+        assert!(visited.is_empty());
+
+        // Stage 0 (RestingTargets) frees 1670 MiB -> returns true immediately so caller can retry.
+        assert!(recover.step(|| waits += 1, |s| {
+            visited.push(s);
+            match s {
+                ReclaimStage::RestingTargets => 1670 * MIB,
+                ReclaimStage::HotBlocks => 64 * MIB,
+                _ => 0,
+            }
+        }));
+        assert_eq!(visited, vec![ReclaimStage::RestingTargets]);
+
+        // What was given back may still be in use: two waits before more goes.
+        assert!(recover.step(|| waits += 1, |s| { visited.push(s); 0 }));
+        assert!(recover.step(|| waits += 1, |s| { visited.push(s); 0 }));
+        assert_eq!((waits, visited.len()), (4, 1));
+
+        // Next failure skips empty SpareBuffers & LoadsKept and stops at HotBlocks (64 MiB).
+        assert!(recover.step(|| waits += 1, |s| {
+            visited.push(s);
+            match s {
+                ReclaimStage::HotBlocks => 64 * MIB,
+                _ => 0,
+            }
+        }));
+        assert_eq!(
+            visited,
+            vec![
+                ReclaimStage::RestingTargets,
+                ReclaimStage::SpareBuffers,
+                ReclaimStage::LoadsKept,
+                ReclaimStage::HotBlocks,
+            ]
+        );
+
+        // Next failure tries TextureMips (0 bytes) and returns false (give up).
+        assert!(recover.step(|| waits += 1, |_| 0) && recover.step(|| waits += 1, |_| 0));
+        assert!(!recover.step(|| waits += 1, |s| {
+            visited.push(s);
+            0
+        }));
+        assert_eq!(visited, ReclaimStage::ALL.to_vec());
+
+        let line = recover.format_line(Some("NativeDraw(vs=1)"));
+        assert!(!line.contains('\n'));
+        assert_eq!(
+            line,
+            "oldwolf memory full | gave_back=resting_targets:1670.0MiB,hot_blocks:64.0MiB total_mib=1734.0 left_out=NativeDraw(vs=1)"
+        );
     }
 }

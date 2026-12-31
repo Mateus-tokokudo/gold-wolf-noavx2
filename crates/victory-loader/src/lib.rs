@@ -50,10 +50,14 @@ mod thunks;
 #[cfg(windows)]
 mod tls;
 #[cfg(windows)]
+mod null_data;
+#[cfg(windows)]
 pub mod write_sites;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(windows)]
+pub use null_data::set_script_interpreter;
 #[cfg(windows)]
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled, set_crash_context,

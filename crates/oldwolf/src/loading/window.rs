@@ -365,6 +365,22 @@ fn show(window: HWND, canvas: &Canvas, corner: POINT) -> bool {
     }
 }
 
+/// Keeps the title in its window as long as this one lies over it.
+struct Windowed;
+
+impl Windowed {
+    fn new() -> Self {
+        victory_hle::oldwolf_graphics::hold_full_screen(true);
+        Self
+    }
+}
+
+impl Drop for Windowed {
+    fn drop(&mut self) {
+        victory_hle::oldwolf_graphics::hold_full_screen(false);
+    }
+}
+
 /// Runs on a thread of its own until the screen goes.
 pub(super) fn run() {
     // SAFETY: this thread's own priority: the pipeline workers come first.
@@ -382,6 +398,7 @@ pub(super) fn run() {
         eprintln!("oldwolf loading screen | no window");
         return;
     };
+    let windowed = Windowed::new();
     let began = Instant::now();
     let mut screen: Option<Screen> = None;
     let mut visible = false;
@@ -445,6 +462,7 @@ pub(super) fn run() {
         ShowWindow(window, SW_HIDE);
         DestroyWindow(window);
     }
+    drop(windowed);
     println!(
         "oldwolf loading screen | {pictures} pictures, {:.1} ms each",
         work.as_secs_f64() * 1000.0 / f64::from(pictures.saturating_sub(1).max(1))

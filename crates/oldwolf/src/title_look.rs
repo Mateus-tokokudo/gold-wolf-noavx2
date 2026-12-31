@@ -18,7 +18,7 @@
 use std::{
     sync::{
         Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
@@ -47,6 +47,9 @@ pub(crate) mod white;
 /// The one build whose places are known.
 const TIMESTAMP: u32 = 1_794_606_036;
 const IMAGE_SIZE: u32 = 0x0B06_D000;
+
+/// The title's script interpreter, one function.
+const INTERPRETER: std::ops::Range<usize> = 0x3DE_2550..0x3DE_9BAB;
 
 /// Our page; 0: the places are not hooked.
 static PAGE: AtomicUsize = AtomicUsize::new(0);
@@ -397,6 +400,10 @@ pub(crate) unsafe fn install(base: usize, size: u32, timestamp: u32) {
     unsafe { white::install(base, size, timestamp) };
     // SAFETY: as above.
     unsafe { blocks::install(base, size, timestamp) };
+    // `OLDWOLF_SCRIPT_NULL=0`: a script that uses what it did not get ends the title, as before.
+    if known_build(size, timestamp) && std::env::var_os("OLDWOLF_SCRIPT_NULL").is_none_or(|v| v != "0") {
+        victory_loader::set_script_interpreter(base + INTERPRETER.start..base + INTERPRETER.end);
+    }
     if std::env::var_os("OLDWOLF_QUALITY_MENU").is_none_or(|v| v != "1") {
         return;
     }
@@ -447,11 +454,26 @@ pub(crate) fn scale_fits(percent: i64) -> bool {
     percent <= 66 || ROOM.load(Relaxed)
 }
 
-/// Whether the card and this run can do FSR.
-static FSR: AtomicBool = AtomicBool::new(false);
+/// Whether the card and this run can do FSR: [`NOT_SEEN`], [`FITS`], [`FAILS`].
+static FSR: AtomicU8 = AtomicU8::new(NOT_SEEN);
+const NOT_SEEN: u8 = 0;
+const FITS: u8 = 1;
+const FAILS: u8 = 2;
 
 pub(crate) fn fsr_fits() -> bool {
-    FSR.load(Relaxed)
+    FSR.load(Relaxed) == FITS
+}
+
+/// What a start does about FSR, and why it cannot have it. Only one that wants
+/// it tries it, so the title's own upscaler starts on every card.
+fn fsr_at_start(wanted: bool, can: bool, try_out: impl FnOnce() -> anyhow::Result<()>) -> (u8, Option<String>) {
+    match (wanted, can) {
+        (true, _) => match try_out() {
+            Ok(()) => (FITS, None),
+            Err(why) => (FAILS, Some(format!("{why:#}"))),
+        },
+        (false, can) => (if can { FITS } else { FAILS }, None),
+    }
 }
 
 /// Looks whether the card can do FSR, once it is open. The title picks its
@@ -459,13 +481,34 @@ pub(crate) fn fsr_fits() -> bool {
 /// starts with FSR has it from the first ones. A change later on costs a
 /// second set of targets for the better part of a minute.
 pub(crate) fn card(gpu: &Gpu) {
-    if fsr_fits() || !active() || !crate::direct::upscale::can(gpu) {
+    use crate::direct::upscale;
+    if FSR.load(Relaxed) != NOT_SEEN || !active() {
         return;
     }
-    FSR.store(true, Relaxed);
+    let wanted = live::int(Id::Upscaler) != 0;
+    if !wanted {
+        upscale::first_frames_over();
+    }
+    let (fsr, why) = fsr_at_start(wanted, upscale::can(gpu), || upscale::try_out(gpu));
+    FSR.store(fsr, Relaxed);
+    if let Some(why) = why {
+        println!("oldwolf fsr | not on this PC, the title starts with its own upscaler: {why}");
+    }
+    if fsr != FITS {
+        return;
+    }
     let page = PAGE.load(Relaxed);
     if page != 0 && kind_now() == 0 {
         write_table(page, true);
+    }
+}
+
+/// FSR could not be made while the title runs: it goes on with its own
+/// upscaler, by the way of a live change. Says so once.
+pub(crate) fn fsr_failed(why: &str) {
+    if FSR.swap(FAILS, Relaxed) != FAILS {
+        println!("oldwolf fsr | stopped working, the title goes on with its own upscaler: {why}");
+        *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     }
 }
 
@@ -491,7 +534,7 @@ fn scale_word(percent: i64) -> u32 {
 const CONSOLE_SCALE: f32 = 2.0 / 3.0;
 
 /// The table's words for the switches' present values.
-fn table(value: impl Fn(Id) -> i64) -> [u32; T_OWN / 4] {
+fn table(value: impl Fn(Id) -> i64, fsr: bool) -> [u32; T_OWN / 4] {
     let part = |id| value(id) as f32 / 100.0;
     let mut t = [0u32; T_OWN / 4];
     let mut set = |at: usize, v: u32| t[at / 4] = v;
@@ -519,7 +562,7 @@ fn table(value: impl Fn(Id) -> i64) -> [u32; T_OWN / 4] {
     let scale = scale_word(value(Id::RenderScale));
     set(T_SCALE, scale);
     set(T_FSR_SCALE, if scale == 0 { CONSOLE_SCALE.to_bits() } else { scale });
-    set(T_KIND, if value(Id::Upscaler) != 0 && fsr_fits() { FIDELITYFX } else { OWN });
+    set(T_KIND, if value(Id::Upscaler) != 0 && fsr { FIDELITYFX } else { OWN });
     t
 }
 
@@ -530,7 +573,7 @@ const TARGET_WORDS: [usize; 3] = [T_SCALE, T_FSR_SCALE, T_KIND];
 /// [`TARGET_WORDS`]. `true`: one of those was left as it is and is another now.
 fn write_table(page: usize, targets: bool) -> bool {
     let mut left = false;
-    for (n, word) in table(live::int).into_iter().enumerate() {
+    for (n, word) in table(live::int, fsr_fits()).into_iter().enumerate() {
         let at = (page as *mut u32).wrapping_add(n);
         // SAFETY: the start of our own page; whole aligned words.
         unsafe {
@@ -819,7 +862,7 @@ mod tests {
 
     #[test]
     fn look_table_of_the_console_changes_nothing() {
-        let t = table(live::default_value);
+        let t = table(live::default_value, false);
         let one = 1f32.to_bits();
         assert!(t[..32].iter().all(|&w| w == one));
         assert_eq!(t[T_SETTING / 4], one);
@@ -827,6 +870,33 @@ mod tests {
         assert!((t[T_LEVEL / 4] as i32) < 0 && (t[T_LEVEL / 4 + 1] as i32) < 0);
         assert_eq!([t[T_CROWD_CAP / 4], t[T_CROWD / 4], t[T_TRAFFIC / 4]], [one; 3]);
         assert_eq!([t[T_SCALE / 4], t[T_KIND / 4]], [0, OWN]);
+    }
+
+    /// A player who chose FSR on a card that cannot have it plays with the
+    /// title's own upscaler, and the log says why.
+    #[test]
+    fn look_fsr_that_fails_leaves_the_titles_own_upscaler() {
+        let chosen = |id| if id == Id::Upscaler { 1 } else { live::default_value(id) };
+        let kind = |fsr| table(chosen, fsr == FITS)[T_KIND / 4];
+
+        let (fsr, why) = fsr_at_start(true, true, || Err(anyhow::anyhow!("out of memory").context("FSR 3.1")));
+        assert_eq!((kind(fsr), why.as_deref()), (OWN, Some("FSR 3.1: out of memory")));
+        let own = table(|id| if id == Id::Upscaler { 0 } else { live::default_value(id) }, true);
+        assert_eq!(table(chosen, false), own, "the same start as with 0");
+
+        let (fsr, why) = fsr_at_start(true, true, || Ok(()));
+        assert_eq!((kind(fsr), why), (FIDELITYFX, None));
+        // Nobody asked for it: it is not tried, and cannot keep the title from starting.
+        let not_tried = || -> anyhow::Result<()> { panic!("tried without being asked for") };
+        assert_eq!(fsr_at_start(false, true, not_tried), (FITS, None));
+        assert_eq!(fsr_at_start(false, false, not_tried), (FAILS, None));
+
+        // While it runs: the title is asked for its own upscaler, once.
+        fsr_failed("no memory for the upscaler's images");
+        assert!(!fsr_fits());
+        assert!(ASKED.lock().unwrap().take().is_some());
+        fsr_failed("again");
+        assert!(ASKED.lock().unwrap().is_none());
     }
 
     #[test]

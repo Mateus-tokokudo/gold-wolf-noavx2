@@ -17,14 +17,17 @@ type Step = (&'static str, fn(&mut Vec<u32>));
 
 /// The steps behind the translation that a program can ask for, in their order.
 /// Each looks for the exact form that the translation gives.
-const STEPS: [Step; 8] = [
+///
+/// `e5` is none of them: it marks the program that the title also draws into
+/// R9G9B9E5. Its colour becomes those bits when a pipeline for such a target is
+/// made (`GraphicsRecipe`), so its pipeline for RGBA16F writes a colour.
+const STEPS: [Step; 7] = [
     ("quad", crate::picture::quad),
     ("cap", crate::picture::cascade),
     ("hiz", crate::picture::overread),
     ("fog", |words| crate::picture::fog(words)),
     ("fognan", crate::picture::fog_nan),
     ("noraw", |words| crate::picture::noraw(words)),
-    ("e5", crate::picture::e5_pack),
     ("taa", |words| _ = crate::tile::apply(words)),
 ];
 
@@ -105,7 +108,12 @@ impl Program {
     }
 
     pub fn filename(hash: &str) -> String {
-        let form = if rays(hash).is_some() { "rays1" } else { "clean4" };
+        let form = match rays(hash) {
+            Some(_) => "rays1",
+            // The files named clean4 hold it packed for every target.
+            None if get(hash).has("e5") => "clean5",
+            None => "clean4",
+        };
         format!("{}.{form}-{}.owc", &hash[..32], env!("OLDWOLF_SPIRV_V2_STAMP"))
     }
 }
@@ -278,7 +286,10 @@ fn a_program_of_the_package_is_the_tested_one_made_shorter() {
             };
             let program = with_clean(|| crate::direct::bindless::Prepared::load_unthrottled(made.path(), &container)).unwrap();
             let at = program.cached_path().unwrap();
-            let new = module(at).unwrap();
+            let mut new = module(at).unwrap();
+            if get(&hash).has("e5") {
+                crate::picture::e5_pack(&mut new);
+            }
             std::fs::remove_file(at).unwrap();
             let mut wanted = old.clone();
             crate::carry_mask::before_carry(&mut wanted);
@@ -296,6 +307,57 @@ fn a_program_of_the_package_is_the_tested_one_made_shorter() {
     wrong.iter().for_each(|line| println!("{line}"));
     println!("same={} shorter={} other={} without a tested file={}", same.load(Relaxed), shorter.load(Relaxed), wrong.len(), without.load(Relaxed));
     assert!(same.load(Relaxed) > 0 && wrong.is_empty());
+}
+
+/// The hair copy (`f79e8a2e`) has a pipeline for R9G9B9E5, which FSR's picture
+/// is, and one for RGBA16F, the title's own upscaler's. Packed for both, the
+/// bits went into the red of RGBA16F: people glowed red.
+#[test]
+fn only_a_shared_exponent_target_takes_packed_bits() {
+    let hash = format!("{:0<64}", "f79e8a2e8c379374");
+    let program = get(&hash);
+    assert!(program.has("e5"));
+    assert!(Program::filename(&hash).contains(".clean5-"), "not the packed file of an older package");
+
+    // A colour of four floats written to location 0.
+    let mut w = vec![0x0723_0203, 0x0001_0500, 0, 100, 0];
+    let mut op = |code: u32, args: &[u32]| crate::picture::emit(&mut w, code, args);
+    op(11, &[1, u32::from_le_bytes(*b"GLSL"), u32::from_le_bytes(*b".std"), u32::from_le_bytes(*b".450"), 0]);
+    op(15, &[4, 20, 0, 9]);
+    op(71, &[9, 30, 0]);
+    op(20, &[2]);
+    op(21, &[3, 32, 0]);
+    op(22, &[4, 32]);
+    op(23, &[5, 4, 4]);
+    op(32, &[6, 3, 5]);
+    op(32, &[7, 3, 4]);
+    for channel in 0..4 {
+        op(43, &[3, 10 + channel, channel]);
+        op(43, &[4, 14 + channel, (0.25 * channel as f32).to_bits()]);
+    }
+    op(59, &[6, 9, 3]);
+    op(54, &[8, 20, 0, 19]);
+    op(248, &[21]);
+    for channel in 0..4 {
+        op(65, &[7, 30 + channel, 9, 10 + channel]);
+        op(62, &[30 + channel, 14 + channel]);
+    }
+    op(253, &[]);
+    op(56, &[]);
+
+    // The type of what the output variable points at.
+    let written = |w: &[u32]| {
+        let pointer = crate::picture::instructions(w).find(|a| a[0] as u16 == 59 && a[2] == 9).unwrap()[1];
+        crate::picture::instructions(w).find(|a| a[0] as u16 == 32 && a[1] == pointer).unwrap()[3]
+    };
+    assert!(finish(program, &mut w).iter().all(|step| *step != "e5"));
+    assert_eq!(written(&w), 5, "the file holds the colour");
+    let mut bits = w.clone();
+    crate::picture::e5_pack(&mut bits);
+    assert_eq!(written(&bits), 3, "R9G9B9E5 takes one whole number");
+    let once = bits.clone();
+    crate::picture::e5_pack(&mut bits);
+    assert_eq!(bits, once, "a file that is packed already stays as it is");
 }
 
 #[test]

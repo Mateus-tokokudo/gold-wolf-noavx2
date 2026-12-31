@@ -145,6 +145,16 @@ pub(super) fn trim_idle_arenas() {
     if !trim_enabled() {
         return;
     }
+    let _ = trim_idle_arenas_keep(KEEP_FREE_ARENAS);
+}
+
+/// Releases every completely idle upload arena (including the ones normally kept
+/// warm) when memory is exhausted. Returns the bytes returned to Windows.
+pub(super) fn trim_all_idle_arenas() -> u64 {
+    trim_idle_arenas_keep(0)
+}
+
+fn trim_idle_arenas_keep(keep: usize) -> u64 {
     let mut to_free = Vec::new();
     {
         let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
@@ -152,7 +162,7 @@ pub(super) fn trim_idle_arenas() {
         let mut idx = 0;
         while idx < arenas.len() {
             if arenas[idx].taken.iter().all(|&t| !t) {
-                if free_kept < KEEP_FREE_ARENAS {
+                if free_kept < keep {
                     free_kept += 1;
                     idx += 1;
                 } else {
@@ -170,7 +180,9 @@ pub(super) fn trim_idle_arenas() {
             }
         }
     }
+    let mut freed = 0u64;
     for (at, len) in to_free {
+        freed = freed.saturating_add(len as u64);
         crate::copy_backing::write_watch::freeing(at, len);
         // SAFETY: arena has zero live blocks, GPU fence completed, and no active Vulkan host import.
         unsafe {
@@ -181,4 +193,5 @@ pub(super) fn trim_idle_arenas() {
             );
         }
     }
+    freed
 }

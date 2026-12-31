@@ -11,8 +11,9 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize
 use std::sync::{LazyLock, Mutex};
 
 use super::{
-    A, B, DOWN, KeyState, LEFT_SHOULDER, PADS, PadOverlay, PadState, RIGHT_SHOULDER, RIGHT_STICK,
-    UP, VehicleSeat, fallback_for_seat, lock, merged, note_input_source, now, pads_only,
+    A, B, DOWN, KeyState, LEFT_SHOULDER, MouseButtons, PADS, PadOverlay, PadState, RIGHT_SHOULDER,
+    RIGHT_STICK, UP, VehicleSeat, fallback_for_seat, lock, merged, note_input_source, now,
+    pads_only,
 };
 
 const DEFAULT_MOUSE_SENS: f32 = 0.0015;
@@ -889,6 +890,38 @@ fn overlay_mouse_mapping(
     }
 }
 
+#[cfg(test)]
+pub(super) fn overlay_mouse_mapping_for_test(
+    seat: VehicleSeat,
+    wheel_active: bool,
+    lmb: bool,
+    rmb: bool,
+    mmb: bool,
+) -> (u32, f32, f32) {
+    overlay_mouse_mapping(seat, wheel_active, lmb, rmb, mmb)
+}
+
+#[cfg(windows)]
+fn overlay_pad_with_bindings(
+    seat: VehicleSeat,
+    wheel_active: bool,
+    mouse: MouseButtons,
+    wheel_vk: Option<u8>,
+    bindings: Option<&super::mnk::Bindings>,
+) -> PadState {
+    if let Some(b) = bindings {
+        return super::pad_from_bindings(b, &[], mouse, wheel_vk, seat, wheel_active, false);
+    }
+    let (buttons, left_trigger, right_trigger) =
+        overlay_mouse_mapping(seat, wheel_active, mouse.lmb, mouse.rmb, mouse.mmb);
+    PadState {
+        buttons,
+        left_trigger,
+        right_trigger,
+        ..Default::default()
+    }
+}
+
 fn ui_phase_ready(start_us: u64, ctx: WheelStepCtx) -> bool {
     let elapsed_us = ctx.now_us.saturating_sub(start_us);
     if elapsed_us >= UI_PHASE_FALLBACK_US {
@@ -1752,12 +1785,40 @@ pub(super) fn sample_overlay(
             let lmb = phys_lmb && !SWALLOW_LMB.load(Ordering::Relaxed);
             let rmb = phys_rmb && !SWALLOW_RMB.load(Ordering::Relaxed);
             let mmb = phys_mmb && !SWALLOW_MMB.load(Ordering::Relaxed);
-            let (mut buttons, left_trigger, right_trigger) =
-                overlay_mouse_mapping(seat, wheel_active, lmb, rmb, mmb);
-            // Also apply any bindable WheelUp/WheelDown gameplay buttons from bindings.ini.
-            if !wheel_active {
-                buttons |= super::mnk::sample_wheel_buttons();
-            }
+            let mouse = MouseButtons {
+                lmb,
+                rmb,
+                mmb,
+                xb1: phys_xb1,
+                xb2: phys_xb2,
+            };
+            let wheel_vk = if !wheel_active {
+                super::mnk::poll_wheel_key()
+            } else {
+                None
+            };
+            let overlay_pad = if super::full_bindings_enabled() {
+                let b = super::mnk::current_bindings();
+                overlay_pad_with_bindings(seat, wheel_active, mouse, wheel_vk, b.as_deref())
+            } else {
+                let (mut buttons, left_trigger, right_trigger) =
+                    overlay_mouse_mapping(seat, wheel_active, lmb, rmb, mmb);
+                if let Some(wk) = wheel_vk
+                    && let Some(b) = super::mnk::current_bindings()
+                {
+                    buttons |= b
+                        .buttons
+                        .iter()
+                        .filter(|&&(vk, _)| vk == wk)
+                        .fold(0, |v, &(_, bit)| v | bit);
+                }
+                PadState {
+                    buttons,
+                    left_trigger,
+                    right_trigger,
+                    ..Default::default()
+                }
+            };
 
             let wheel = {
                 let mut ws = lock(&WHEEL_STATE);
@@ -1770,8 +1831,8 @@ pub(super) fn sample_overlay(
                         pads,
                         keys,
                         seat,
-                        left_trigger,
-                        right_trigger,
+                        overlay_pad.left_trigger,
+                        overlay_pad.right_trigger,
                     );
                     let ctx = WheelStepCtx {
                         now_us: now(),
@@ -1787,16 +1848,18 @@ pub(super) fn sample_overlay(
             };
             PadOverlay {
                 pad: PadState {
-                    buttons,
-                    left_trigger,
-                    right_trigger,
+                    buttons: overlay_pad.buttons,
+                    left_trigger: overlay_pad.left_trigger,
+                    right_trigger: overlay_pad.right_trigger,
+                    left_x: overlay_pad.left_x,
+                    left_y: overlay_pad.left_y,
                     right_x: wheel.right_x,
                     right_y: wheel.right_y,
-                    ..Default::default()
                 },
                 lt_override: wheel.lt_override,
                 rt_override: wheel.rt_override,
                 seat,
+                wheel_active,
             }
         }
     }
@@ -1875,5 +1938,101 @@ mod tests {
         assert!(!should_capture_mouse(true, true, true, true));
         assert!(!should_capture_mouse(true, false, true, false));
         assert!(!should_capture_mouse(false, true, true, false));
+    }
+
+    #[test]
+    fn menu_mode_mouse_click_back_tabs_and_wheel_work_as_today() {
+        let mut ui = UiState::default();
+        let ctx = WheelStepCtx {
+            now_us: 100_000,
+            engine_time_ms: Some(100),
+            pad_delivered_ts: 90_000,
+            ..Default::default()
+        };
+        ui.on_lmb_down_norm(UiMode::Menu, 50, 50, [0.5, 0.5], ctx);
+        let (pad, _) = ui.step(
+            UiMode::Menu,
+            ctx,
+            PhysMouseButtons { lmb: true, ..Default::default() },
+        );
+        assert_eq!(pad.buttons, A);
+
+        ui.reset();
+        ui.on_rmb_down(UiMode::Menu, ctx);
+        let (pad, _) = ui.step(
+            UiMode::Menu,
+            ctx,
+            PhysMouseButtons { rmb: true, ..Default::default() },
+        );
+        assert_eq!(pad.buttons, B);
+
+        ui.reset();
+        ui.on_xbutton_down(UiMode::Menu, 1, ctx);
+        let (pad, _) = ui.step(
+            UiMode::Menu,
+            ctx,
+            PhysMouseButtons { xb1: true, ..Default::default() },
+        );
+        assert_eq!(pad.buttons, LEFT_SHOULDER);
+
+        ui.reset();
+        ui.queue_wheel(UiMode::Menu, 120, false);
+        let (pad, _) = ui.step(UiMode::Menu, ctx, PhysMouseButtons::default());
+        assert_eq!(pad.buttons, UP);
+    }
+
+    #[test]
+    fn radial_wheel_mouse_aim_and_scroll_override_work_as_today() {
+        let mut ws = WheelState::default();
+        let ctx = WheelStepCtx {
+            now_us: 100_000,
+            engine_time_ms: Some(100),
+            pad_delivered_ts: 90_000,
+            base_lt: 0.0,
+            base_rt: 0.0,
+        };
+        let first = step_radial_wheel(&mut ws, true, 0, 0, DEFAULT_WHEEL_SENS, ctx);
+        assert_eq!((first.right_x, first.right_y), (0.0, 0.0));
+
+        queue_wheel_scroll(&mut ws, -120, false);
+        let second = step_radial_wheel(&mut ws, true, 60, 0, DEFAULT_WHEEL_SENS, ctx);
+        assert!(second.right_x >= WHEEL_MIN_DEFLECTION);
+        assert_eq!(second.rt_override, Some(1.0));
+        assert_eq!(second.lt_override, None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn overlay_pad_obeys_rebound_mouse_buttons_and_wheel_axes() {
+        let custom = super::super::mnk::parse_lenient(
+            "RS = Mouse4\nRT = Mouse5\nLT = Mouse3\nMoveUp = Mouse1\nMoveDown = WheelDown\n",
+        )
+        .bindings;
+        let pad = overlay_pad_with_bindings(
+            VehicleSeat::None,
+            false,
+            MouseButtons {
+                lmb: true,
+                rmb: false,
+                mmb: true,
+                xb1: true,
+                xb2: true,
+            },
+            None,
+            Some(&custom),
+        );
+        assert_eq!(pad.buttons, RIGHT_STICK);
+        assert_eq!(pad.left_trigger, 1.0);
+        assert_eq!(pad.right_trigger, 1.0);
+        assert_eq!(pad.left_y, 1.0);
+
+        let wheel_pad = overlay_pad_with_bindings(
+            VehicleSeat::Driver,
+            false,
+            MouseButtons::default(),
+            Some(super::super::mnk::WHEEL_DOWN),
+            Some(&custom),
+        );
+        assert_eq!(wheel_pad.left_trigger, 1.0);
     }
 }

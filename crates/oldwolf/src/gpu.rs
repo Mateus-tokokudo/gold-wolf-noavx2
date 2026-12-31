@@ -86,6 +86,8 @@ pub(crate) struct Gpu {
     pub(crate) depth_writer: crate::depth_write::Writer,
     pub(crate) buffer_views: crate::buffer_views::BufferViews,
     memory_budget: bool,
+    /// The driver can be told not to take the whole screen for a window that covers it.
+    pub(crate) full_screen_choice: bool,
     pub(crate) resting: Option<Resting>,
     allocations: [AllocationCounter; 9],
     budgeted_import_bytes: AtomicU64,
@@ -137,13 +139,29 @@ impl Resting {
     }
 
     /// What is in use of the card, from what the driver says is on it.
-    fn in_use(&self, on_card: u64) -> u64 {
+    /// `shared_room`: what Windows can still move into system memory.
+    fn in_use(&self, on_card: u64, shared_room: u64) -> u64 {
         let ours = self.bytes.load(Relaxed);
         if on_card >= ours {
             self.beside.store(on_card - ours, Relaxed);
         }
-        (ours + self.beside.load(Relaxed)).saturating_sub(self.idle.load(Relaxed))
+        let all = ours + self.beside.load(Relaxed);
+        all.saturating_sub(resting_free(all, on_card, self.idle.load(Relaxed), shared_room))
     }
+}
+
+/// How much of what rests counts as free. Windows makes room on the card by
+/// moving it into the memory shared with the processor, so only what is out
+/// already or fits there. On a PC with 16 GB that memory is full as well: 979
+/// MiB rested, all counted as free, and the card refused 50 KiB for ever.
+fn resting_free(all: u64, on_card: u64, idle: u64, shared_room: u64) -> u64 {
+    idle.min(all.saturating_sub(on_card).saturating_add(shared_room))
+}
+
+/// `OLDWOLF_REST_NEEDS_ROOM=0`: all that rests counts as free, as before.
+fn rest_needs_room() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OLDWOLF_REST_NEEDS_ROOM").is_none_or(|v| v != "0"))
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -194,6 +212,20 @@ struct AllocationCounter {
     bytes: AtomicU64,
 }
 
+/// When the memory was last refused, in ms of `now_ms`. 0: never.
+static LAST_REFUSED_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// The graphics memory was asked for and refused in the last 3 seconds.
+pub(crate) fn memory_refused_lately() -> bool {
+    let last = LAST_REFUSED_MS.load(Relaxed);
+    last != 0 && now_ms().saturating_sub(last) < 3000
+}
+
 impl Gpu {
     pub(crate) fn entry(&self) -> &Entry {
         self._loader.as_ref().expect("Vulkan loader")
@@ -214,6 +246,11 @@ impl Gpu {
             .application_name(c"Oldwolf")
             .api_version(vk::API_VERSION_1_3);
         let mut extensions = vec![ash::khr::surface::NAME.as_ptr(), ash::khr::win32_surface::NAME.as_ptr()];
+        let surface_choices = unsafe { loader.enumerate_instance_extension_properties(None)? }.iter()
+            .any(|ext| ext.extension_name_as_c_str().ok() == Some(ash::khr::get_surface_capabilities2::NAME));
+        if surface_choices {
+            extensions.push(ash::khr::get_surface_capabilities2::NAME.as_ptr());
+        }
         let address_diagnostics = crate::fault::enabled()
             && unsafe { loader.enumerate_instance_extension_properties(None)? }.iter()
                 .any(|ext| ext.extension_name_as_c_str().ok() == Some(ash::ext::debug_utils::NAME));
@@ -237,7 +274,7 @@ impl Gpu {
         let instance =
             unsafe { loader.create_instance(&info, crate::heap::of_driver()) }.context("create Vulkan 1.3 instance")?;
         let messenger = address_diagnostics.then(|| crate::fault::Messenger::new(&loader, &instance)).flatten();
-        match Self::open_device(&instance, messenger.is_some()) {
+        match Self::open_device(&instance, messenger.is_some(), surface_choices) {
             Ok(mut gpu) => {
                 gpu.address_messenger = messenger;
                 gpu._loader = Some(loader);
@@ -252,7 +289,7 @@ impl Gpu {
         }
     }
 
-    fn open_device(instance: &Instance, address_diagnostics: bool) -> Result<Self> {
+    fn open_device(instance: &Instance, address_diagnostics: bool, surface_choices: bool) -> Result<Self> {
         let mut candidates = Vec::new();
         for physical in unsafe { instance.enumerate_physical_devices()? } {
             let props = unsafe { instance.get_physical_device_properties(physical) };
@@ -277,7 +314,7 @@ impl Gpu {
         for (_, physical, properties, driver, subgroup_size) in candidates {
             let name = properties.device_name_as_c_str()?.to_string_lossy();
             let driver_name = driver.driver_info_as_c_str()?.to_string_lossy();
-            match Self::open_candidate(instance, physical, properties, subgroup_size, address_diagnostics) {
+            match Self::open_candidate(instance, physical, properties, subgroup_size, address_diagnostics, surface_choices) {
                 Ok(gpu) => {
                     println!("oldwolf gpu {name} | {driver_name} | subgroup={subgroup_size} host-import={} push-descriptors={} eds3={}",
                         gpu.host_alignment.is_some(), gpu.push_descriptors.is_some(), gpu.eds3.is_some());
@@ -294,6 +331,7 @@ impl Gpu {
         properties: vk::PhysicalDeviceProperties,
         subgroup_size: u32,
         address_diagnostics: bool,
+        surface_choices: bool,
     ) -> Result<Self>
     {
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
@@ -459,7 +497,11 @@ impl Gpu {
         if mutable_swapchain {
             extensions.push(ash::khr::swapchain_mutable_format::NAME.as_ptr());
         }
-        eprintln!("oldwolf swapchain device extension | mutable_format={mutable_swapchain}");
+        let full_screen_choice = surface_choices && offers(ash::ext::full_screen_exclusive::NAME);
+        if full_screen_choice {
+            extensions.push(ash::ext::full_screen_exclusive::NAME.as_ptr());
+        }
+        eprintln!("oldwolf swapchain device extension | mutable_format={mutable_swapchain} full_screen_choice={full_screen_choice}");
         if device_fault { extensions.push(ash::ext::device_fault::NAME.as_ptr()); }
         if address_reporting { extensions.push(ash::ext::device_address_binding_report::NAME.as_ptr()); }
         if image_atomic64 {
@@ -741,6 +783,7 @@ impl Gpu {
             depth_writer: Default::default(),
             buffer_views,
             memory_budget,
+            full_screen_choice,
             resting,
             allocations: Default::default(),
             budgeted_import_bytes: AtomicU64::new(0),
@@ -917,10 +960,18 @@ impl Gpu {
     /// `(usage, budget)` as the driver counts them, via `VK_EXT_memory_budget`,
     /// without what rests ([`Resting`]).
     pub(crate) fn driver_usage_and_budget(&self, heap: u32) -> Option<(u64, u64)> {
-        let (usage, budget) = self.raw_heap_budget(heap)?;
+        let now = self.raw_budgets()?;
+        let (usage, budget) = (now.heap_usage[heap as usize], now.heap_budget[heap as usize]);
         match &self.resting {
             Some(resting) if self.primary_vram().is_some_and(|(primary, _)| primary == heap) => {
-                Some((resting.in_use(usage), budget))
+                let shared_room = self.memory.memory_heaps_as_slice().iter().enumerate()
+                    .filter(|(_, heap)| !heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+                    .max_by_key(|(_, heap)| heap.size)
+                    .filter(|_| rest_needs_room())
+                    .map_or(u64::MAX, |(shared, _)| now.heap_budget[shared]
+                        .saturating_sub(now.heap_usage[shared])
+                        .saturating_sub(crate::image_memory::nonlocal_reserve()));
+                Some((resting.in_use(usage, shared_room), budget))
             }
             _ => Some((usage, budget)),
         }
@@ -928,13 +979,19 @@ impl Gpu {
 
     /// Unadjusted heap estimate. Does not identify resident allocations.
     pub(crate) fn raw_heap_budget(&self, heap: u32) -> Option<(u64, u64)> {
+        let now = self.raw_budgets()?;
+        Some((now.heap_usage[heap as usize], now.heap_budget[heap as usize]))
+    }
+
+    fn raw_budgets(&self) -> Option<vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'static>> {
         if !self.memory_budget {
             return None;
         }
         let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
         let mut info = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
         unsafe { self.instance.get_physical_device_memory_properties2(self.physical, &mut info) };
-        Some((budget.heap_usage[heap as usize], budget.heap_budget[heap as usize]))
+        budget.p_next = std::ptr::null_mut();
+        Some(budget)
     }
 
     /// Primary device-local `(heap_index, memory_type_index)` (largest VRAM heap).
@@ -983,12 +1040,22 @@ impl Gpu {
             .can_fit(memory_type, bytes, alignment)
     }
 
+    /// What the memory holds, at the first refusals and then ever more rarely: a card that
+    /// stays full is asked thousands of times (200 MB of these lines in 3 minutes).
     pub(crate) fn report_memory(&self, operation: &str) {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if !operation.starts_with("periodic") {
+            LAST_REFUSED_MS.store(now_ms(), Relaxed);
+        }
+        let n = N.fetch_add(1, Relaxed) + 1;
+        if n > 8 && !n.is_power_of_two() {
+            return;
+        }
         let groups = self.allocations.each_ref().map(|stats| {
             (stats.live.load(Relaxed), stats.bytes.load(Relaxed))
         });
         eprintln!(
-            "oldwolf Vulkan memory | {operation} live={} limit={} imports={:?} mapped={:?} buffers={:?} images={:?} host_copies={:?} scratch_local={:?} scratch_host={:?} (count, bytes)",
+            "oldwolf Vulkan memory | n={n} {operation} live={} limit={} imports={:?} mapped={:?} buffers={:?} images={:?} host_copies={:?} scratch_local={:?} scratch_host={:?} (count, bytes)",
             self.allocation_count(),
             self.properties.limits.max_memory_allocation_count,
             groups[0], groups[1], groups[2], groups[3], groups[4], groups[5], groups[6],
@@ -1025,5 +1092,22 @@ impl Drop for Gpu {
             drop(self.address_messenger.take());
             self.instance.destroy_instance(crate::heap::of_driver());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resting_free;
+
+    #[test]
+    fn what_rests_is_free_only_where_windows_can_move_it() {
+        const MIB: u64 = 1 << 20;
+        // 32 GB of RAM: room for all of it, as before.
+        assert_eq!(resting_free(7171 * MIB, 7171 * MIB, 1303 * MIB, 5000 * MIB), 1303 * MIB);
+        // 16 GB, both full: nothing is free.
+        assert_eq!(resting_free(7171 * MIB, 7171 * MIB, 979 * MIB, 0), 0);
+        // Part of it is in system memory already, and 100 MiB more fit.
+        assert_eq!(resting_free(7171 * MIB, 6771 * MIB, 979 * MIB, 100 * MIB), 500 * MIB);
+        assert_eq!(resting_free(0, 7171 * MIB, 979 * MIB, u64::MAX), 979 * MIB);
     }
 }

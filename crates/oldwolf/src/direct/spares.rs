@@ -68,6 +68,18 @@ pub(super) fn take() -> Vec<Command> {
     room.unwrap_or_default()
 }
 
+/// Drops all spare command list buffers and returns the host bytes freed.
+pub(super) fn clear() -> u64 {
+    let (dropped, freed) = {
+        let mut spares = SPARES.lock().unwrap_or_else(|e| e.into_inner());
+        let freed = spares.bytes as u64;
+        spares.bytes = 0;
+        (std::mem::take(&mut spares.room), freed)
+    };
+    drop(dropped);
+    freed
+}
+
 /// The log line, for `frames` frames.
 pub(super) fn report(frame: u64, frames: f64) {
     let [reused, none, let_go] = COUNTS.each_ref().map(|count| count.swap(0, Relaxed) as f64 / frames);
@@ -108,5 +120,16 @@ mod tests {
         spares.next();
         assert!(spares.put(Vec::with_capacity(MOST_BYTES / size_of::<Command>() + 1)).is_some());
         assert!(spares.bytes <= MOST_BYTES);
+    }
+
+    #[test]
+    fn clear_releases_held_spare_bytes() {
+        let _ = clear();
+        let buf: Vec<Command> = Vec::with_capacity(128);
+        let expected = bytes(&buf) as u64;
+        assert!(SPARES.lock().unwrap_or_else(|e| e.into_inner()).put(buf).is_none());
+        let freed = clear();
+        assert!(freed >= expected);
+        assert_eq!(clear(), 0);
     }
 }

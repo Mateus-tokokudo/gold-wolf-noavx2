@@ -57,6 +57,12 @@ pub(super) enum Mail {
         why: &'static str,
         done: Arc<(std::sync::Mutex<Option<(u64, u64)>>, std::sync::Condvar)>,
     },
+    /// Emergency staged memory reclaim requested by a recorder hitting OOM.
+    ReclaimMemory {
+        stage: crate::copy_backing::ReclaimStage,
+        failed: Instant,
+        done: Arc<(std::sync::Mutex<Option<u64>>, std::sync::Condvar)>,
+    },
 }
 
 /// One value of the timeline: segments, and the fences they complete.
@@ -123,6 +129,8 @@ struct Retired {
 const GROUPS: usize = 3;
 /// Textures in a command buffer when the end of the one with all of them failed.
 const AGAIN_AT_ONCE: usize = 64;
+/// The most bytes that `vkCmdUpdateBuffer` takes.
+const UPDATE_AT_ONCE: usize = 65536;
 /// Segments after which a group goes without waiting for the GPU.
 const GROUP_SEGMENTS: usize = 16;
 
@@ -370,6 +378,120 @@ impl Order<'_> {
                 let (lock, cv) = &*done;
                 *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(reclaimed);
                 cv.notify_all();
+            }
+            Mail::ReclaimMemory { stage, failed, done } => {
+                let freed = self.shared.given_since(failed).unwrap_or_else(|| {
+                    let freed = self.reclaim_memory_stage(stage, true);
+                    self.shared.note_given(freed)
+                });
+                let (lock, cv) = &*done;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(freed);
+                cv.notify_all();
+            }
+        }
+    }
+
+    /// Waits for all already-submitted batches to finish and retire on the GPU
+    /// without calling `flush()` (safe inside `send_group` / `descriptors`).
+    fn wait_submitted_idle(&mut self) {
+        let shared = self.shared;
+        let target = shared.submitted.load(Ordering::Acquire);
+        let started = Instant::now();
+        while shared.retired.load(Ordering::Acquire) < target
+            && !shared.stopping()
+            && !self.owner.removed.load(Ordering::Acquire)
+        {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        self.outside += started.elapsed();
+        self.settle();
+        let d = &shared.gpu.device;
+        let _submit = crate::guest::core_memory::enabled().then(crate::guest::core_memory::submit_lock);
+        unsafe {
+            let _ = d.queue_wait_idle(shared.gpu.queue);
+            if let Some((queue, _)) = shared.gpu.lanes {
+                let _ = d.queue_wait_idle(queue);
+            }
+        }
+    }
+
+    /// Runs one staged memory reclaim step on the order thread.
+    /// `can_drain`: true outside `send_group`, false inside `send_group`/`descriptors`
+    /// where calling `flush()` would recurse.
+    fn reclaim_memory_stage(&mut self, stage: crate::copy_backing::ReclaimStage, can_drain: bool) -> u64 {
+        use crate::copy_backing::ReclaimStage;
+        match stage {
+            ReclaimStage::SpareBuffers => self.shared.reclaim_spare_buffers(),
+            ReclaimStage::LoadsKept => victory_hle::modules::kept::reclaim_all(),
+            ReclaimStage::HotBlocks => {
+                if can_drain {
+                    self.drain("memory full");
+                } else {
+                    self.wait_submitted_idle();
+                }
+                crate::guest::core_memory::hot::reclaim_all_blocks(&self.shared.gpu)
+            }
+            ReclaimStage::TextureMips => {
+                if can_drain {
+                    self.drain("memory full");
+                }
+                self.wait_submitted_idle();
+                // Held on to while images go at once: nobody begins to record.
+                let tickets = lock(&self.shared.tickets);
+                let drop_retired_now = tickets.open.is_empty();
+                let tickets = drop_retired_now.then_some(tickets);
+                if drop_retired_now {
+                    self.retired.clear();
+                } else {
+                    self.free_views();
+                }
+                let mips = super::super::mip_events::reclaim_kept(Some(&self.shared.gpu));
+                let frame = self.shared.frame.load(Ordering::Acquire);
+                let (_, placed) = bindless::evict_cold_emergency(self.owner, frame, drop_retired_now);
+                drop(tickets);
+                if !drop_retired_now {
+                    let deferred = std::mem::take(&mut lock(&self.shared.records).retired);
+                    if !deferred.is_empty() {
+                        let (ticket, _) = self.shared.ticket_marks();
+                        self.retired.push_back(Retired {
+                            ticket,
+                            batch: self.next.saturating_sub(1),
+                            _views: deferred,
+                        });
+                    }
+                }
+                self.shared.gpu.trim_memory_blocks();
+                mips.saturating_add(placed)
+            }
+            ReclaimStage::RestingTargets => {
+                if can_drain {
+                    self.drain("memory full");
+                }
+                self.wait_submitted_idle();
+                // Held on to while images go at once: nobody begins to record.
+                let tickets = lock(&self.shared.tickets);
+                let drop_retired_now = tickets.open.is_empty();
+                let tickets = drop_retired_now.then_some(tickets);
+                if drop_retired_now {
+                    self.retired.clear();
+                } else {
+                    self.free_views();
+                }
+                let (_, bytes) = self.owner.reclaim_resting_targets_idle(drop_retired_now);
+                drop(tickets);
+                if !drop_retired_now {
+                    let deferred = std::mem::take(&mut lock(&self.shared.records).retired);
+                    if !deferred.is_empty() {
+                        let (ticket, _) = self.shared.ticket_marks();
+                        self.retired.push_back(Retired {
+                            ticket,
+                            batch: self.next.saturating_sub(1),
+                            _views: deferred,
+                        });
+                    }
+                }
+                self.shared.gpu.trim_memory_blocks();
+                bytes
             }
         }
     }
@@ -704,7 +826,44 @@ impl Order<'_> {
         self.group.last_mut().expect("just made")
     }
 
+    /// A segment or a group is never left out as a draw is: the title waits for
+    /// values it writes, and later work for the layouts and descriptors it brings.
+    /// So all there is goes before this fails.
     fn command(&mut self) -> Result<vk::CommandBuffer> {
+        let mut recover: Option<crate::copy_backing::MemoryRecover> = None;
+        loop {
+            let error = match self.open_command() {
+                Ok(cmd) => {
+                    if let Some(recover) = recover {
+                        recover.log(None);
+                    }
+                    return Ok(cmd);
+                }
+                Err(error) => error,
+            };
+            if !crate::copy_backing::memory_recover_on()
+                || !crate::copy_backing::allocation_error(&error)
+                || self.shared.stopping()
+            {
+                return Err(error);
+            }
+            let shared = self.shared;
+            let state = recover.get_or_insert_with(|| crate::copy_backing::MemoryRecover::new(false));
+            let again = state.step(
+                || {
+                    shared.wait_any_retire(Duration::from_millis(32));
+                    crate::copy_backing::note_memory_wait(&error);
+                },
+                |stage| self.reclaim_memory_stage(stage, false),
+            );
+            if !again {
+                state.log(Some("command_buffer"));
+                return Err(error);
+            }
+        }
+    }
+
+    fn open_command(&mut self) -> Result<vk::CommandBuffer> {
         let pad = match &mut self.pad {
             Some(pad) => pad,
             empty @ None => empty.insert(self.shared.take_pad()?),
@@ -1025,13 +1184,24 @@ impl Order<'_> {
         let _mappings = victory_hle::oldwolf_graphics::lock_title_memory();
         let mut staging = std::mem::take(&mut *lock(&shared.copy_staging));
         let prepared = copies.prepare(&shared.gpu, before, after, &mut staging, None, single);
+        // The retire thread wants it, and below that one is waited for.
+        drop(_mappings);
         return_copy_staging(&shared.copy_staging, staging, &shared.gpu);
         match prepared {
             Ok(prepared) => Ok((before, after, prepared)),
             Err(error) => {
                 if crate::image_memory::scratch_budget() && crate::copy_backing::allocation_error(&error) {
-                    self.free_memory();
-                    crate::copy_backing::note_memory_wait(&error);
+                    if crate::copy_backing::memory_recover_on() {
+                        let mut recover = crate::copy_backing::MemoryRecover::new(true);
+                        let _ = recover.step(
+                            || {},
+                            |stage| self.reclaim_memory_stage(stage, false),
+                        );
+                        recover.log(Some("copy_prepare"));
+                    } else {
+                        self.free_memory();
+                        crate::copy_backing::note_memory_wait(&error);
+                    }
                 }
                 Err(error)
             }
@@ -1060,6 +1230,7 @@ impl Order<'_> {
         if self.group.is_empty() && !gpu.births.any() && !super::super::mip_events::has_pending_ops() {
             return Ok(());
         }
+        self.owner.show_targets_again();
         let started = Instant::now();
         let first = {
             self.batch(false);
@@ -1204,6 +1375,7 @@ impl Order<'_> {
         // Batches in a row for one queue go together; what one waits for on
         // the other queue went before it.
         let mut from = 0;
+        let mut submit_recover: Option<crate::copy_backing::MemoryRecover> = None;
         while from < infos.len() {
             let aside = self.group[from].aside;
             let to = from + self.group[from..].iter().take_while(|batch| batch.aside == aside).count();
@@ -1217,13 +1389,37 @@ impl Order<'_> {
                 }
             };
             match sent {
-                Ok(()) => from = to,
+                Ok(()) => {
+                    if let Some(recover) = submit_recover.take() {
+                        recover.log(None);
+                    }
+                    from = to;
+                }
                 Err(
                     error @ (vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY),
                 ) if !shared.stopping() => {
-                    self.free_memory();
-                    shared.wait_any_retire(Duration::from_millis(32));
-                    crate::copy_backing::note_memory_wait(&anyhow::Error::from(error));
+                    let err = anyhow::Error::from(error);
+                    let recover = submit_recover
+                        .get_or_insert_with(|| crate::copy_backing::MemoryRecover::new(false));
+                    let keep_trying = recover.step(
+                        || {
+                            let _ = shared.arenas.trim_all();
+                            let _ = trim_copy_staging(&shared.copy_staging, 0, &shared.gpu);
+                            crate::copy_backing::reclaim_idle_buffers();
+                            shared.gpu.trim_memory_blocks();
+                            shared.wait_any_retire(Duration::from_millis(32));
+                            crate::copy_backing::note_memory_wait(&err);
+                        },
+                        |stage| self.reclaim_memory_stage(stage, false),
+                    );
+                    if !keep_trying {
+                        // Never without it: the title waits for what this work
+                        // writes, and the first transitions, copies and descriptors
+                        // of its head are nowhere else. All over again after a while.
+                        recover.log(Some("nothing (the submission waits)"));
+                        submit_recover = None;
+                        shared.wait_any_retire(Duration::from_millis(250));
+                    }
                 }
                 Err(error) => {
                     if error == vk::Result::ERROR_DEVICE_LOST {
@@ -1285,6 +1481,8 @@ impl Order<'_> {
         let d = &gpu.device;
         let mut arena: Option<Buffer> = None;
         let mut plain: Option<Buffer> = None;
+        let mut desc_recover: Option<crate::copy_backing::MemoryRecover> = None;
+        let (mut no_memory, mut wrote) = (false, false);
         let (regions, records, usage, clear, retired) = loop {
             let _views = owner.views.read().unwrap_or_else(|e| e.into_inner());
             let mut native = shared.records.lock().unwrap_or_else(|e| e.into_inner());
@@ -1305,6 +1503,28 @@ impl Order<'_> {
                 }
                 arena = shared.arenas.try_acquire(bytes, &owner.removed);
             }
+            if no_memory && !room(&arena) && !room(&plain)
+                && let Some(card) = records
+            {
+                // The command buffer takes the bytes itself. Without them the
+                // group would read what was in its descriptors before.
+                unsafe { full_barrier(d, cmd) };
+                for region in &regions {
+                    // SAFETY: a region is inside the records.
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            (native.records_host + region.src_offset as usize) as *const u8,
+                            region.size as usize,
+                        )
+                    };
+                    for (at, part) in (region.dst_offset..).step_by(UPDATE_AT_ONCE).zip(bytes.chunks(UPDATE_AT_ONCE)) {
+                        unsafe { d.cmd_update_buffer(cmd, card, at, part) };
+                    }
+                }
+                wrote = true;
+                native.usage_cleared |= clear;
+                break (Vec::new(), records, native.usage.clone(), clear, std::mem::take(&mut native.retired));
+            }
             let Some(target) = arena.as_ref().filter(|b| b.size >= bytes).or(plain.as_ref().filter(|b| b.size >= bytes))
             else {
                 // Memory is made without the locks held, then we look again.
@@ -1313,7 +1533,38 @@ impl Order<'_> {
                 drop(_views);
                 arena = shared.arenas.acquire(bytes, &owner.removed);
                 if arena.is_none() {
-                    plain = Some(Buffer::new(gpu, bytes.next_power_of_two(), Placement::Mapped).context("descriptor snapshot")?);
+                    match Buffer::new(gpu, bytes.next_power_of_two(), Placement::Mapped).context("descriptor snapshot") {
+                        Ok(buf) => {
+                            if let Some(recover) = desc_recover.take() {
+                                recover.log(None);
+                            }
+                            plain = Some(buf);
+                        }
+                        Err(error)
+                            if crate::copy_backing::memory_recover_on()
+                                && crate::copy_backing::allocation_error(&error) =>
+                        {
+                            let recover = desc_recover.get_or_insert_with(|| {
+                                crate::copy_backing::MemoryRecover::new(false)
+                            });
+                            let keep_trying = recover.step(
+                                || {
+                                    let _ = shared.arenas.trim_all();
+                                    let _ = trim_copy_staging(&shared.copy_staging, 0, &shared.gpu);
+                                    crate::copy_backing::reclaim_idle_buffers();
+                                    shared.gpu.trim_memory_blocks();
+                                    shared.wait_any_retire(Duration::from_millis(32));
+                                    crate::copy_backing::note_memory_wait(&error);
+                                },
+                                |stage| self.reclaim_memory_stage(stage, false),
+                            );
+                            if !keep_trying {
+                                recover.log(Some("nothing (descriptors go in the command buffer)"));
+                                no_memory = true;
+                            }
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
                 continue;
             };
@@ -1340,7 +1591,6 @@ impl Order<'_> {
             let (ticket, _) = shared.ticket_marks();
             self.retired.push_back(Retired { ticket, batch: self.next - 1, _views: retired });
         }
-        let mut wrote = false;
         if let (Some(card), false) = (records, regions.is_empty()) {
             let from = arena.as_ref().or(plain.as_ref()).expect("snapshot buffer").handle;
             unsafe {

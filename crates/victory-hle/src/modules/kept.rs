@@ -348,6 +348,10 @@ fn store() -> MutexGuard<'static, Store> {
 
 /// Bytes that are kept at most now ([`follow`]).
 static LIMIT: AtomicUsize = AtomicUsize::new(0);
+/// After an emergency reclaim, keep the limit at 0 until this time so the
+/// background thread does not re-commit pages while Vulkan is still tight.
+static PAUSE_UNTIL: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+const RECLAIM_PAUSE: Duration = Duration::from_secs(5);
 
 /// Packed loads from files, those served from here and their KiB, those put here,
 /// microseconds of work that the served ones spared ([`worth`]), those that were not
@@ -490,7 +494,13 @@ fn follow(sample: Memory, adaptive: bool) {
     *SAMPLE.lock().unwrap_or_else(|e| e.into_inner()) = (sample, adaptive);
     let blocks = Blocks::all();
     let committed = blocks.committed.load(Relaxed);
-    let limit = if adaptive {
+    let paused = PAUSE_UNTIL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|until| std::time::Instant::now() < until);
+    let limit = if paused {
+        0
+    } else if adaptive {
         adaptive_limit(now, committed, sample.spare(), most)
     } else {
         next(now, committed, sample.spare(), most)
@@ -542,6 +552,28 @@ fn start() {
 /// Bytes held now and the most there is room for, for the menu; `None` while the switch is off.
 pub fn holds() -> Option<(u64, u64)> {
     (MIB.load(Relaxed) != 0).then(|| (store().held as u64, LIMIT.load(Relaxed) as u64))
+}
+
+/// Immediately drops all kept unpacked loads and decommits their backing pages.
+/// Returns the bytes decommitted back to the OS.
+pub fn reclaim_all() -> u64 {
+    let blocks = Blocks::all();
+    let before = blocks.committed.load(Relaxed);
+    if before == 0 && LIMIT.load(Relaxed) == 0 {
+        return 0;
+    }
+    *PAUSE_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now() + RECLAIM_PAUSE);
+    LIMIT.store(0, Relaxed);
+    blocks.fresh_limit.store(0, Relaxed);
+    let mut gone = Vec::new();
+    {
+        let mut store = store();
+        store.make_room(0, 0, u64::MAX, &mut gone);
+    }
+    drop(gone);
+    blocks.give_all_back();
+    let after = blocks.committed.load(Relaxed);
+    before.saturating_sub(after) as u64
 }
 
 /// For the log, since the last call, for each of `frames`.
@@ -934,5 +966,27 @@ pub(super) mod tests {
     #[test]
     fn something_is_free() {
         assert!(memory().spare() > 1 << 20);
+    }
+
+    #[test]
+    fn reclaim_all_decommits_kept_loads_and_returns_bytes() {
+        let _one = alone(4);
+        *PAUSE_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        for i in 0..8u64 {
+            let k = key(99, i * 65536, 65536);
+            assert!(!load(k));
+            assert!(!load(k));
+            assert!(load(k));
+        }
+        assert!(held() > 0);
+        let committed_before = Blocks::all().committed.load(Relaxed);
+        assert!(committed_before > 0);
+        let freed = reclaim_all();
+        assert_eq!(freed as usize, committed_before);
+        assert_eq!(held(), 0);
+        assert_eq!(Blocks::all().committed.load(Relaxed), 0);
+        assert_eq!(reclaim_all(), 0);
+        *PAUSE_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        set(0);
     }
 }

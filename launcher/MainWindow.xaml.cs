@@ -423,6 +423,7 @@ public partial class MainWindow : Window
 
         RenderHardwareChecks(SettingsChecksPanel, _hardware, compact: false);
         LoadGameSettingsIntoUi();
+        LoadControlsIntoUi();
     }
 
     private void LoadGameSettingsIntoUi()
@@ -925,6 +926,12 @@ public partial class MainWindow : Window
 
             var profile = _profileResult.Profile;
             string stageTitle = FormatStageName(progress.Stage);
+            if (PrepareSteps.NumberOf(progress.Stage) is int step)
+            {
+                // The bar begins again at each of them: without the number it looks like the same work twice.
+                stageTitle = $"{string.Format(CultureInfo.InvariantCulture, Loc.T("Step {0} of {1}"), step, PrepareSteps.Count)} · {stageTitle}";
+            }
+
             if (profile is { Prepare.Count: > 1 })
             {
                 stageTitle += $" ({string.Format(CultureInfo.InvariantCulture, Loc.T("Step {0} of {1}"), _activePrepareStep + 1, profile.Prepare.Count)})";
@@ -1395,14 +1402,21 @@ public partial class MainWindow : Window
 
     private void SettingsTab_Changed(object sender, RoutedEventArgs e)
     {
-        if (SettingsGamePanel is null || SettingsLauncherPanel is null)
+        if (SettingsGamePanel is null || SettingsControlsPanel is null || SettingsLauncherPanel is null)
         {
             return;
         }
 
+        CancelControlCapture(rerender: false);
         bool showGame = SettingsTabGame.IsChecked == true;
+        bool showControls = SettingsTabControls.IsChecked == true;
         SettingsGamePanel.Visibility = showGame ? Visibility.Visible : Visibility.Collapsed;
-        SettingsLauncherPanel.Visibility = showGame ? Visibility.Collapsed : Visibility.Visible;
+        SettingsControlsPanel.Visibility = showControls ? Visibility.Visible : Visibility.Collapsed;
+        SettingsLauncherPanel.Visibility = (!showGame && !showControls) ? Visibility.Visible : Visibility.Collapsed;
+        if (showControls)
+        {
+            LoadControlsIntoUi();
+        }
     }
 
     private void GameUpscalerCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -1545,6 +1559,7 @@ public partial class MainWindow : Window
 
     private void ShowScreen(UIElement screen)
     {
+        CancelControlCapture(rerender: false);
         _activeScreen = screen;
         FirstStartView.Visibility = ReferenceEquals(screen, FirstStartView) ? Visibility.Visible : Visibility.Collapsed;
         PrepareView.Visibility = ReferenceEquals(screen, PrepareView) ? Visibility.Visible : Visibility.Collapsed;
@@ -1608,7 +1623,7 @@ public partial class MainWindow : Window
 
             case "prepare":
                 ShowScreen(PrepareView);
-                PrepareStageText.Text = Loc.T("Graphics pipelines");
+                PrepareStageText.Text = $"{string.Format(CultureInfo.InvariantCulture, Loc.T("Step {0} of {1}"), 4, PrepareSteps.Count)} · {Loc.T("Graphics pipelines")}";
                 PrepareCountText.Text = "15,872 / 19,739";
                 PrepareProgressBar.IsIndeterminate = false;
                 PrepareProgressBar.Value = 80.4;
@@ -1628,6 +1643,16 @@ public partial class MainWindow : Window
                 SettingsShadersStatusText.Text = Loc.T("Ready");
                 RenderHardwareChecks(SettingsChecksPanel, sampleHw, compact: false);
                 LoadGameSettingsIntoUi();
+                break;
+
+            case "settings-controls":
+                ShowScreen(SettingsView);
+                SettingsTabControls.IsChecked = true;
+                SettingsGameFolderText.Text = @"D:\Games\GTA6";
+                SettingsShadersStatusText.Text = Loc.T("Ready");
+                RenderHardwareChecks(SettingsChecksPanel, sampleHw, compact: false);
+                LoadGameSettingsIntoUi();
+                LoadControlsIntoUi();
                 break;
 
             case "settings-launcher":

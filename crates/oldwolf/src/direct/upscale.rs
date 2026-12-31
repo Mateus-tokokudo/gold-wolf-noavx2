@@ -13,6 +13,7 @@
 use std::{
     collections::BTreeMap,
     ffi::c_void,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed},
@@ -30,6 +31,7 @@ use crate::{
     fsr3::{Frame, Fsr3, Numbers, Pictures, Shape, jitter_phases},
     gpu::Gpu,
     image::Image,
+    title_look,
 };
 
 const OK: u32 = 0;
@@ -132,6 +134,7 @@ impl Upscaler {
     fn made(&self, gpu: &Arc<Gpu>, output: &Resource) -> Option<&Made> {
         let made = self.made.get_or_init(|| {
             let started = Instant::now();
+            first_frames_begin(gpu);
             match make(gpu, Shape { packed: output.desc.format == PACKED, ..self.shape }) {
                 Ok(made) => {
                     let ([w, h], [sw, sh]) = (self.shape.drawn, self.shape.shown);
@@ -142,7 +145,8 @@ impl Upscaler {
                     Some(made)
                 }
                 Err(error) => {
-                    println!("oldwolf fsr | could not be made, the picture stays as it was: {error:#}");
+                    first_frames_over();
+                    title_look::fsr_failed(&format!("{error:#}"));
                     None
                 }
             }
@@ -152,6 +156,7 @@ impl Upscaler {
 }
 
 fn make(gpu: &Arc<Gpu>, shape: Shape) -> Result<Made> {
+    ensure!(!fails_on_purpose("2"), "OLDWOLF_FSR_FAILS=2");
     let push = gpu.push_descriptors.as_ref().context("the driver has no push descriptors")?;
     // SAFETY: the device of `gpu`, which is kept with what is made; it has
     // every feature its driver offers.
@@ -160,6 +165,73 @@ fn make(gpu: &Arc<Gpu>, shape: Shape) -> Result<Made> {
         Fsr3::new(&gpu.device, push, &memory, vk::PipelineCache::null(), shape)?
     };
     Ok(Made { fsr, packed: shape.packed, _gpu: gpu.clone() })
+}
+
+/// Tries all of FSR on a small picture, before the title is told to use it: a
+/// title whose upscaler or picture cannot be made does not start.
+/// `OLDWOLF_FSR_FAILS=1` lets this fail, `2` the first frame.
+pub(crate) fn try_out(gpu: &Gpu) -> Result<()> {
+    ensure!(!fails_on_purpose("1"), "OLDWOLF_FSR_FAILS=1");
+    ensure!(core2::enabled(), "it needs OLDWOLF_CORE2=1");
+    let push = gpu.push_descriptors.as_ref().context("the driver has no push descriptors")?;
+    crate::image::shared_exponent_target(gpu)?;
+    if let Some(file) = first_frames_file() {
+        ensure!(
+            !stands(file, &whose(gpu)),
+            "an earlier start ended in its first frames; {} away or UPSCALER=0 for one start tries it again", file.display()
+        );
+    }
+    first_frames_begin(gpu);
+    let shape = Shape { drawn: [64; 2], shown: [96; 2], endless: true, own_exposure: true, packed: true };
+    // SAFETY: the device of `gpu`, which outlives it; nothing was recorded.
+    let made = unsafe {
+        let memory = gpu.instance.get_physical_device_memory_properties(gpu.physical);
+        Fsr3::new(&gpu.device, push, &memory, vk::PipelineCache::null(), shape)
+    };
+    first_frames_over();
+    made.map(drop)
+}
+
+fn fails_on_purpose(where_: &str) -> bool {
+    std::env::var_os("OLDWOLF_FSR_FAILS").is_some_and(|v| v == where_)
+}
+
+/// A file that stands while the driver meets FSR: while it makes the pipelines,
+/// and from the first frame to the [`KNOWN`]th. A start that finds it ended in
+/// a crash or stood still right there. It names the driver and our program:
+/// another of either tries again.
+fn first_frames_file() -> Option<&'static Path> {
+    static FILE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    FILE.get_or_init(|| Some(super::pipeline::shader_cache_directory().ok()?.join("native").join("fsr-first-frames.txt")))
+        .as_deref()
+}
+
+/// The card has shown one by then: the title does not go so far ahead of it.
+const KNOWN: u32 = 10;
+
+fn whose(gpu: &Gpu) -> String {
+    let p = &gpu.properties;
+    let ours = std::env::current_exe().and_then(std::fs::metadata).and_then(|m| m.modified()).ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |at| at.as_secs());
+    format!("card={:x}:{:x} driver={:x} program={ours}", p.vendor_id, p.device_id, p.driver_version)
+}
+
+fn stands(file: &Path, whose: &str) -> bool {
+    std::fs::read_to_string(file).is_ok_and(|text| text.trim() == whose)
+}
+
+fn first_frames_begin(gpu: &Gpu) {
+    if let Some(file) = first_frames_file() {
+        // Without it only the look at the next start is missing.
+        let _ = std::fs::write(file, whose(gpu));
+    }
+}
+
+/// Also for a start without FSR, so that the next one with it tries.
+pub(crate) fn first_frames_over() {
+    if let Some(file) = first_frames_file() {
+        let _ = std::fs::remove_file(file);
+    }
 }
 
 /// One frame to scale up, in a command list.
@@ -286,7 +358,7 @@ unsafe extern "C" fn create(context: *mut usize, description: *const Head, _memo
     // SAFETY: what it is, by its type.
     let new = unsafe { description.cast::<Create>().read_unaligned() };
     if new.flags & DEPTH_INVERTED == 0 || new.flags & NOT_MADE_FOR != 0 || [new.most_drawn, new.most_shown].concat().contains(&0) {
-        println!("oldwolf fsr | a context it is not made for: flags {:#x}", new.flags);
+        title_look::fsr_failed(&format!("a context it is not made for: flags {:#x}", new.flags));
         return PARAMETER;
     }
     let shape = Shape {
@@ -309,6 +381,9 @@ unsafe extern "C" fn destroy(context: *mut usize, _memory: *const c_void) -> u32
     let Some(context) = (unsafe { context.as_mut() }) else { return PARAMETER };
     let old = CONTEXTS.lock().unwrap_or_else(PoisonError::into_inner).remove(context);
     *context = 0;
+    if old.as_ref().is_some_and(|old| (1..=KNOWN).contains(&old.frames.load(Relaxed))) {
+        first_frames_over();
+    }
     drop(old);
     OK
 }
@@ -436,6 +511,9 @@ unsafe extern "C" fn dispatch(context: *mut usize, description: *const Head) -> 
     };
     // The first frame's numbers are not those of a running game.
     let frame = upscaler.frames.fetch_add(1, Relaxed);
+    if frame == KNOWN {
+        first_frames_over();
+    }
     if matches!(frame, 0 | 60 | 61 | 600) {
         println!(
             "oldwolf fsr | frame {frame}: {numbers:?} flags {:#x}, formats {:?}",
@@ -477,6 +555,40 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A start that ended while the driver met FSR is known to the next one,
+    /// until the driver or the program is another.
+    #[test]
+    fn a_start_that_ended_in_the_first_frames_is_known() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("fsr-first-frames.txt");
+        assert!(!stands(&file, "a card"));
+        std::fs::write(&file, "a card\n").unwrap();
+        assert!(stands(&file, "a card"));
+        assert!(!stands(&file, "a card with a new driver"));
+        std::fs::remove_file(&file).unwrap();
+        assert!(!stands(&file, "a card"));
+    }
+
+    /// The small FSR of a start: a card that can have it must not be told no.
+    #[test]
+    fn rx580_fsr_is_tried_before_the_title_is_told() {
+        if !core2::enabled() {
+            return;
+        }
+        let device = crate::direct::record_bench::make_bench_device();
+        let started = Instant::now();
+        try_out(&device.gpu).unwrap();
+        println!("tried in {} ms", started.elapsed().as_millis());
+        let file = first_frames_file().unwrap();
+        assert!(!file.exists(), "it came out well");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        first_frames_begin(&device.gpu);
+        let why = try_out(&device.gpu).unwrap_err();
+        assert!(format!("{why:#}").contains("first frames"), "{why:#}");
+        first_frames_over();
+        try_out(&device.gpu).unwrap();
+    }
 
     /// Asks as the title does, with its layouts.
     #[test]

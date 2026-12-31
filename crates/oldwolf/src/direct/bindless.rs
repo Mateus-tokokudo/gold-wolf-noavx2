@@ -8537,6 +8537,102 @@ fn evict_cold_spill_reclaim(
     (evicted, freed)
 }
 
+/// The most that goes at a time when Vulkan refuses an allocation.
+const EMERGENCY_MOST: u64 = 512 << 20;
+
+/// Emergency eviction of cold resident placed textures when Vulkan refuses an
+/// allocation. Scans all resident placed textures oldest-first, up to
+/// [`EMERGENCY_MOST`]. What was sampled in the last [`KEEP_AGE`] frames stays: the
+/// use bits come frames later, so by a smaller age all that is on the screen would
+/// go, be copied again and fill the card once more. Caller must ensure GPU is idle when `immediate_drop`
+/// is true. Returns `(evicted_count, freed_bytes)`.
+pub(super) fn evict_cold_emergency(
+    device: &super::Device,
+    current_frame: u64,
+    immediate_drop: bool,
+) -> (usize, u64) {
+    if !crate::image::lazy_textures_on() {
+        return (0, 0);
+    }
+    let mut retired: Vec<Keep> = Vec::new();
+    let mut evicted = 0usize;
+    let mut freed = 0u64;
+    {
+        let mut views = device.views.lock().unwrap_or_else(|e| e.into_inner());
+        let mut candidates: Vec<(bool, u64, usize)> = views
+            .resident_placed
+            .iter()
+            .filter_map(|(&key, (tex, _))| {
+                if !tex.evictable() {
+                    return None;
+                }
+                let last = tex.last_used();
+                let least = if tex.ahead.unused() { KEEP_AGE_UNUSED } else { KEEP_AGE };
+                if current_frame.saturating_sub(last) < least {
+                    return None;
+                }
+                if last + RAMP_STAYS > current_frame && tex.is_ramp() && crate::live::on(crate::live::Id::RampsFirst) {
+                    return None;
+                }
+                let local = tex.resident_image().is_none_or(|img| img.is_device_local());
+                Some((local, last, key))
+            })
+            .collect();
+        // Spilled host textures first (local == false), then oldest LRU.
+        candidates.sort_unstable();
+        for (_, _, key) in candidates {
+            if freed >= EMERGENCY_MOST {
+                break;
+            }
+            let Some((tex, weak_views)) = views.resident_placed.remove(&key) else {
+                continue;
+            };
+            for weak in weak_views {
+                if let Some(view) = weak.upgrade() {
+                    if let Some(old_ov) = view.demote_to_placeholder() {
+                        retired.push(Keep::ImageView(old_ov));
+                    }
+                    if let Some(b) = &mut views.bindless {
+                        b.rebind_view(&view);
+                    }
+                }
+            }
+            if let Some(old_img) = tex.evict() {
+                crate::fault::disposition(old_img.image, "evicted-texture-oom");
+                freed = freed.saturating_add(old_img.memory_bytes());
+                evicted += 1;
+                retired.push(Keep::Image(old_img));
+            }
+        }
+        if evicted > 0 {
+            views.flush();
+            if immediate_drop && crate::fault::strict_lifetime()
+                && let Some(bindless) = &views.bindless
+            {
+                retired.append(&mut bindless.shared.lock().unwrap_or_else(|e| e.into_inner()).retired);
+            }
+            if !immediate_drop
+                && !retired.is_empty()
+                && let Some(b) = &views.bindless
+            {
+                b.shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retired
+                    .extend(retired.drain(..));
+            }
+        }
+    }
+    drop(retired);
+    if immediate_drop && evicted > 0 {
+        device.gpu.trim_memory_blocks();
+    }
+    if evicted > 0 {
+        TEXTURES_EVICTED.fetch_add(evicted as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    (evicted, freed)
+}
+
 /// Textures no shader samples whose memory has another picture by now give their
 /// images back, as when the card is full (`UNUSED_WAIT` = 2).
 pub(super) fn let_go(device: &super::Device, textures: &[Weak<super::placed::Texture>], frame: u64) {

@@ -307,6 +307,14 @@ fn air_cap() -> f32 {
     live_f32(&LIVE_AIR).unwrap_or(base).max(0.0)
 }
 
+/// The most `raise` leaves of the title's own light, times ours (`level` of the
+/// light seen in the room). 4 alone follows `LOOK_AMBIENT` down: at 5 the title's
+/// light ends at a fifth of the room's, and a room that lives on it is black.
+/// `own`: `LOOK_AMBIENT_OWN`, percent of the room's light whatever `level` is.
+fn most_of_own(level: f32, own: i32) -> f32 {
+    if own <= 0 || level <= 0.0 { 4.0 } else { (own as f32 / 100.0 / level).max(4.0) }
+}
+
 /// What particles get at most, times the light of the room and of the picture (0: not held).
 fn sparks_caps() -> [f32; 2] {
     use crate::live::{Id, int};
@@ -1036,7 +1044,11 @@ impl AmbientState {
             width: extent.width,
             height: extent.height,
             follow,
-            most: if sparks { in_open } else { 4.0 },
+            most: if sparks {
+                in_open
+            } else {
+                most_of_own(level, crate::live::int(crate::live::Id::LookAmbientOwn) as i32)
+            },
             air: if sparks { in_room } else { air_cap() },
             flags,
             jump: 3.0,
@@ -1073,9 +1085,9 @@ impl AmbientState {
         }
         if hits == 1 || hits % 300 == 0 {
             println!(
-                "oldwolf ambient stand-in | role={:?} hits={hits} size={}x{} level={level} constant={constant_val} floor={least} kept={has_estimate} gloss={} stencil={} second={} memory={} camera={view:.3?} no_camera={}",
+                "oldwolf ambient stand-in | role={:?} hits={hits} size={}x{} level={level} constant={constant_val} floor={least} kept={has_estimate} gloss={} stencil={} second={} memory={} most={} camera={view:.3?} no_camera={}",
                 bindings.role, extent.width, extent.height, gloss_on(), stencil_owned.is_some(), gloss_set.is_some(),
-                pc.memory, self.no_camera.load(Ordering::Relaxed)
+                pc.memory, pc.most, self.no_camera.load(Ordering::Relaxed)
             );
         }
 
@@ -1252,11 +1264,13 @@ mod tests {
 
     /// 128 texels of light through the pass of `role`, in a room that has 2, by a
     /// window in the lower half of the picture (or out of doors if `inside` is 0).
+    /// For the resolve, `caps` are our level and `most`, and a wall stands 3 ahead.
     fn through(gpu: &Arc<Gpu>, role: Role, inside: f32, caps: [f32; 2], flags: u32, light: &[u32; 128]) -> Result<Vec<u32>> {
         use crate::image::Image;
         let d = &gpu.device;
         let pass = AmbientPass::new(gpu)?;
         let fog = role == Role::Air;
+        let raised = matches!(role, Role::Resolve { .. });
         let (dxgi, kind, seen_as, format, binding, extent) = if fog {
             let size = vk::Extent3D { width: 8, height: 8, depth: 2 };
             (26, vk::ImageType::TYPE_3D, vk::ImageViewType::TYPE_3D, vk::Format::B10G11R11_UFLOAT_PACK32, 3, size)
@@ -1282,11 +1296,15 @@ mod tests {
         let points: Vec<f32> = (0..160 * 90 * 3).flat_map(|_| [0.0, 0.0, 0.0, 2.0]).collect();
         let bytes = |v: &[f32]| v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
         let push = PushConstants {
-            level: 1.0, constant_val: 0.0, strength: 0.0, radius: 0.0, near_plane: 0.1, tan_y: 0.5,
+            level: if raised { caps[0] } else { 1.0 },
+            constant_val: 0.0, strength: 0.0, radius: 0.0, near_plane: 0.1, tan_y: 0.5,
             width: 16, height: 8, follow: 0.0, most: caps[1], air: caps[0], flags, jump: 0.0, fresh: 0.0,
             dt: 0.033, least: 0.0, cells_bda: pass.cells.address, points_bda: pass.points.address,
             interior_bda: pass.interior.address, camera: Default::default(), memory: 0.0,
         };
+        // R32_FLOAT, as `after_a_turn` has it.
+        let flat = vk::Extent3D { width: 16, height: 8, depth: 1 };
+        let wall = Image::new(gpu, 41, vk::ImageType::TYPE_2D, flat, 1, 1, 4)?;
         let part = [vk::BufferImageCopy::default()
             .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
             .image_extent(extent)];
@@ -1315,6 +1333,20 @@ mod tests {
                 .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                 .image_info(&info)];
             d.update_descriptor_sets(&write, &[]);
+            let depth = d.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(wall.image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(vk::Format::R32_SFLOAT)
+                    .subresource_range(range),
+                None,
+            )?;
+            let info = [vk::DescriptorImageInfo::default().image_view(depth).image_layout(general)];
+            let write = [vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(&info)];
+            d.update_descriptor_sets(&write, &[]);
             let pool = d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family), None)?;
             let cmd = d.allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1),
@@ -1330,24 +1362,28 @@ mod tests {
             }
             // The picture's mean light is 3.
             d.cmd_update_buffer(cmd, pass.cells.handle, CELLS * 16, &bytes(&[3.0, 3.0, 3.0, 1.0]));
-            let made = [vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(all)
-                .dst_stage_mask(all)
-                .dst_access_mask(any)
-                .new_layout(general)
-                .image(image.image)
-                .subresource_range(range)];
+            let made = [image.image, wall.image].map(|image| {
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(all)
+                    .dst_stage_mask(all)
+                    .dst_access_mask(any)
+                    .new_layout(general)
+                    .image(image)
+                    .subresource_range(range)
+            });
             d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&made).memory_barriers(&full));
+            let ahead = vk::ClearColorValue { float32: [0.1 / 3.0; 4] };
+            d.cmd_clear_color_image(cmd, wall.image, general, &ahead, &[range]);
             d.cmd_copy_buffer_to_image(cmd, data.handle, image.image, general, &part);
             d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&full));
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, pass.pipeline_layout, 0, &[set], &[]);
             let raw = std::slice::from_raw_parts((&push as *const PushConstants).cast::<u8>(), 128);
             d.cmd_push_constants(cmd, pass.pipeline_layout, vk::ShaderStageFlags::COMPUTE, 0, raw);
             // Twice held: the second time changes nothing.
-            let hold = if fog { pass.clear_air } else { pass.hold_sparks };
+            let hold = if fog { pass.clear_air } else if raised { pass.raise } else { pass.hold_sparks };
             for pipeline in [pass.near_room, hold, hold] {
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
-                d.cmd_dispatch(cmd, if pipeline == pass.hold_sparks { 2 } else { 1 }, 1, 1);
+                d.cmd_dispatch(cmd, if pipeline == hold && !fog { 2 } else { 1 }, 1, 1);
                 d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&full));
             }
             d.cmd_copy_image_to_buffer(cmd, image.image, general, data.handle, &part);
@@ -1359,6 +1395,7 @@ mod tests {
             d.destroy_fence(fence, None);
             d.destroy_command_pool(pool, None);
             d.destroy_image_view(view, None);
+            d.destroy_image_view(depth, None);
         }
         Ok(words[..128].to_vec())
     }
@@ -1490,6 +1527,41 @@ mod tests {
         let words = through(gpu, Role::Sparks, inside, caps, 2, &light)?;
         assert!(words.iter().skip(2).step_by(3).all(|w| *w == 0), "nothing where no dust is");
         Ok([out(words[0]), out(words[1]), out(words[126])])
+    }
+
+    #[test]
+    fn a_lower_light_of_ours_takes_none_of_the_titles() {
+        // Off: four times ours, whatever that is.
+        assert_eq!([1.0, 0.6, 0.05].map(|level| most_of_own(level, 0)), [4.0; 3]);
+        // What is left of the title's light, in shares of the room's.
+        let left = |level: f32, own: i32| level * most_of_own(level, own);
+        let near = |a: f32, b: f32| (a / b - 1.0).abs() < 1e-5;
+        assert!(near(left(0.05, 0), 0.2) && near(left(0.05, 100), 1.0));
+        assert!(near(left(0.05, 400), left(1.0, 0)));
+        assert!(near(left(0.6, 100), 2.4), "never less than without it");
+        assert_eq!(most_of_own(0.0, 100), 4.0);
+    }
+
+    /// The title's own light of 2 in a room that has 2 (3 in the whole picture):
+    /// a level of 0.05 alone leaves a fifth, `LOOK_AMBIENT_OWN` gives it back.
+    #[test]
+    fn the_titles_light_in_a_room_stays_with_a_low_level() -> Result<()> {
+        let gpu = Gpu::open()?;
+        let two = 256u32 | 256 << 9 | 256 << 18 | 17 << 27;
+        let out = |w: u32| (w & 511) as f32 * 2f32.powi((w >> 27) as i32 - 24);
+        assert_eq!(out(two), 2.0);
+        let light: [u32; 128] = std::array::from_fn(|i| [two, 0][i % 2]);
+        let near = |a: f32, b: f32| (a / b - 1.0).abs() < 0.02;
+        let role = Role::Resolve { cb: false };
+        let at = |level: f32, own: i32| through(&gpu, role, 1.0, [level, most_of_own(level, own)], 2 | 8, &light);
+        // Ours: 0.8 of the 2 of the room and 0.2 of the 3 of the picture, times the level.
+        let low = at(0.05, 0)?;
+        assert!(near(out(low[0]), 0.44) && near(out(low[1]), 0.11), "{} {}", out(low[0]), out(low[1]));
+        let kept = at(0.05, 100)?;
+        assert!(near(out(kept[0]), 2.0) && near(out(kept[1]), 0.11), "{} {}", out(kept[0]), out(kept[1]));
+        let full = at(1.0, 0)?;
+        assert!(near(out(full[0]), 2.2) && near(out(full[1]), 2.2), "{} {}", out(full[0]), out(full[1]));
+        Ok(())
     }
 
     /// Far smoke takes its fog from this volume alone: out of doors it stays the title's.

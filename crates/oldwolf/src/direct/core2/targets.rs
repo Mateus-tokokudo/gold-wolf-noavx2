@@ -8,7 +8,7 @@
 
 use std::{collections::BTreeMap, sync::atomic::Ordering};
 
-use super::super::{ATTACHMENTS_WOKEN, Device, GONE, LOOK, ResourceDesc, WOKEN};
+use super::super::{ATTACHMENTS_WOKEN, Device, GONE, LOOK, ResourceDesc, TARGETS_BACK_AGAIN, TARGETS_GIVEN_BACK, WOKEN};
 
 /// Reports before the first lines, and between two.
 const FIRST: u64 = 15;
@@ -93,7 +93,7 @@ pub(super) fn report(owner: &Device, frame: u64) {
         let heap = owner.gpu.primary_vram().map_or(0, |(heap, _)| heap);
         let (used, budget) = owner.gpu.driver_usage_and_budget(heap).unwrap_or_default();
         eprintln!(
-            "oldwolf core2 targets rest | frame={frame} on={} wake_att={} images={images} mib={} counted_mib={} woken={} att_woken={} gone={} | card without them used_mib={} budget_mib={}",
+            "oldwolf core2 targets rest | frame={frame} on={} wake_att={} images={images} mib={} counted_mib={} woken={} att_woken={} gone={} given_back={} back_again={} | card without them used_mib={} budget_mib={}",
             u8::from(crate::live::on(crate::live::Id::TargetsRest)),
             u8::from(crate::live::on(crate::live::Id::TargetsWakeAttachments)),
             bytes >> 20,
@@ -101,6 +101,8 @@ pub(super) fn report(owner: &Device, frame: u64) {
             WOKEN.load(Ordering::Relaxed),
             ATTACHMENTS_WOKEN.load(Ordering::Relaxed),
             GONE.load(Ordering::Relaxed),
+            TARGETS_GIVEN_BACK.load(Ordering::Relaxed),
+            TARGETS_BACK_AGAIN.load(Ordering::Relaxed),
             used >> 20,
             budget >> 20,
         );

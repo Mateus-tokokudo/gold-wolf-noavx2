@@ -450,10 +450,12 @@ impl Fsr3 {
                 .stage(vk::ShaderStageFlags::COMPUTE)
                 .module(module)
                 .name(c"main");
-            let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(pipe.layout)];
-            let made = d.create_compute_pipelines(cache, &info, None);
+            let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(pipe.layout);
+            // A driver that crashed on one is not asked for it again.
+            let key = crate::pipeline_journal::compute_key(&words, c"main");
+            let made = crate::pipeline_journal::compute(d, cache, key, "compute fsr", &info);
             d.destroy_shader_module(module, None);
-            pipe.pipeline = made.map_err(|(_, error)| error)?[0];
+            pipe.pipeline = crate::pipeline_journal::pipeline_result(d, made?)?;
         }
         Ok(())
     }

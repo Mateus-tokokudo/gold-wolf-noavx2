@@ -1676,7 +1676,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<(), HRESULT>
         Some(tables) => unpack(bc, source.as_slice(), out, tables)
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(source.as_slice(), out).map_err(|hr| fail(hr, "zlib")),
+        None => inflate(source.as_slice(), out)
+            .or_else(|_| inflate_aside(request, out))
+            .map_err(|hr| fail(hr, "zlib")),
     };
     into_destination(request, into, size, |out| {
         let (memory, disk) = (keep.take(), to_disk.take());
@@ -1783,6 +1785,18 @@ fn unpack(bc: u8, source: &[u8], out: &mut [u8], tables: &Tables) -> Result<(), 
         }
     }
     bcpack::decode(bc, source, out, tables)
+}
+
+/// [`inflate`] once more after it failed: from the file read anew, into memory of our
+/// own, then copied. A stream is unpacked from what it wrote before, so whoever writes
+/// the title's memory meanwhile breaks it, and the title took a good file for a bad one.
+fn inflate_aside(request: &Request, out: &mut [u8]) -> Result<usize, HRESULT> {
+    let source = read_source(request)?;
+    let mut bytes = ScratchBuf::take(&SCRATCH_ASIDE, out.len());
+    let n = inflate(source.as_slice(), bytes.as_mut_slice())?;
+    out[..n].copy_from_slice(&bytes.as_slice()[..n]);
+    tracing::warn!(offset = request.offset, size = n, "dstorage: a file came right when it was unpacked aside");
+    Ok(n)
 }
 
 /// [`inflate`] by libdeflate.
@@ -1925,6 +1939,7 @@ thread_local! {
     static SCRATCH_MID: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
     static SCRATCH_DST: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
     static SCRATCH_KEEP: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+    static SCRATCH_ASIDE: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 /// Reusable per-worker scratch buffer kept between requests without re-zeroing.
@@ -2507,6 +2522,44 @@ mod tests {
         assert_eq!(raw, plain[5000..6000]);
         assert_eq!(inflated, plain);
         void(queue, 0x40);
+    }
+
+    /// Somebody writes the destination while a good file is unpacked into it: that
+    /// breaks the stream (the first count), and the title must not hear of it.
+    #[test]
+    fn a_destination_written_meanwhile_does_not_fail_a_good_file() {
+        let plain: Vec<u8> = pattern(3000).into_iter().cycle().take(2_000_000).collect();
+        let packed = compress_zlib(&plain);
+        let (_dir, file) = file_with(&packed);
+        let mut out = vec![0u8; plain.len()];
+        let (at, len) = (out.as_mut_ptr() as usize, out.len());
+        let over = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut i = 0usize;
+                while !over.load(Ordering::Relaxed) {
+                    // SAFETY: inside `out`, which outlives the scope.
+                    unsafe { ((at + i % len) as *mut u8).write_volatile(i as u8) };
+                    i += 97;
+                }
+            });
+            // SAFETY: as above; the other writer is the point of the test.
+            let out = unsafe { std::slice::from_raw_parts_mut(at as *mut u8, len) };
+            let broken = (0..40).filter(|_| whole(&packed, out).is_err()).count();
+            let zlib = request(ZLIB, at as *mut c_void, len, file, 0, packed.len());
+            let failed = (0..40)
+                .filter(|_| execute(&zlib, None).is_err() || inflate_aside(&zlib, out) != Ok(len))
+                .count();
+            over.store(true, Ordering::Relaxed);
+            println!("broken in place {broken} of 40, failed for the title {failed} of 40");
+            assert!(broken > 0 && failed == 0, "{broken} {failed}");
+        });
+        // A file that is bad stays bad.
+        let mut bad = packed.clone();
+        let middle = bad.len() / 2;
+        bad[middle] ^= 0x55;
+        let (_dir, file) = file_with(&bad);
+        assert_eq!(execute(&request(ZLIB, out.as_mut_ptr().cast(), len, file, 0, bad.len()), None), Err(INVALID_DATA));
     }
 
     /// `LOADS_KEPT`: the title gets the same bytes, however often it asks, and

@@ -1198,6 +1198,9 @@ static HOT: Mutex<Hot> = Mutex::new(Hot {
     replaced: Vec::new(),
     compare: None,
 });
+/// After an emergency reclaim, pause new block growth until this instant.
+static PAUSE_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+const RECLAIM_PAUSE: Duration = Duration::from_secs(5);
 /// The device it all is on.
 static DEVICE: AtomicU64 = AtomicU64::new(0);
 /// A recorded copy waits for the next submit.
@@ -1437,6 +1440,98 @@ pub(super) fn flushed(gpu: &Gpu, bound: Option<u64>) {
     if !hot.going.is_empty() {
         RETURNS.store(true, SeqCst);
     }
+}
+
+/// Immediately gives back all VRAM blocks held for hot title memory when Vulkan
+/// refuses an allocation. Unbinds hot pages back to system RAM, drains the GPU
+/// queue, and frees emptied blocks. Returns the bytes freed.
+pub(crate) fn reclaim_all_blocks(gpu: &Arc<Gpu>) -> u64 {
+    let has_blocks = {
+        let hot = lock(&HOT);
+        hot.blocks.iter().any(Option::is_some)
+    };
+    if !has_blocks {
+        return 0;
+    }
+    *lock(&PAUSE_UNTIL) = Some(Instant::now() + RECLAIM_PAUSE);
+    own::stop();
+    {
+        let mut hot = lock(&HOT);
+        if READY.swap(false, SeqCst)
+            && let Some(flight) = hot.flight.take()
+        {
+            for slot in flight.slots {
+                hot.let_go(slot, Cause::Room);
+            }
+        }
+        for block in hot.blocks.iter_mut().flatten() {
+            block.leaving = true;
+        }
+        for moved in hot.slots.iter().flatten() {
+            moved.leave(Cause::Room);
+        }
+        hot.compare = None;
+    }
+    let mut freed = 0u64;
+    let deadline = Instant::now() + Duration::from_millis(200);
+    for round in 0..8 {
+        if waiting(gpu) || own::has_binds() {
+            let _submit = super::submit_lock();
+            let _ = super::flush_binds(gpu);
+            // SAFETY: serialized by `submit_lock`; waits for unbinds before freeing blocks.
+            unsafe {
+                let _ = gpu.device.queue_wait_idle(gpu.queue);
+                if let Some((queue, _)) = gpu.lanes {
+                    let _ = gpu.device.queue_wait_idle(queue);
+                }
+            }
+        } else if round == 0 {
+            let _submit = super::submit_lock();
+            unsafe {
+                let _ = gpu.device.queue_wait_idle(gpu.queue);
+                if let Some((queue, _)) = gpu.lanes {
+                    let _ = gpu.device.queue_wait_idle(queue);
+                }
+            }
+        }
+        let (work, bind, beside) = (work_done(gpu), bind_done(gpu), super::beside::done(gpu));
+        let mut empty = Vec::new();
+        let remaining;
+        {
+            let mut hot = lock(&HOT);
+            for at in hot.blocks.iter_mut() {
+                let Some(block) = at else { continue };
+                while let Some(&(slot, w, b, bs)) = block.cooling.front()
+                    && w <= work
+                    && b <= bind
+                    && bs <= beside
+                {
+                    block.cooling.pop_front();
+                    block.free.push(slot);
+                }
+                if block.leaving && block.free.len() == block.pages {
+                    empty.extend(at.take().map(|b| b.buffer));
+                }
+            }
+            if !empty.is_empty() {
+                count_held(&hot.blocks);
+            }
+            remaining = hot.blocks.iter().filter(|b| b.is_some()).count();
+        }
+        for buf in &empty {
+            freed = freed.saturating_add(buf.size);
+        }
+        drop(empty);
+        super::clear_zeros(gpu);
+        if remaining == 0 || Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if freed != 0 {
+        gpu.trim_memory_blocks();
+    }
+    freed
 }
 
 /// The copy that waits for a submit, to go at the end of it.
@@ -1884,6 +1979,9 @@ impl Worker {
 
     /// Room for more pages; how many.
     fn grow(&mut self, gpu: &Arc<Gpu>, keep: u64) -> usize {
+        if lock(&PAUSE_UNTIL).is_some_and(|until| Instant::now() < until) {
+            return 0;
+        }
         if self.grow_whole(gpu, keep) { BLOCK_PAGES } else { self.grow_in_hole(gpu) }
     }
 

@@ -59,15 +59,16 @@ Standing still, the graphics card is the limit. Driving fast, the card waits abo
 
 ## Known issues
 
+- Some missions crash. 0.1.4 has a repair for one kind of these crashes that players still have to confirm
 - Low fps when driving fast through crowded places, and stutter in new places the first time
 - Crashes: two testers lost the game while many textures loaded at once, one of them in a cutscene. This build has a repair for it that has not been proven on their PCs yet. In rare cases the game closes a few seconds after the start
-- On one PC the whole system froze for about a second every few seconds. The cause is not known. If you see it, please send a report
+- On one PC the whole system froze for about a second every few seconds. The cause is not proven. On that PC it stopped after the Radeon programs were restarted: end them in the Task Manager and tell us if it helps
 - Short red streaks near lights while driving at night
 - Some trees appear late
 - Rooms look flatter than on the console, because ray tracing is off
 - Drops on a wet windscreen look hollow, and islands are missing in the sea's mirror
 - A new resolution or upscaler only counts from the next start of the game
-- PCs with 16 GB of RAM or less can freeze when the memory is full, often in a cutscene. A repair is being tested. Until then: render resolution 50 % and quality Potato in the launcher
+- 4 GB cards and PCs with 16 GB of RAM or less could freeze when the memory is full, often in a cutscene. 0.1.4 has a repair for it that has not been proven on such a PC yet. If it still freezes: render resolution 50 % and quality Potato in the launcher, and please send a report
 - Frame generation is in the menu, but it is not smooth yet
 
 Found something else? Press **Make a report** in the launcher (Settings > Launcher) and attach the zip to an [issue](../../issues), with what you were doing.

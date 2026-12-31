@@ -226,6 +226,12 @@ impl Look {
         }
     }
 
+    /// The size and the upscaler are no part of a preset: they belong to the
+    /// card, and the title's own upscaler draws a red glow over people.
+    fn in_presets(&self) -> bool {
+        !matches!(self.id, Id::RenderScale | Id::Upscaler)
+    }
+
     /// Whether the row does something in this run.
     fn works(&self) -> bool {
         match self.id {
@@ -245,7 +251,7 @@ fn nearest(steps: &[i64], v: i64) -> usize {
 
 /// The preset all rows are at.
 fn preset() -> Option<usize> {
-    (0..PRESET_NAMES.len()).rev().find(|&p| LOOKS.iter().all(|l| live::int(l.id) == l.of_preset(p)))
+    (0..PRESET_NAMES.len()).rev().find(|&p| LOOKS.iter().filter(|l| l.in_presets()).all(|l| live::int(l.id) == l.of_preset(p)))
 }
 
 fn look_value(line: &mut Line, look: &Look, v: i64) {
@@ -281,7 +287,7 @@ fn change_look(row: usize, dir: i64) {
             None if dir < 0 => 0,
             None => 2,
         };
-        for look in &LOOKS {
+        for look in LOOKS.iter().filter(|l| l.in_presets()) {
             let _ = live::request(look.id, look.of_preset(next), Source::Menu);
         }
         note_change(PRESET_NAMES[next], None);
@@ -703,6 +709,7 @@ pub(crate) static META: [Meta; live::COUNT] = [
     m(Id::LookTraffic, "Traffic", G_LOOK, "In percent of the console's.", "Row of the QUALITY page."),
     m(Id::LookAmbient, "Light in shadows", G_LOOK, "In percent of what the run started with.", "Row of the QUALITY page."),
     m(Id::LookAmbientOutside, "Light in shadows, outdoors", G_LOOK, "In percent of the one indoors.", "0: indoors only."),
+    m(Id::LookAmbientOwn, "Game's own light in shadows", G_LOOK, "Most it may be indoors, in percent of the room's light.", "0: four times Light in shadows."),
     m(Id::CsPack64, "Pack 32-thread compute to 64", G_BATCH,
         "Run two 32-thread groups per 64-lane wave for listed compute programs (.w64).", "Off: unchanged."),
     m(Id::CsPack64Proven, "Pack the 8 proven programs", G_BATCH,
@@ -1847,8 +1854,13 @@ fn w2(tr: &'static str, en: &'static str) -> &'static str {
 }
 
 /// Which side holds the frame back: the card when it is never without work.
-fn limit(gpu_pct: f32) -> (Words, Words, u32) {
-    if gpu_pct >= 95.0 {
+/// A card that waits while memory is refused waits for the memory, not for the processor.
+fn limit(gpu_pct: f32, memory_refused: bool) -> (Words, Words, u32) {
+    if memory_refused && gpu_pct < 80.0 {
+        (w("Sınır: ekran kartı belleği dolu", "Limit: graphics memory is full"),
+            w("Oyun yer açılmasını bekliyor. Çözünürlüğü düşürmek yer açar.",
+                "The game waits for free graphics memory. A lower resolution frees some."), COL_RED)
+    } else if gpu_pct >= 95.0 {
         (w("Sınır: ekran kartı", "Limit: graphics card"),
             w("Kart hiç boş kalmıyor. Çizim uzaklığını azaltmak hızlandırır.", "The card never waits. Drawing less far makes it faster."), BD_GPU)
     } else if gpu_pct >= 80.0 {
@@ -1881,7 +1893,7 @@ fn meter(q: &mut QuadWriter, k: f32, x: f32, y: f32, w: f32, name: &str, part: f
 #[allow(clippy::too_many_arguments)]
 fn draw_status(q: &mut QuadWriter, k: f32, x: f32, w: f32, mut y: f32, wall: f32, avg: &[f32; 5], v: &Vitals) -> f32 {
     let mut line = Line::new();
-    let (title, text, color) = limit(v.gpu_pct);
+    let (title, text, color) = limit(v.gpu_pct, crate::gpu::memory_refused_lately());
     note(q, k, x, y, w, (title.get(), color), "", text.get());
     y += (NOTE_H + 14.0) * k;
 
@@ -2217,7 +2229,8 @@ mod tests {
         handle(K_LEFT);
         live::frame_boundary();
         assert_eq!(preset(), Some(0));
-        assert!(LOOKS.iter().all(|l| live::int(l.id) == l.potato));
+        assert!(LOOKS.iter().filter(|l| l.in_presets()).all(|l| live::int(l.id) == l.potato));
+        assert_eq!((live::int(Id::Upscaler), live::int(Id::RenderScale)), (1, 0), "no part of a preset");
         live::request(Id::LookTraffic, 100, Source::Menu).unwrap();
         live::frame_boundary();
         assert_eq!(preset(), None);
@@ -2305,8 +2318,9 @@ mod tests {
         assert_eq!(step_value(b, 1, 1), 0);
         assert_eq!(step_value(b, 0, -1), 1);
         assert_eq!(nearest(FAR, 60), 2);
-        assert_eq!(limit(99.0).0.en, "Limit: graphics card");
-        assert_eq!(limit(40.0).0.en, "Limit: processor");
+        assert_eq!(limit(99.0, true).0.en, "Limit: graphics card");
+        assert_eq!(limit(5.0, true).0.en, "Limit: graphics memory is full");
+        assert_eq!(limit(40.0, false).0.en, "Limit: processor");
     }
 
     #[test]

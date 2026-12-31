@@ -289,6 +289,26 @@ struct PadOverlay {
     lt_override: Option<f32>,
     rt_override: Option<f32>,
     seat: VehicleSeat,
+    wheel_active: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MouseButtons {
+    lmb: bool,
+    rmb: bool,
+    mmb: bool,
+    xb1: bool,
+    xb2: bool,
+}
+
+/// Whether the native mouse path obeys `bindings.ini` for every action
+/// (movement, LT/RT, Mouse1..5, WheelUp/WheelDown, and all pad buttons).
+/// Default on; set `OLDWOLF_FULL_BINDINGS=0` to revert to the legacy
+/// partial binding path.
+fn full_bindings_enabled() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("OLDWOLF_FULL_BINDINGS").is_none_or(|v| v != "0"));
+    *ON
 }
 
 /// Host input, or a fake in tests.
@@ -363,10 +383,13 @@ fn vk_is_rebound(bound: &[(u8, u32)], fallback_vk: u8) -> bool {
     })
 }
 
-/// Keyboard stand-in gamepad for the native mouse path: uses `bindings.ini` buttons
-/// (`ba69a9b6`, e.g. `F = Y` enter/exit vehicle, `Shift = A`, `Space = X`, `Tab = LB`,
-/// `Q = RB`, `Ctrl = LS`) and maps W/S to RT/LT throttle/brake when driving.
-fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
+/// Legacy keyboard stand-in gamepad for the native mouse path (used when
+/// `bindings.ini` is disabled or `OLDWOLF_FULL_BINDINGS=0`).
+fn fallback_for_seat_legacy(
+    keys: &[KeyState],
+    seat: VehicleSeat,
+    bound: Option<&[(u8, u32)]>,
+) -> PadState {
     let on_key = |vk: u8| -> f32 {
         if keys.iter().any(|k| pad_key(k) == vk || k.virtual_key == vk) {
             1.0
@@ -376,18 +399,14 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     };
     let on = |control| on_key(fallback_key(control));
     let driving = seat == VehicleSeat::Driver;
-    #[cfg(all(windows, not(test)))]
-    let bound = mnk::bound_buttons();
-    #[cfg(not(all(windows, not(test))))]
-    let bound: Option<Vec<(u8, u32)>> = None;
-    let rebound = |vk: u8| bound.as_ref().is_some_and(|b| vk_is_rebound(b, vk));
+    let rebound = |vk: u8| bound.is_some_and(|b| vk_is_rebound(b, vk));
     let buttons = FALLBACK_BUTTONS
         .iter()
         .filter(|&&(vk, _)| {
             !(driving && matches!(vk, 0xA0..=0xA3)) && !rebound(vk) && on_key(vk) != 0.0
         })
         .fold(0, |all, (_, bit)| all | bit);
-    let buttons = bound.iter().flatten().fold(buttons, |all, &(vk, bit)| {
+    let buttons = bound.iter().flat_map(|b| b.iter()).fold(buttons, |all, &(vk, bit)| {
         if !(driving && matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3))
             && keys.iter().any(|k| key_matches_bound(k, vk))
         {
@@ -417,6 +436,174 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
         left_y,
         right_x: on(PadControl::RightStickRight) - on(PadControl::RightStickLeft),
         right_y: on(PadControl::RightStickUp) - on(PadControl::RightStickDown),
+    }
+}
+
+/// Evaluates `bindings.ini` into a `PadState` for the native mouse path:
+/// obeys every action (movement, driving throttle/brake & drive-by aim/fire,
+/// LT/RT, Mouse1..5, WheelUp/WheelDown, and all pad buttons).
+#[cfg(windows)]
+fn pad_from_bindings(
+    b: &mnk::Bindings,
+    keys: &[KeyState],
+    mouse: MouseButtons,
+    wheel_vk: Option<u8>,
+    seat: VehicleSeat,
+    wheel_active: bool,
+    include_keyboard_extras: bool,
+) -> PadState {
+    let on_key = |vk: u8| -> bool { keys.iter().any(|k| key_matches_bound(k, vk)) };
+    let vk_down = |vk: u8| -> bool {
+        match vk {
+            1 => mouse.lmb,
+            2 => mouse.rmb,
+            4 => mouse.mmb,
+            5 => mouse.xb1,
+            6 => mouse.xb2,
+            mnk::WHEEL_UP | mnk::WHEEL_DOWN => wheel_vk == Some(vk),
+            _ => on_key(vk),
+        }
+    };
+    let axis_val = |index: usize, default_mouse_vk: Option<u8>, default_kb: PadControl| -> f32 {
+        if b.axes_specified[index] {
+            if b.axes[index].iter().copied().any(vk_down) {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            let m = default_mouse_vk.is_some_and(|mvk| !b.uses_key(mvk) && vk_down(mvk));
+            let kb_vk = fallback_key(default_kb);
+            let k = include_keyboard_extras && !b.uses_key(kb_vk) && on_key(kb_vk);
+            if m || k { 1.0 } else { 0.0 }
+        }
+    };
+
+    let lt_in = axis_val(0, Some(2), PadControl::LeftTrigger);
+    let rt_in = axis_val(1, Some(1), PadControl::RightTrigger);
+    let move_left = axis_val(2, None, PadControl::LeftStickLeft);
+    let move_right = axis_val(3, None, PadControl::LeftStickRight);
+    let move_down = axis_val(4, None, PadControl::LeftStickDown);
+    let move_up = axis_val(5, None, PadControl::LeftStickUp);
+
+    let driving = seat == VehicleSeat::Driver;
+    let shift_is_pitch =
+        driving && !b.axes_use_key(0xA0) && !b.buttons_other_than_use_key(A, 0xA0);
+    let ctrl_is_pitch =
+        driving && !b.axes_use_key(0xA2) && !b.buttons_other_than_use_key(LEFT_STICK, 0xA2);
+
+    let mut buttons = b.buttons.iter().fold(0u32, |all, &(vk, bit)| {
+        if (shift_is_pitch && matches!(vk, 0x10 | 0xA0 | 0xA1))
+            || (ctrl_is_pitch && matches!(vk, 0x11 | 0xA2 | 0xA3))
+        {
+            return all;
+        }
+        if vk_down(vk) { all | bit } else { all }
+    });
+
+    // Partial old player files that omit some buttons still keep default fallbacks
+    // for the omitted actions as long as the fallback key is not bound elsewhere.
+    if include_keyboard_extras {
+        for &(vk, bit) in &FALLBACK_BUTTONS {
+            if (b.buttons_specified & bit) != 0 {
+                continue;
+            }
+            if (shift_is_pitch && matches!(vk, 0xA0 | 0xA1))
+                || (ctrl_is_pitch && matches!(vk, 0xA2 | 0xA3))
+            {
+                continue;
+            }
+            if !b.uses_key(vk) && on_key(vk) {
+                buttons |= bit;
+            }
+        }
+    }
+    if (b.buttons_specified & RIGHT_STICK) == 0 && !b.uses_key(4) && mouse.mmb {
+        buttons |= RIGHT_STICK;
+    }
+
+    let (left_trigger, right_trigger, left_y) = if driving {
+        if !wheel_active {
+            if lt_in > 0.0 {
+                buttons |= LEFT_SHOULDER;
+            }
+            if rt_in > 0.0 {
+                buttons |= RIGHT_SHOULDER;
+            }
+        }
+        let pitch_up = if include_keyboard_extras && shift_is_pitch && on_key(0xA0) {
+            1.0
+        } else {
+            0.0
+        };
+        let pitch_down = if include_keyboard_extras && ctrl_is_pitch && on_key(0xA2) {
+            1.0
+        } else {
+            0.0
+        };
+        (move_down, move_up, pitch_up - pitch_down)
+    } else {
+        (lt_in, rt_in, move_up - move_down)
+    };
+
+    let (right_x, right_y) = if include_keyboard_extras {
+        let rs = |control: PadControl| -> f32 {
+            let vk = fallback_key(control);
+            if !b.uses_key(vk) && on_key(vk) {
+                1.0
+            } else {
+                0.0
+            }
+        };
+        (
+            rs(PadControl::RightStickRight) - rs(PadControl::RightStickLeft),
+            rs(PadControl::RightStickUp) - rs(PadControl::RightStickDown),
+        )
+    } else {
+        (0.0, 0.0)
+    };
+
+    PadState {
+        buttons,
+        left_trigger,
+        right_trigger,
+        left_x: move_right - move_left,
+        left_y,
+        right_x,
+        right_y,
+    }
+}
+
+/// Keyboard stand-in gamepad for the native mouse path: obeys `bindings.ini` for every
+/// action and maps `MoveUp`/`MoveDown` to throttle/brake and `LT`/`RT` to drive-by
+/// aim/fire while driving.
+fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
+    fallback_for_seat_wheel(keys, seat, false)
+}
+
+fn fallback_for_seat_wheel(keys: &[KeyState], seat: VehicleSeat, wheel_active: bool) -> PadState {
+    #[cfg(all(windows, not(test)))]
+    {
+        if full_bindings_enabled()
+            && let Some(b) = mnk::current_bindings()
+        {
+            return pad_from_bindings(
+                &b,
+                keys,
+                MouseButtons::default(),
+                None,
+                seat,
+                wheel_active,
+                true,
+            );
+        }
+        let bound = mnk::bound_buttons();
+        return fallback_for_seat_legacy(keys, seat, bound.as_deref());
+    }
+    #[cfg(not(all(windows, not(test))))]
+    {
+        let _ = wheel_active;
+        fallback_for_seat_legacy(keys, seat, None)
     }
 }
 
@@ -889,7 +1076,10 @@ impl State {
             mnk
         } else if !cfg!(test) && native_mouse_enabled() {
             apply_trigger_overrides(
-                merged(fallback_for_seat(&keys, overlay.seat), overlay.pad),
+                merged(
+                    fallback_for_seat_wheel(&keys, overlay.seat, overlay.wheel_active),
+                    overlay.pad,
+                ),
                 overlay.lt_override,
                 overlay.rt_override,
             )
@@ -2537,5 +2727,218 @@ mod tests {
         assert_eq!(p.left_x, -0.75);
         assert_eq!(p.right_x, 0.4);
         release(r);
+    }
+
+    #[cfg(windows)]
+    fn combined_default_legacy(
+        keys: &[KeyState],
+        mouse: MouseButtons,
+        seat: VehicleSeat,
+        wheel_active: bool,
+    ) -> PadState {
+        let default_b = mnk::parse_lenient(mnk::DEFAULT_BINDINGS).bindings;
+        let kb = fallback_for_seat_legacy(keys, seat, Some(&default_b.buttons));
+        let (ov_btn, ov_lt, ov_rt) =
+            native_mouse::overlay_mouse_mapping_for_test(seat, wheel_active, mouse.lmb, mouse.rmb, mouse.mmb);
+        let ov = PadState {
+            buttons: ov_btn,
+            left_trigger: ov_lt,
+            right_trigger: ov_rt,
+            ..Default::default()
+        };
+        merged(kb, ov)
+    }
+
+    #[cfg(windows)]
+    fn combined_from_bindings(
+        b: &mnk::Bindings,
+        keys: &[KeyState],
+        mouse: MouseButtons,
+        wheel_vk: Option<u8>,
+        seat: VehicleSeat,
+        wheel_active: bool,
+    ) -> PadState {
+        let kb = pad_from_bindings(b, keys, MouseButtons::default(), None, seat, wheel_active, true);
+        let ov = pad_from_bindings(b, &[], mouse, wheel_vk, seat, wheel_active, false);
+        merged(kb, ov)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn default_bindings_match_legacy_exactly_across_seats_and_wheel() {
+        let parsed = mnk::parse_lenient(mnk::DEFAULT_BINDINGS);
+        assert!(parsed.skipped.is_empty());
+        let b = &parsed.bindings;
+
+        let key_sets: &[Vec<KeyState>] = &[
+            vec![],
+            vec![key(b'W')],
+            vec![key(b'S')],
+            vec![key(b'A')],
+            vec![key(b'D')],
+            vec![key(b'W'), key(b'D')],
+            vec![key(0xA0)], // Left Shift
+            vec![key(0xA2)], // Left Ctrl
+            vec![key(0x0D)], // Enter
+            vec![key(b'R')],
+            vec![key(0x08)], // Backspace
+            vec![key(0x20)], // Space
+            vec![key(b'F')],
+            vec![key(0x09)], // Tab
+            vec![key(b'Q')],
+            vec![key(0x1B)], // Esc
+            vec![key(b'V')],
+            vec![key(0x26)], // Up
+            vec![key(0x28)], // Down
+            vec![key(0x25)], // Left
+            vec![key(0x27)], // Right
+            vec![key(b'I'), key(b'L')], // keyboard right-stick fallback
+            vec![key(b'W'), key(0xA0), key(b'F')],
+        ];
+        let mouse_sets = [
+            MouseButtons::default(),
+            MouseButtons { lmb: true, ..Default::default() },
+            MouseButtons { rmb: true, ..Default::default() },
+            MouseButtons { mmb: true, ..Default::default() },
+            MouseButtons { lmb: true, rmb: true, ..Default::default() },
+            MouseButtons { lmb: true, rmb: true, mmb: true, ..Default::default() },
+            MouseButtons { xb1: true, xb2: true, ..Default::default() },
+        ];
+        let seats = [
+            VehicleSeat::None,
+            VehicleSeat::Driver,
+            VehicleSeat::Passenger,
+            VehicleSeat::AircraftPilot,
+        ];
+
+        for &seat in &seats {
+            for &wheel_active in &[false, true] {
+                for keys in key_sets {
+                    for &mouse in &mouse_sets {
+                        let expected = combined_default_legacy(keys, mouse, seat, wheel_active);
+                        let actual = combined_from_bindings(b, keys, mouse, None, seat, wheel_active);
+                        assert_eq!(
+                            actual, expected,
+                            "mismatch for seat={seat:?} wheel={wheel_active} keys={keys:?} mouse={mouse:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn custom_bindings_obey_walking_driving_aim_shoot_mouse_and_wheel() {
+        let custom = "\
+MoveUp = I
+MoveDown = K
+MoveLeft = J
+MoveRight = L
+RT = Mouse4, WheelDown
+LT = Mouse5
+RS = Mouse4
+B = Mouse5, Backspace
+X = Mouse3, Shift
+DpadUp = WheelUp
+A = E
+Y = E
+";
+        let parsed = mnk::parse_lenient(custom);
+        assert!(parsed.skipped.is_empty());
+        let b = &parsed.bindings;
+
+        // 1. Rebound walking (IJKL) works and no longer drives right stick; WASD no longer walks.
+        let walk_i = combined_from_bindings(b, &[key(b'I')], MouseButtons::default(), None, VehicleSeat::None, false);
+        assert_eq!((walk_i.left_y, walk_i.right_y), (1.0, 0.0));
+        let old_w = combined_from_bindings(b, &[key(b'W')], MouseButtons::default(), None, VehicleSeat::None, false);
+        assert_eq!(old_w, PadState::default());
+
+        // 2. Driving obeys rebound MoveUp/Down/Left/Right for throttle/brake/steer and LT/RT for drive-by aim/fire.
+        let drive = combined_from_bindings(
+            b,
+            &[key(b'I'), key(b'J')],
+            MouseButtons { xb1: true, xb2: true, ..Default::default() },
+            None,
+            VehicleSeat::Driver,
+            false,
+        );
+        assert_eq!(drive.right_trigger, 1.0);
+        assert_eq!(drive.left_x, -1.0);
+        assert_eq!(drive.buttons, LEFT_SHOULDER | RIGHT_SHOULDER | RIGHT_STICK | B);
+
+        // Old Mouse1/Mouse2/W/S do nothing when rebound away.
+        let drive_old = combined_from_bindings(
+            b,
+            &[key(b'W'), key(b'S')],
+            MouseButtons { lmb: true, rmb: true, ..Default::default() },
+            None,
+            VehicleSeat::Driver,
+            false,
+        );
+        assert_eq!(drive_old, PadState::default());
+
+        // 3. Rebound Shift on X works while driving (not stolen by pitch).
+        let drive_shift = combined_from_bindings(b, &[key(0xA0)], MouseButtons::default(), None, VehicleSeat::Driver, false);
+        assert_eq!(drive_shift.buttons, X);
+        assert_eq!(drive_shift.left_y, 0.0);
+
+        // 4. Middle mouse button rebound to X; Mouse3 does NOT trigger RS.
+        let mmb_x = combined_from_bindings(
+            b,
+            &[],
+            MouseButtons { mmb: true, ..Default::default() },
+            None,
+            VehicleSeat::None,
+            false,
+        );
+        assert_eq!(mmb_x.buttons, X);
+
+        // 5. WheelUp -> DpadUp, WheelDown -> RT (axis on foot, drive-by fire in Driver).
+        let wheel_up = combined_from_bindings(b, &[], MouseButtons::default(), Some(mnk::WHEEL_UP), VehicleSeat::None, false);
+        assert_eq!(wheel_up.buttons, UP);
+        let wheel_down_foot = combined_from_bindings(b, &[], MouseButtons::default(), Some(mnk::WHEEL_DOWN), VehicleSeat::None, false);
+        assert_eq!(wheel_down_foot.right_trigger, 1.0);
+        let wheel_down_drive = combined_from_bindings(b, &[], MouseButtons::default(), Some(mnk::WHEEL_DOWN), VehicleSeat::Driver, false);
+        assert_eq!(wheel_down_drive.buttons, RIGHT_SHOULDER);
+
+        // 6. Same key on two actions (E -> A and Y) triggers both.
+        let dual = combined_from_bindings(b, &[key(b'E')], MouseButtons::default(), None, VehicleSeat::None, false);
+        assert_eq!(dual.buttons, A | Y);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unbound_actions_stay_silent_and_partial_old_files_stay_valid() {
+        // Explicit empty binding ("RS =", "B = Backspace") must NOT fall back to Mouse3 or R.
+        let unbound = mnk::parse_lenient("RS =\nB = Backspace\n").bindings;
+        let p_mmb = combined_from_bindings(
+            &unbound,
+            &[],
+            MouseButtons { mmb: true, ..Default::default() },
+            None,
+            VehicleSeat::None,
+            false,
+        );
+        assert_eq!(p_mmb.buttons, 0);
+        let p_r = combined_from_bindings(&unbound, &[key(b'R')], MouseButtons::default(), None, VehicleSeat::None, false);
+        assert_eq!(p_r.buttons, 0);
+        let p_bs = combined_from_bindings(&unbound, &[key(0x08)], MouseButtons::default(), None, VehicleSeat::None, false);
+        assert_eq!(p_bs.buttons, B);
+
+        // Partial old file (only swaps RT/LT): obeys swap AND keeps default movement/menu/MMB usable.
+        let old_partial = mnk::parse_lenient("RT = Mouse2\nLT = Mouse1\n").bindings;
+        let p_old = combined_from_bindings(
+            &old_partial,
+            &[key(b'W'), key(0x1B)],
+            MouseButtons { lmb: true, rmb: false, mmb: true, ..Default::default() },
+            None,
+            VehicleSeat::None,
+            false,
+        );
+        assert_eq!(p_old.left_trigger, 1.0);
+        assert_eq!(p_old.right_trigger, 0.0);
+        assert_eq!(p_old.left_y, 1.0);
+        assert_eq!(p_old.buttons, MENU | RIGHT_STICK);
     }
 }

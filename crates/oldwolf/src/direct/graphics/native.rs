@@ -630,6 +630,8 @@ pub(crate) struct GraphicsRecipe {
     rect: bool,
     /// Target locations that are A8 (kept as R8).
     alpha: Vec<u32>,
+    /// Target 0 is R9G9B9E5, drawn as its bits (`image::draws_shared_exponent`).
+    shared_exponent: bool,
     /// Attachment 0 uses dual-source blending (`SRC1_*`); PS `Location 1` is
     /// patched to `Location 0, Index 1` and blend state is baked statically.
     dual_src: bool,
@@ -897,6 +899,9 @@ pub(crate) fn create_vk_graphics_pipeline(
             let mut w = p.load_words().map_err(anyhow::Error::msg)?;
             relocate(&mut w, &r.moved);
             alpha_to_red(&mut w, &r.alpha)?;
+            if r.shared_exponent {
+                crate::picture::e5_pack(&mut w);
+            }
             if r.dual_src {
                 dual_src_output(&mut w)?;
             }
@@ -2236,6 +2241,9 @@ fn build_recipe_core(
             .filter(|f| *f.1 == 65)
             .map(|f| f.0 as u32)
             .collect(),
+        shared_exponent: rec.colors.first() == Some(&67) && crate::image::draws_shared_exponent()
+            || !crate::image::shared_exponent_by_target()
+                && rec.ps_hash.is_some_and(|h| crate::programs::get(&blake3::Hash::from_bytes(h).to_hex()).has("e5")),
         dual_src,
         eds,
         early_z,

@@ -511,6 +511,8 @@ pub(crate) struct Presenter {
     client_extent: Option<vk::Extent2D>,
     /// `SWAPCHAIN_IMAGES` as it was when the swapchain was made.
     images_wanted: u32,
+    /// [`Presenter::shares_screen`] as it was when the swapchain was made.
+    screen_shared: bool,
     sample: Option<crate::memory::Buffer>,
     swapchain_transfer_src: bool,
     present_frame: u64,
@@ -560,6 +562,7 @@ impl Presenter {
             hwnd: hwnd as usize,
             client_extent: None,
             images_wanted: 0,
+            screen_shared: false,
             sample: None,
             swapchain_transfer_src: false,
             present_frame: 1,
@@ -622,6 +625,16 @@ impl Presenter {
         (ok && width > 0 && height > 0).then_some(vk::Extent2D { width: width as u32, height: height as u32 })
     }
 
+    /// The frame generation shows its pictures in a window above the title's. Once the
+    /// title covers its monitor (F11) the driver shows the title's pictures alone, without
+    /// that window, unless it is told not to. `OLDWOLF_FRAME_GEN_FULL=0`: it is not told.
+    fn shares_screen(&self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        self.gpu.full_screen_choice
+            && crate::live::int(crate::live::Id::FrameGen) >= 2
+            && *ON.get_or_init(|| std::env::var_os("OLDWOLF_FRAME_GEN_FULL").is_none_or(|v| v != "0"))
+    }
+
     unsafe fn refresh_extent(&mut self) -> Result<()> {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var_os("OLDWOLF_REFRESH_SWAPCHAIN_EXTENT").is_none_or(|v| v != "0")) {
@@ -630,7 +643,7 @@ impl Presenter {
         let Some(extent) = self.window_extent() else { return Ok(()) };
         let same_size = (self.client_extent.replace(extent) == Some(extent) || extent == self.extent)
             && self.swapchain != vk::SwapchainKHR::null();
-        if same_size && self.images_wanted == images_wanted() {
+        if same_size && self.images_wanted == images_wanted() && self.screen_shared == self.shares_screen() {
             return Ok(());
         }
         let previous = self.extent;
@@ -740,7 +753,10 @@ impl Presenter {
             .into_iter()
             .find(|m| modes.contains(m))
             .context("surface present mode")?;
-        let info = vk::SwapchainCreateInfoKHR::default()
+        self.screen_shared = self.shares_screen();
+        let mut screen = vk::SurfaceFullScreenExclusiveInfoEXT::default()
+            .full_screen_exclusive(vk::FullScreenExclusiveEXT::DISALLOWED);
+        let mut info = vk::SwapchainCreateInfoKHR::default()
             .surface(self.surface)
             .min_image_count(image_count)
             .image_format(formats.format)
@@ -753,6 +769,9 @@ impl Presenter {
             .composite_alpha(alpha)
             .present_mode(present_mode)
             .clipped(true);
+        if self.screen_shared {
+            info = info.push_next(&mut screen);
+        }
         if std::env::var_os("OLDWOLF_SWAPCHAIN_MUTABLE_FORMAT").is_none_or(|value| value != "0") {
             eprintln!("oldwolf swapchain request | app_flags={:#x} format={:?} extent={}x{}", info.flags.as_raw(), formats.format, extent.width, extent.height);
         }
@@ -776,12 +795,13 @@ impl Presenter {
             });
         }
         println!(
-            "oldwolf swapchain | {}x{} {:?} {:?} | images={}",
+            "oldwolf swapchain | {}x{} {:?} {:?} | images={} screen_shared={}",
             extent.width,
             extent.height,
             self.format,
             present_mode,
-            self.images.len()
+            self.images.len(),
+            self.screen_shared
         );
         Ok(())
     }
@@ -1590,6 +1610,35 @@ mod tests {
         assert_eq!(parse_present_filter(Some(" NEAREST ")), PresentFilter::Nearest);
         assert_eq!(parse_present_filter(Some("linear")), PresentFilter::Linear);
         assert_eq!(parse_present_filter(Some(" LINEAR ")), PresentFilter::Linear);
+    }
+
+    /// The driver takes "do not have the screen alone" while the frame generation is on,
+    /// and the swapchain is made anew when that changes. A hidden window.
+    #[test]
+    fn gpu_the_screen_is_shared_while_frames_are_made() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+        let gpu = Gpu::open().expect("Vulkan device");
+        if !gpu.full_screen_choice {
+            println!("this driver has no such choice");
+            return;
+        }
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let nobody = std::ptr::null_mut();
+        // SAFETY: a hidden window of our own that outlives the presenter.
+        unsafe {
+            let hwnd = CreateWindowExW(0, class.as_ptr(), class.as_ptr(), WS_POPUP, 0, 0, 320, 180, nobody, nobody, nobody, std::ptr::null());
+            let before = crate::live::int(crate::live::Id::FrameGen);
+            crate::live::set_for_test(crate::live::Id::FrameGen, 0);
+            let mut presenter = Presenter::new(gpu, hwnd).unwrap();
+            for (value, shared) in [(0, false), (2, true), (2, true), (0, false)] {
+                crate::live::set_for_test(crate::live::Id::FrameGen, value);
+                presenter.refresh_extent().unwrap();
+                assert_eq!((presenter.screen_shared, presenter.images.is_empty()), (shared, false), "FRAME_GEN={value}");
+            }
+            crate::live::set_for_test(crate::live::Id::FrameGen, before);
+            drop(presenter);
+            DestroyWindow(hwnd);
+        }
     }
 
     /// The interface over the scene: its colour as it is, the scene through what

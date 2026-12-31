@@ -1154,6 +1154,37 @@ impl Store {
         KEPT_EVICTED_BYTES.fetch_add(s.bytes, Ordering::Relaxed);
         Some(s.bytes)
     }
+
+    fn drain_kept(&mut self) -> (Vec<Stored>, u64) {
+        let mut dropped = Vec::with_capacity(self.kept.len());
+        let mut freed = 0u64;
+        while let Some((_, name)) = self.kept.pop_first() {
+            if let Some(s) = self.by_name.remove(&name) {
+                self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+                KEPT_EVICTED.fetch_add(1, Ordering::Relaxed);
+                KEPT_EVICTED_BYTES.fetch_add(s.bytes, Ordering::Relaxed);
+                freed = freed.saturating_add(s.bytes);
+                dropped.push(s);
+            }
+        }
+        (dropped, freed)
+    }
+}
+
+/// Immediately drops all kept mip textures (`users == 0`) under memory
+/// exhaustion. Returns the bytes freed.
+pub(crate) fn reclaim_kept(gpu: Option<&Gpu>) -> u64 {
+    if KEPT_BYTES_NOW.load(Ordering::Relaxed) == 0 {
+        return 0;
+    }
+    let (dropped, freed) = with_mips(|m| m.store.drain_kept());
+    drop(dropped);
+    if freed != 0
+        && let Some(gpu) = gpu
+    {
+        gpu.trim_memory_blocks();
+    }
+    freed
 }
 
 /// Called once per presented frame from `core2::order::present` to trim kept
@@ -3924,6 +3955,29 @@ mod tests {
         store.trim_with(2, cap, 5, VRAM_RESERVE_BYTES - (100 << 20), true);
         assert_eq!(store.kept_bytes, 0);
         assert!(store.by_name.is_empty());
+    }
+
+    #[test]
+    fn reclaim_kept_drains_unused_mip_textures_and_reports_bytes() {
+        let desc = test_rgba_desc(64, 64, 7, 1);
+        let key = placed_desc_key(&desc);
+        let rd = ResourceDesc::from_words(&key);
+        let mut store = Store::default();
+        let n1 = Name { path: 77, index: 1, first: 0 };
+        let n2 = Name { path: 77, index: 2, first: 0 };
+        let h1 = Hosted::for_test_bytes(rd, 16 << 20);
+        let h2 = Hosted::for_test_bytes(rd, 24 << 20);
+        assert!(store.enter(n1, key, &h1));
+        assert!(store.enter(n2, key, &h2));
+        // n1 is still actively shown (users == 1); n2 is released into kept.
+        store.release(n2, &h2, 2, 128 << 20, 1, 2048 << 20);
+        assert_eq!(store.kept_bytes, 24 << 20);
+        let (dropped, freed) = store.drain_kept();
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(freed, 24 << 20);
+        assert_eq!(store.kept_bytes, 0);
+        assert!(store.by_name.contains_key(&n1), "active texture stays");
+        assert!(!store.by_name.contains_key(&n2), "kept texture reclaimed");
     }
 
     #[test]

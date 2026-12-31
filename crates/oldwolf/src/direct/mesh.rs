@@ -449,6 +449,44 @@ pub(super) fn work_bytes(device: &Device) -> Option<u64> {
     }))
 }
 
+/// Evicts every decoded mesh that nobody holds and that was not drawn in the
+/// newest two frames, and any deferred drops, under memory exhaustion: those on
+/// the screen would only be decoded again at once. Returns the bytes freed.
+pub(super) fn evict_all_idle(device: &Device) -> u64 {
+    let mut dropped = Vec::new();
+    let mut freed = 0u64;
+    if let Ok(mut guard) = device.mesh.try_lock()
+        && let Some(rt) = guard.as_mut()
+    {
+        for old in rt.gone.drain(..) {
+            freed = freed.saturating_add(old.bytes);
+            dropped.push(old);
+        }
+        let newest = rt.cache.values().map(|v| v.last_used_frame.load(Ordering::Relaxed)).max().unwrap_or(0);
+        let keys: Vec<(CacheKey, u64)> = rt
+            .cache
+            .iter()
+            .filter(|(_, v)| newest.saturating_sub(v.last_used_frame.load(Ordering::Relaxed)) >= 2)
+            .filter_map(|(&k, v)| (Arc::strong_count(v) == 1).then_some((k, v.bytes)))
+            .collect();
+        for (k, bytes) in keys {
+            if let Some(old) = rt.cache.remove(&k) {
+                rt.cached_bytes = rt.cached_bytes.saturating_sub(bytes);
+                freed = freed.saturating_add(bytes);
+                count(2, 1);
+                dropped.push(old);
+            }
+        }
+        CACHE_HELD[0].store(rt.cached_bytes, Ordering::Relaxed);
+        CACHE_HELD[1].store(rt.cache.len() as u64, Ordering::Relaxed);
+    }
+    drop(dropped);
+    if freed != 0 {
+        device.gpu.trim_memory_blocks();
+    }
+    freed
+}
+
 impl Drop for Runtime {
     fn drop(&mut self) {
         let d = &self.gpu.device;

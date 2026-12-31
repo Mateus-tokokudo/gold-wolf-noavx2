@@ -381,6 +381,36 @@ fn start_full() -> bool {
         && std::env::var_os("OLDWOLF_START_FULL").is_some_and(|v| v == "1"))
 }
 
+/// While the loading screen lies over the title's window. Once the title covers
+/// its monitor the driver may show its black frames alone, without the windows
+/// above, so F11 waits until the screen is gone.
+static HELD: AtomicBool = AtomicBool::new(false);
+static WANTED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn hold_full_screen(on: bool) {
+    HELD.store(on, Ordering::SeqCst);
+    if !on && WANTED.swap(false, Ordering::SeqCst) {
+        if let Some(title) = crate::oldwolf_graphics::title_window() {
+            // SAFETY: a message of ours without pointers; a dead window only fails it.
+            unsafe { wm::PostMessageW(title as HWND, full_message(), 0, 0) };
+        }
+    }
+}
+
+/// `true`: F11 (`flip`) or the start in full screen is kept for later.
+fn kept_for_later(flip: bool) -> bool {
+    if !HELD.load(Ordering::SeqCst) {
+        return false;
+    }
+    if flip {
+        WANTED.fetch_xor(true, Ordering::SeqCst);
+    } else {
+        WANTED.store(true, Ordering::SeqCst);
+    }
+    // The screen went in between, and nobody else took it: now, then.
+    HELD.load(Ordering::SeqCst) || !WANTED.swap(false, Ordering::SeqCst)
+}
+
 /// What we post to ourselves for it: the change must not be made inside the
 /// message that gives the focus.
 fn full_message() -> u32 {
@@ -470,8 +500,8 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
-    if start_full() && message >= 0xC000 && message == full_message() {
-        if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+    if message >= 0xC000 && message == full_message() {
+        if !kept_for_later(false) && WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             toggle_borderless(hwnd);
         }
         return 0;
@@ -611,7 +641,9 @@ extern "system" fn window_proc(
                 }
                 0x7A => {
                     // VK_F11: borderless full screen and back.
-                    toggle_borderless(hwnd);
+                    if !kept_for_later(true) {
+                        toggle_borderless(hwnd);
+                    }
                     return 0;
                 }
                 0xDB if super::gameinput::native_mouse_enabled() => {
@@ -1002,5 +1034,20 @@ mod tests {
         }
         let seen = COMMANDS.with(|c| c.borrow().clone());
         assert_eq!(seen, [wm::SC_MINIMIZE as usize]);
+    }
+
+    /// F11 on the loading screen counts once it is gone; pressed twice, not at all.
+    #[test]
+    fn full_screen_waits_for_the_loading_screen() {
+        assert!(!kept_for_later(true), "no loading screen: at once");
+        hold_full_screen(true);
+        assert!(kept_for_later(true));
+        assert!(WANTED.load(Ordering::SeqCst));
+        assert!(kept_for_later(true));
+        assert!(!WANTED.load(Ordering::SeqCst), "there and back");
+        assert!(kept_for_later(false) && kept_for_later(false));
+        assert!(WANTED.load(Ordering::SeqCst), "a start in full screen is no toggle");
+        hold_full_screen(false);
+        assert!(!WANTED.load(Ordering::SeqCst) && !kept_for_later(true));
     }
 }

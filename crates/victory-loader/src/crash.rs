@@ -551,7 +551,7 @@ fn compare_registers(code: &[u8]) -> Option<(u8, u8)> {
 }
 
 /// The general register numbered `n` as instructions encode it.
-fn gpr(context: &mut CONTEXT, n: u8) -> &mut u64 {
+pub(crate) fn gpr(context: &mut CONTEXT, n: u8) -> &mut u64 {
     match n & 15 {
         0 => &mut context.Rax,
         1 => &mut context.Rcx,
@@ -650,6 +650,18 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
             overflow.hand_over(info);
         }
         return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+        && record.NumberParameters >= 2
+        && record.ExceptionInformation[0] <= 1
+        // SAFETY: the faulting thread's context, for the exception being dispatched.
+        && crate::null_data::cure(
+            unsafe { &mut *(*info).ContextRecord },
+            record.ExceptionInformation[1],
+            record.ExceptionInformation[0] == 1,
+        )
+    {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     if record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
         && record.NumberParameters >= 2

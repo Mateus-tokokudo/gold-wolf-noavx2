@@ -146,6 +146,11 @@ pub fn title_window() -> Option<usize> {
     (window != 0).then_some(window)
 }
 
+/// F11 waits while `on`: see `lifecycle::hold_full_screen`.
+pub fn hold_full_screen(on: bool) {
+    crate::modules::lifecycle::hold_full_screen(on);
+}
+
 pub fn frames_begun() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }

@@ -514,7 +514,7 @@ fn reached(
 ) {
     let Some(texture) = &view.placed else {
         if let super::super::Allocation::GuestImage { state, .. } = &view.resource.allocation {
-            state.sampled();
+            state.sampled(&view.resource.device.gpu);
         }
         return;
     };

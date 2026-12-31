@@ -283,6 +283,8 @@ impl Scratch {
                     }
                 } else if crate::live::on(crate::live::Id::TargetsWakeUsed) {
                     wake_guest_image(view);
+                } else if let super::super::Allocation::GuestImage { state, .. } = &view.resource.allocation {
+                    state.bring_back(&view.resource.device.gpu);
                 }
                 if flags & descriptors::OBS_FLAG_DEPTH_STORAGE != 0 {
                     self.depth_uavs.insert(at);
@@ -334,7 +336,7 @@ fn wake_guest_image(view: &descriptors::View) {
     if view.placed.is_none()
         && let super::super::Allocation::GuestImage { state, .. } = &view.resource.allocation
     {
-        state.sampled();
+        state.sampled(&view.resource.device.gpu);
     }
 }
 
@@ -508,106 +510,95 @@ impl<'a> Recorder<'a> {
         execute.far.call_once(|| super::far::bring_up(self.shared, execute.given));
         self.title_frame = execute.title_frame;
         self.compute = compute;
-        // Ranges still to do, the next one last.
-        let mut todo = vec![range];
+        let shared = self.shared;
+        let owner = self.owner;
         let mut behind_store = false;
-        while let Some(range) = todo.pop() {
-            if range.is_empty() {
-                continue;
-            }
-            if self.shared.stopping() {
-                return Ok(());
-            }
-            let (range, cut) = match ends_at_store(execute, &range) {
-                Some(end) if end < range.end => {
-                    todo.push(end..range.end);
-                    (range.start..end, "store")
-                }
-                _ => (range, cut),
-            };
-            let len = range.len();
-            let ticket = self.shared.open_ticket();
-            let result = self.segment(lane, execute, range.clone(), ticket, cut);
-            mesh::take_decodes();
-            super::refresh::take_deferred(&mut Vec::new());
-            let error = match result {
-                Ok((mut segment, used)) => {
-                    if let Some(segment) = &mut segment {
-                        segment.behind_store = std::mem::replace(&mut behind_store, segment.ends_at_store);
-                    }
-                    #[cfg(test)]
-                    let segment = match segment {
-                        // As if a cut had been found after recording.
-                        Some(segment) if super::tests::throw_away() => {
-                            self.reset_draw_pool();
-                            self.shared.close_ticket(ticket);
-                            self.shared.give_slot(segment.slot);
-                            todo.push(range);
-                            continue;
+        let recover_enabled = crate::copy_backing::memory_recover_on();
+        let failed = std::cell::Cell::new(Instant::now());
+        record_ranges(
+            range,
+            cut,
+            recover_enabled,
+            crate::copy_backing::MemoryRecover::DEFAULT_BRIEF_RETRIES,
+            || shared.stopping(),
+            |r| ends_at_store(execute, r),
+            |range, cut| {
+                let ticket = self.shared.open_ticket();
+                let result = self.segment(lane, execute, range.clone(), ticket, cut);
+                mesh::take_decodes();
+                super::refresh::take_deferred(&mut Vec::new());
+                match result {
+                    Ok((mut segment, used)) => {
+                        if let Some(segment) = &mut segment {
+                            segment.behind_store = std::mem::replace(&mut behind_store, segment.ends_at_store);
                         }
-                        segment => segment,
-                    };
-                    match segment {
                         #[cfg(test)]
-                        Some(mut segment) => {
-                            segment.first = range.start;
-                            out(segment);
+                        let segment = match segment {
+                            // As if a cut had been found after recording.
+                            Some(segment) if super::tests::throw_away() => {
+                                self.reset_draw_pool();
+                                self.shared.close_ticket(ticket);
+                                self.shared.give_slot(segment.slot);
+                                return Ok(RangeStep::Retry);
+                            }
+                            segment => segment,
+                        };
+                        match segment {
+                            #[cfg(test)]
+                            Some(mut segment) => {
+                                segment.first = range.start;
+                                out(segment);
+                            }
+                            #[cfg(not(test))]
+                            Some(segment) => out(segment),
+                            None => self.shared.close_ticket(ticket),
                         }
-                        #[cfg(not(test))]
-                        Some(segment) => out(segment),
-                        None => self.shared.close_ticket(ticket),
+                        if super::reuse::on() {
+                            let commands: Vec<&Command> = (0..used)
+                                .map(|i| self.draw_pool.command_or(i, execute.command(range.start + i)))
+                                .collect();
+                            super::reuse::recorded(self.owner, self.title_frame, &commands);
+                        }
+                        self.reset_draw_pool();
+                        Ok(RangeStep::Used(used))
                     }
-                    if super::reuse::on() {
-                        let commands: Vec<&Command> = (0..used)
-                            .map(|i| self.draw_pool.command_or(i, execute.command(range.start + i)))
-                            .collect();
-                        super::reuse::recorded(self.owner, self.title_frame, &commands);
+                    Err(error) => {
+                        self.reset_draw_pool();
+                        self.shared.close_ticket(ticket);
+                        Err(error)
                     }
-                    self.reset_draw_pool();
-                    if used < len {
-                        todo.push(range.start + used..range.end);
-                    }
-                    continue;
                 }
-                Err(error) => {
-                    self.reset_draw_pool();
-                    error
-                }
-            };
-            self.shared.close_ticket(ticket);
-            let pressure =
-                crate::image_memory::scratch_budget() && crate::copy_backing::allocation_error(&error);
-            let divisible = crate::copy_backing::is_submission_boundary(&error)
-                || pressure
-                || crate::guest::can_recover_import(&error);
-            if divisible && len > 1 {
-                let at = error
+            },
+            |error| {
+                failed.set(Instant::now());
+                let pressure =
+                    crate::image_memory::scratch_budget() && crate::copy_backing::allocation_error(error);
+                let import_recoverable = crate::guest::can_recover_import(error);
+                let divisible =
+                    crate::copy_backing::is_submission_boundary(error) || pressure || import_recoverable;
+                let split_at = error
                     .downcast_ref::<crate::copy_backing::CopyAlias>()
-                    .and_then(|alias| alias.split_at())
-                    .filter(|&at| at > 0 && at < len)
-                    .unwrap_or(len / 2);
-                todo.push(range.start + at..range.end);
-                todo.push(range.start..range.start + at);
-            } else if pressure {
-                if self.owner.removed.load(Ordering::Acquire) {
-                    return Err(error);
-                }
-                self.shared.wait_any_retire(Duration::from_millis(32));
+                    .and_then(|alias| alias.split_at());
+                RangeErrorKind { pressure, divisible, split_at, import_recoverable }
+            },
+            || owner.removed.load(Ordering::Acquire),
+            |error| {
+                shared.wait_any_retire(Duration::from_millis(32));
                 crate::copy_backing::reclaim_idle_buffers();
-                self.shared.gpu.trim_memory_blocks();
-                crate::copy_backing::note_memory_wait(&error);
-                todo.push(range);
-            } else if crate::guest::can_recover_import(&error) {
+                shared.gpu.trim_memory_blocks();
+                crate::copy_backing::note_memory_wait(error);
+            },
+            |stage| shared.reclaim_memory_stage(stage, failed.get()),
+            |at| checkpoints::command_label(0, execute.command(at)),
+            |at, error| {
                 static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 if N.fetch_add(1, Ordering::Relaxed) < 64 {
-                    eprintln!("oldwolf command dropped | {}", checkpoints::command_label(0, execute.command(range.start)));
+                    eprintln!("oldwolf command dropped | {}", checkpoints::command_label(0, execute.command(at)));
                 }
-                crate::guest::skip_failed_import(Err::<(), _>(error), "unsubmitted command")?;
-            } else {
-                return Err(error);
-            }
-        }
-        Ok(())
+                crate::guest::skip_failed_import(Err::<(), _>(error), "unsubmitted command").map(|_| ())
+            },
+            |recover, left_out| recover.log(left_out),
+        )
     }
 
     /// Pipelines still being compiled are waited for before any slot or lock
@@ -3000,5 +2991,373 @@ pub(super) mod cuts {
             })
             .collect();
         eprintln!("oldwolf core2 cuts per frame | frame={frame} | {} | few: under {FEW} draws and dispatches", parts.join(" "));
+    }
+}
+
+enum RangeStep {
+    Used(usize),
+    #[cfg(test)]
+    Retry,
+}
+
+struct RangeErrorKind {
+    pressure: bool,
+    divisible: bool,
+    split_at: Option<usize>,
+    import_recoverable: bool,
+}
+
+/// Core range-splitting, staged memory-reclaim, and bounded single-command
+/// leave-out loop shared by [`Recorder::run`] and cardless tests.
+/// When allocations succeed, `recover` stays `None` (zero cost per frame).
+#[allow(clippy::too_many_arguments)]
+fn record_ranges(
+    range: Range<usize>,
+    cut: &'static str,
+    recover_enabled: bool,
+    brief_retries: u8,
+    mut stopping: impl FnMut() -> bool,
+    mut split_store: impl FnMut(&Range<usize>) -> Option<usize>,
+    mut try_segment: impl FnMut(Range<usize>, &'static str) -> Result<RangeStep>,
+    mut classify: impl FnMut(&anyhow::Error) -> RangeErrorKind,
+    mut removed: impl FnMut() -> bool,
+    mut brief_wait: impl FnMut(&anyhow::Error),
+    mut reclaim: impl FnMut(crate::copy_backing::ReclaimStage) -> u64,
+    mut label: impl FnMut(usize) -> String,
+    mut on_import_error: impl FnMut(usize, anyhow::Error) -> Result<()>,
+    mut on_log: impl FnMut(&crate::copy_backing::MemoryRecover, Option<&str>),
+) -> Result<()> {
+    let mut todo = vec![range];
+    let mut recover: Option<crate::copy_backing::MemoryRecover> = None;
+    let mut recently_exhausted = false;
+    while let Some(range) = todo.pop() {
+        if range.is_empty() {
+            continue;
+        }
+        if stopping() {
+            return Ok(());
+        }
+        let (range, cut) = match split_store(&range) {
+            Some(end) if end < range.end => {
+                todo.push(end..range.end);
+                (range.start..end, "store")
+            }
+            _ => (range, cut),
+        };
+        let len = range.len();
+        let error = match try_segment(range.clone(), cut) {
+            Ok(RangeStep::Used(used)) => {
+                if let Some(done) = recover.take()
+                    && done.any_reclaimed()
+                {
+                    on_log(&done, None);
+                }
+                recently_exhausted = false;
+                if used < len {
+                    todo.push(range.start + used..range.end);
+                }
+                continue;
+            }
+            #[cfg(test)]
+            Ok(RangeStep::Retry) => {
+                todo.push(range);
+                continue;
+            }
+            Err(error) => error,
+        };
+        let kind = classify(&error);
+        if kind.divisible && len > 1 {
+            let at = kind.split_at.filter(|&at| at > 0 && at < len).unwrap_or(len / 2);
+            todo.push(range.start + at..range.end);
+            todo.push(range.start..range.start + at);
+        } else if kind.pressure {
+            if removed() {
+                return Err(error);
+            }
+            let state = recover.get_or_insert_with(|| {
+                crate::copy_backing::MemoryRecover::with_enabled(
+                    recover_enabled,
+                    if recently_exhausted { 0 } else { brief_retries },
+                )
+            });
+            let keep_trying = state.step(|| brief_wait(&error), &mut reclaim);
+            if keep_trying {
+                todo.push(range);
+            } else {
+                let what = label(range.start);
+                on_log(state, Some(&what));
+                recover = None;
+                recently_exhausted = true;
+            }
+        } else if kind.import_recoverable {
+            on_import_error(range.start, error)?;
+        } else {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod memory_full_tests {
+    use super::*;
+    use crate::copy_backing::{MemoryRecover, ReclaimStage};
+
+    const MIB: u64 = 1 << 20;
+
+    fn oom_err() -> anyhow::Error {
+        anyhow::Error::from(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+    }
+
+    fn classify_oom(error: &anyhow::Error) -> RangeErrorKind {
+        let pressure = crate::copy_backing::allocation_error(error);
+        RangeErrorKind { pressure, divisible: pressure, split_at: None, import_recoverable: false }
+    }
+
+    /// Done when #1: without the card, refuse every allocation from some point on:
+    /// the lane finishes in bounded time, and later commands still run when memory is back.
+    #[test]
+    fn lane_finishes_in_bounded_time_under_total_refusal_and_runs_later_commands() {
+        let started = Instant::now();
+        let mut ran = Vec::new();
+        let mut stages_called = Vec::new();
+        let mut brief_waits = 0u32;
+        let mut logs = Vec::new();
+
+        // Commands 0..4 succeed; 4..8 refuse EVERY allocation; 8..16 succeed once memory is back.
+        let result = record_ranges(
+            0..16,
+            "execute_end",
+            true,
+            MemoryRecover::DEFAULT_BRIEF_RETRIES,
+            || false,
+            |_| None,
+            |range, _| {
+                if range.start < 4 && range.end <= 4 {
+                    ran.extend(range.clone());
+                    Ok(RangeStep::Used(range.len()))
+                } else if range.start >= 8 {
+                    ran.extend(range.clone());
+                    Ok(RangeStep::Used(range.len()))
+                } else {
+                    Err(oom_err())
+                }
+            },
+            classify_oom,
+            || false,
+            |_| brief_waits += 1,
+            |stage| {
+                stages_called.push(stage);
+                0 // Truly nothing left to give back.
+            },
+            |at| format!("cmd#{at}"),
+            |_, e| Err(e),
+            |recover, left_out| logs.push(recover.format_line(left_out)),
+        );
+
+        assert!(result.is_ok(), "lane must finish without fatal error: {result:?}");
+        assert!(started.elapsed() < Duration::from_secs(1), "must finish in bounded time");
+        assert_eq!(ran, vec![0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15]);
+        // Only the first exhausted command runs the brief retries; consecutive OOMs skip redundant sleeps.
+        assert_eq!(brief_waits, u32::from(MemoryRecover::DEFAULT_BRIEF_RETRIES));
+        assert_eq!(&stages_called[..5], &ReclaimStage::ALL);
+        assert_eq!(logs.len(), 4, "one log line per left-out command");
+        for (i, line) in logs.iter().enumerate() {
+            assert!(!line.contains('\n'), "single-line log required: {line}");
+            assert!(line.contains("gave_back=none"));
+            assert!(line.contains("total_mib=0.0"));
+            assert!(line.contains(&format!("left_out=cmd#{}", 4 + i)));
+        }
+    }
+
+    /// Done when #1 (Added 00:35): RX 570 4 GB scenario with a card budget of 3219 MiB.
+    /// Resting targets (1670 MiB) are given back FIRST, unblocking the lane immediately;
+    /// later total refusal drains remaining stages, leaves out only the blocked commands
+    /// in bounded time, and resumes later commands once memory comes back.
+    #[test]
+    fn card_budget_3219_mib_reclaims_resting_targets_first_and_recovers() {
+        const BUDGET: u64 = 3219 * MIB;
+        let started = Instant::now();
+        let used = std::cell::Cell::new(BUDGET); // 100% full, like run-20261230-181104 frame 2963.
+        let mut held = [
+            1670 * MIB, // RestingTargets
+            194 * MIB,  // SpareBuffers
+            0,          // LoadsKept
+            64 * MIB,   // HotBlocks
+            526 * MIB,  // TextureMips
+        ];
+        let mut ran = Vec::new();
+        let mut stages_called = Vec::new();
+        let mut logs = Vec::new();
+
+        // Phase A: commands 0..8 each allocate 4 MiB against the 3219 MiB budget.
+        let res_a = record_ranges(
+            0..8,
+            "execute_end",
+            true,
+            MemoryRecover::DEFAULT_BRIEF_RETRIES,
+            || false,
+            |_| None,
+            |range, _| {
+                let need = range.len() as u64 * 4 * MIB;
+                if used.get() + need <= BUDGET {
+                    used.set(used.get() + need);
+                    ran.extend(range.clone());
+                    Ok(RangeStep::Used(range.len()))
+                } else {
+                    Err(oom_err())
+                }
+            },
+            classify_oom,
+            || false,
+            |_| {},
+            |stage| {
+                stages_called.push(stage);
+                let freed = std::mem::take(&mut held[stage as usize]);
+                used.set(used.get().saturating_sub(freed));
+                freed
+            },
+            |at| format!("draw#{at}"),
+            |_, e| Err(e),
+            |recover, left_out| logs.push(recover.format_line(left_out)),
+        );
+        assert!(res_a.is_ok());
+        assert_eq!(ran, (0..8).collect::<Vec<_>>(), "all Phase A commands succeed after resting targets freed");
+        assert_eq!(stages_called, vec![ReclaimStage::RestingTargets], "only RestingTargets should be touched");
+        assert_eq!(used.get(), (3219 - 1670 + 32) * MIB);
+        assert_eq!(logs.len(), 1);
+        assert_eq!(
+            logs[0],
+            "oldwolf memory full | gave_back=resting_targets:1670.0MiB total_mib=1670.0 left_out=none"
+        );
+
+        // Phase B: card fills back to 3219 MiB; commands 8..10 demand 900 MiB (impossible even
+        // after giving back all remaining 784 MiB), then memory is freed and commands 10..14 succeed.
+        used.set(BUDGET);
+        stages_called.clear();
+        logs.clear();
+        let mut memory_freed_for_tail = false;
+        let res_b = record_ranges(
+            8..14,
+            "execute_end",
+            true,
+            MemoryRecover::DEFAULT_BRIEF_RETRIES,
+            || false,
+            |_| None,
+            |range, _| {
+                if range.start >= 10 && !memory_freed_for_tail {
+                    used.set(BUDGET - 256 * MIB);
+                    memory_freed_for_tail = true;
+                }
+                let need = if range.start < 10 { 900 * MIB } else { range.len() as u64 * 4 * MIB };
+                if used.get() + need <= BUDGET {
+                    used.set(used.get() + need);
+                    ran.extend(range.clone());
+                    Ok(RangeStep::Used(range.len()))
+                } else {
+                    Err(oom_err())
+                }
+            },
+            classify_oom,
+            || false,
+            |_| {},
+            |stage| {
+                stages_called.push(stage);
+                let freed = std::mem::take(&mut held[stage as usize]);
+                used.set(used.get().saturating_sub(freed));
+                freed
+            },
+            |at| format!("draw#{at}"),
+            |_, e| Err(e),
+            |recover, left_out| logs.push(recover.format_line(left_out)),
+        );
+        assert!(res_b.is_ok());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(ran, vec![0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13]);
+        assert!(logs.iter().any(|l| l.contains("spare_buffers:194.0MiB")
+            && l.contains("hot_blocks:64.0MiB")
+            && l.contains("texture_mips:526.0MiB")
+            && l.contains("total_mib=784.0")
+            && l.contains("left_out=draw#8")));
+        assert!(logs.iter().any(|l| l.contains("left_out=draw#9")));
+    }
+
+    /// Done when #2: nothing is given back or left out while allocations succeed.
+    #[test]
+    fn nothing_given_back_or_left_out_while_allocations_succeed() {
+        let mut ran = Vec::new();
+        let mut brief_waits = 0u32;
+        let mut reclaimed_calls = 0u32;
+        let mut logs = Vec::new();
+
+        let result = record_ranges(
+            0..32,
+            "execute_end",
+            true,
+            MemoryRecover::DEFAULT_BRIEF_RETRIES,
+            || false,
+            |_| None,
+            |range, _| {
+                ran.extend(range.clone());
+                Ok(RangeStep::Used(range.len()))
+            },
+            classify_oom,
+            || false,
+            |_| brief_waits += 1,
+            |_| {
+                reclaimed_calls += 1;
+                64 * MIB
+            },
+            |at| format!("cmd#{at}"),
+            |_, e| Err(e),
+            |recover, left_out| logs.push(recover.format_line(left_out)),
+        );
+
+        assert!(result.is_ok());
+        assert_eq!(ran, (0..32).collect::<Vec<_>>());
+        assert_eq!(brief_waits, 0);
+        assert_eq!(reclaimed_calls, 0);
+        assert!(logs.is_empty());
+    }
+
+    /// Rule 3: OLDWOLF_MEMORY_RECOVER=0 preserves the old retry-without-evict behavior.
+    #[test]
+    fn switch_off_keeps_old_retry_loop() {
+        let mut attempts = 0u32;
+        let mut reclaimed_calls = 0u32;
+        let mut ran = Vec::new();
+
+        let result = record_ranges(
+            0..1,
+            "execute_end",
+            false,
+            MemoryRecover::DEFAULT_BRIEF_RETRIES,
+            || false,
+            |_| None,
+            |range, _| {
+                attempts += 1;
+                if attempts < 5 {
+                    Err(oom_err())
+                } else {
+                    ran.extend(range.clone());
+                    Ok(RangeStep::Used(range.len()))
+                }
+            },
+            classify_oom,
+            || false,
+            |_| {},
+            |_| {
+                reclaimed_calls += 1;
+                0
+            },
+            |at| format!("cmd#{at}"),
+            |_, e| Err(e),
+            |_, _| panic!("no recovery log expected when switch is off"),
+        );
+
+        assert!(result.is_ok());
+        assert_eq!(attempts, 5);
+        assert_eq!(reclaimed_calls, 0);
+        assert_eq!(ran, vec![0]);
     }
 }

@@ -787,6 +787,11 @@ pub(crate) fn target_stats() -> (u64, u64) {
     (DEFERRED_TARGETS.load(Ordering::Relaxed), MATERIALIZED_TARGETS.load(Ordering::Relaxed))
 }
 
+/// Reclaims idle host-side upload arenas and command-list spares when memory is full.
+pub(crate) fn reclaim_spare_host_buffers() -> u64 {
+    upload::trim_all_idle_arenas().saturating_add(spares::clear())
+}
+
 pub(super) struct GuestImageState {
     pub(super) desc: ResourceDesc,
     image: Mutex<Option<Arc<Image>>>,
@@ -802,6 +807,82 @@ pub(super) struct GuestImageState {
     /// The title has let go of the last one. Views in its descriptor heaps hold
     /// the image on until it writes over them, which takes half a minute.
     gone: AtomicBool,
+    /// [`LOOK`] at the last time it was drawn into, whatever
+    /// `TARGETS_WAKE_ATTACHMENTS` says.
+    attached: AtomicU64,
+    /// Its image went because the memory was full, and its views show nothing.
+    given_back: AtomicBool,
+}
+
+/// Targets that gave their images back and have new ones, for
+/// [`Device::show_targets_again`].
+static AGAIN: Mutex<Vec<std::sync::Weak<GuestImageState>>> = Mutex::new(Vec::new());
+static ANY_AGAIN: AtomicBool = AtomicBool::new(false);
+/// Since the start: targets whose images went because the memory was full, and
+/// those of them that were wanted again.
+static TARGETS_GIVEN_BACK: AtomicU64 = AtomicU64::new(0);
+static TARGETS_BACK_AGAIN: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes of idle targets that go in one go: what is asked for is a few MiB, and
+/// a picture that is not there any more has to be drawn again.
+const IDLE_AT_ONCE: u64 = 512 << 20;
+
+/// A target with an image, for [`choose_idle_targets`].
+struct IdleTarget {
+    from: u64,
+    end: u64,
+    /// [`LOOK`] at its last use.
+    last: u64,
+    rests: bool,
+    bytes: u64,
+}
+
+/// Which targets lose their images for `most` bytes, the first to go in front:
+/// those with a newer one in their place in title memory (what was in them is
+/// gone for the title too), then those that rest (half a minute), then those
+/// nobody used for 10 s. Small ones stay unless they are of the first kind: they
+/// give next to nothing, and what lies in them for long (exposure, lists of
+/// lights) is not drawn again.
+fn choose_idle_targets(all: &[IdleTarget], look: u64, most: u64) -> Vec<usize> {
+    // Used in this report or the one before: in use. The targets of one frame lie
+    // over each other, and a report may begin between two of them.
+    const IN_USE: u64 = 2;
+    const STALE: u64 = 5;
+    const SMALL: u64 = 1 << 20;
+    let mut goes: Vec<(u8, u64, usize)> = all
+        .iter()
+        .enumerate()
+        .filter_map(|(at, old)| {
+            let ago = look.saturating_sub(old.last);
+            if ago < IN_USE {
+                return None;
+            }
+            let covered = old.end > old.from
+                && all.iter().any(|new| new.last > old.last && new.from < old.end && old.from < new.end);
+            let kind = if covered {
+                0
+            } else if old.bytes < SMALL {
+                return None;
+            } else if old.rests {
+                1
+            } else if ago >= STALE {
+                2
+            } else {
+                return None;
+            };
+            Some((kind, old.last, at))
+        })
+        .collect();
+    goes.sort_unstable();
+    let mut bytes = 0;
+    goes.into_iter()
+        .take_while(|&(_, _, at)| {
+            let more = bytes < most;
+            bytes += all[at].bytes;
+            more
+        })
+        .map(|(_, _, at)| at)
+        .collect()
 }
 
 /// Counts the reports of core 2, one in about two seconds.
@@ -843,13 +924,35 @@ impl GuestImageState {
         }
     }
 
+    fn last_use(&self) -> u64 {
+        [&self.named, &self.sampled, &self.attached].map(|at| at.load(Ordering::Relaxed)).into_iter().max().unwrap_or(0)
+    }
+
+    /// Its views have to be put on its image.
+    fn show_again(self: &Arc<Self>) {
+        AGAIN.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(self));
+        ANY_AGAIN.store(true, Ordering::Release);
+    }
+
+    /// A shader reaches it: if its image went, it gets another.
+    pub(super) fn bring_back(self: &Arc<Self>, gpu: &Arc<Gpu>) {
+        if self.given_back.load(Ordering::Relaxed)
+            && let Err(error) = self.materialize(gpu)
+        {
+            bindless::note("target not back yet", format_args!("{error:#}"));
+        }
+    }
+
     /// An active RTV/DSV attachment used this image (`TARGETS_WAKE_ATTACHMENTS`).
     /// Lock-free when `image` is already held by `Attachment` or `named` is fresh.
     pub(super) fn touch_attachment(&self, image: Option<&Image>) {
+        let look = LOOK.load(Ordering::Relaxed);
+        if self.attached.load(Ordering::Relaxed) != look {
+            self.attached.store(look, Ordering::Relaxed);
+        }
         if !crate::live::on(crate::live::Id::TargetsWakeAttachments) {
             return;
         }
-        let look = LOOK.load(Ordering::Relaxed);
         let stale = self.named.load(Ordering::Relaxed) != look;
         if stale {
             self.named.store(look, Ordering::Relaxed);
@@ -872,7 +975,8 @@ impl GuestImageState {
     }
 
     /// A shader sampled it.
-    pub(super) fn sampled(&self) {
+    pub(super) fn sampled(self: &Arc<Self>, gpu: &Arc<Gpu>) {
+        self.bring_back(gpu);
         let look = LOOK.load(Ordering::Relaxed);
         if self.sampled.load(Ordering::Relaxed) == look {
             return;
@@ -883,7 +987,7 @@ impl GuestImageState {
         }
     }
 
-    pub(super) fn materialize(&self, gpu: &Arc<Gpu>) -> Result<Arc<Image>> {
+    pub(super) fn materialize(self: &Arc<Self>, gpu: &Arc<Gpu>) -> Result<Arc<Image>> {
         let look = LOOK.load(Ordering::Relaxed);
         if self.named.load(Ordering::Relaxed) != look {
             self.named.store(look, Ordering::Relaxed);
@@ -897,7 +1001,12 @@ impl GuestImageState {
         }
         let created = Arc::new(self.desc.native_image(gpu)?);
         let mut guard = self.image.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(guard.get_or_insert(created).clone())
+        let image = guard.get_or_insert(created).clone();
+        if self.given_back.swap(false, Ordering::AcqRel) {
+            TARGETS_BACK_AGAIN.fetch_add(1, Ordering::Relaxed);
+            self.show_again();
+        }
+        Ok(image)
     }
 }
 
@@ -1128,6 +1237,13 @@ impl Resource {
             Allocation::GuestImage { state, .. } => state.gone.load(Ordering::Acquire),
             Allocation::DeferredImage(deferred) => deferred.gone.load(Ordering::Acquire),
             _ => false,
+        }
+    }
+
+    pub(super) fn guest_state_ptr(&self) -> Option<usize> {
+        match &self.allocation {
+            Allocation::GuestImage { state, .. } => Some(Arc::as_ptr(state).addr()),
+            _ => None,
         }
     }
 
@@ -3798,6 +3914,161 @@ impl Device {
         (purged_images, purged_bytes)
     }
 
+    /// Reclaims gone targets first, then takes the images of targets that nobody
+    /// has used for a while ([`choose_idle_targets`]), [`IDLE_AT_ONCE`] at a time.
+    /// Their views show a placeholder until a command or a shader names the target
+    /// again: then it has a new image, all zero, and the next submission begins
+    /// with its views on it ([`Self::show_targets_again`]).
+    ///
+    /// Not those with a view that holds its image in another way: a depth plane
+    /// written as storage, 64 bit atomics, a texture that lies on the target.
+    ///
+    /// With `drop_retired_now` the caller has seen to it that the card is through
+    /// with everything and that nobody records.
+    pub(super) fn reclaim_resting_targets_idle(&self, drop_retired_now: bool) -> (u64, u64) {
+        use std::collections::HashSet;
+        let (gone_images, gone_bytes) = self.reclaim_gone_targets_idle("memory full", drop_retired_now);
+        let _guard = self.reclaim_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let look = LOOK.load(Ordering::Relaxed);
+        let (states, all): (Vec<Arc<GuestImageState>>, Vec<IdleTarget>) = {
+            let images = self.address_images.lock().unwrap_or_else(|e| e.into_inner());
+            images
+                .iter()
+                .filter_map(|(&(from, _), weak)| {
+                    let state = weak.upgrade()?;
+                    if state.gone.load(Ordering::Acquire) {
+                        return None;
+                    }
+                    let (rests, bytes) = {
+                        let image = state.image.lock().unwrap_or_else(|e| e.into_inner());
+                        let image = image.as_ref()?;
+                        (image.rests(), image.memory_bytes())
+                    };
+                    let end = from.saturating_add(state.lease.bytes());
+                    let target = IdleTarget { from, end, last: state.last_use(), rests, bytes };
+                    Some((state, target))
+                })
+                .unzip()
+        };
+        let chosen = choose_idle_targets(&all, look, IDLE_AT_ONCE);
+        if chosen.is_empty() {
+            return (gone_images, gone_bytes);
+        }
+        let views = descriptors::live_image_views(self);
+        let (mut pinned, mut pinned_images) = (HashSet::new(), HashSet::new());
+        for view in &views {
+            if view.depth_storage.is_some()
+                || view.writable && crate::image::atomic64_compatible(view.spec_format())
+            {
+                pinned.extend(view.resource.guest_state_ptr());
+            }
+            if let Some(image) = view.placed.as_ref().and_then(|texture| texture.resident_image()) {
+                pinned_images.insert(Arc::as_ptr(&image).addr());
+            }
+        }
+        for slot in self.rtvs.lock().unwrap_or_else(|e| e.into_inner()).values().flatten() {
+            pinned.extend(slot.resident_guest_state_ptr());
+        }
+
+        let mut taken: Vec<Arc<Image>> = Vec::new();
+        let mut taken_states: HashSet<usize> = HashSet::new();
+        for at in chosen {
+            let state = &states[at];
+            if pinned.contains(&Arc::as_ptr(state).addr()) {
+                continue;
+            }
+            let mut held = state.image.lock().unwrap_or_else(|e| e.into_inner());
+            // Whoever wants the image says so first and then takes this lock.
+            let free = held.as_ref().is_some_and(|image| !pinned_images.contains(&Arc::as_ptr(image).addr()))
+                && state.last_use() == all[at].last;
+            if free && let Some(image) = held.take() {
+                state.given_back.store(true, Ordering::Release);
+                taken_states.insert(Arc::as_ptr(state).addr());
+                taken.push(image);
+            }
+        }
+        if taken.is_empty() {
+            return (gone_images, gone_bytes);
+        }
+        let images = taken.len() as u64;
+        let bytes: u64 = taken.iter().map(|image| image.memory_bytes()).sum();
+        TARGETS_GIVEN_BACK.fetch_add(images, Ordering::Relaxed);
+        let was: HashSet<usize> = taken.iter().map(|image| Arc::as_ptr(image).addr()).collect();
+        let mut keep: Vec<bindless::Keep> = Vec::new();
+        for slot in self.rtvs.lock().unwrap_or_else(|e| e.into_inner()).values().flatten() {
+            keep.extend(slot.take_deferred_for_states(&taken_states).map(bindless::Keep::Attachment));
+        }
+        {
+            let _descriptor_gate = self.descriptor_mutation();
+            let mut tables = self.views.lock().unwrap_or_else(|e| e.into_inner());
+            for view in views.iter().filter(|view| view.placed.is_none()) {
+                let shows = view.installed_view().is_some_and(|shown| was.contains(&Arc::as_ptr(&shown.image).addr()));
+                if !shows {
+                    continue;
+                }
+                keep.extend(view.demote_to_placeholder().map(bindless::Keep::ImageView));
+                if let Some(b) = &mut tables.bindless {
+                    b.rebind_view(view);
+                }
+            }
+            tables.flush();
+            keep.extend(taken.into_iter().map(bindless::Keep::Image));
+            if let Some(b) = &tables.bindless {
+                let mut shared = b.shared.lock().unwrap_or_else(|e| e.into_inner());
+                if drop_retired_now {
+                    keep.append(&mut shared.retired);
+                } else {
+                    shared.retired.append(&mut keep);
+                }
+            }
+        }
+        drop(keep);
+        if drop_retired_now {
+            self.gpu.trim_memory_blocks();
+        }
+        (gone_images + images, gone_bytes.saturating_add(bytes))
+    }
+
+    /// The targets that gave their images back and have new ones: their views show
+    /// those from now on. For the submit thread, before a submission: what uses
+    /// the new image is in this one or comes later.
+    pub(super) fn show_targets_again(&self) {
+        if !ANY_AGAIN.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let states = std::mem::take(&mut *AGAIN.lock().unwrap_or_else(|e| e.into_inner()));
+        let states: Vec<Arc<GuestImageState>> = states.iter().filter_map(std::sync::Weak::upgrade).collect();
+        let theirs: std::collections::HashSet<usize> = states.iter().map(|state| Arc::as_ptr(state).addr()).collect();
+        let views: Vec<_> = descriptors::live_image_views(self)
+            .into_iter()
+            .filter(|view| view.placed.is_none() && view.resource.guest_state_ptr().is_some_and(|ptr| theirs.contains(&ptr)))
+            .collect();
+        let mut retired = Vec::new();
+        for view in &views {
+            match view.materialize_view_retiring() {
+                Ok((_, _, old, _)) => retired.extend(old),
+                Err(error) => {
+                    bindless::note("target view failed", format_args!("{error:#}"));
+                    // Once more before the next submission.
+                    if let Allocation::GuestImage { state, .. } = &view.resource.allocation {
+                        state.show_again();
+                    }
+                }
+            }
+        }
+        let _descriptor_gate = self.descriptor_mutation();
+        let mut tables = self.views.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(b) = &mut tables.bindless {
+            for view in &views {
+                b.rebind_view(view);
+            }
+            for old in retired {
+                b.retire_image_view(old);
+            }
+        }
+        tables.flush();
+    }
+
     pub(super) fn address_images_gen(&self) -> u64 {
         self.address_images_gen.load(Ordering::Acquire)
     }
@@ -3923,6 +4194,8 @@ impl Device {
             sampled: AtomicU64::new(0),
             held: AtomicU64::new(0),
             gone: AtomicBool::new(false),
+            attached: AtomicU64::new(0),
+            given_back: AtomicBool::new(false),
         });
         let state = if title_memory::share_address_images() && desc.flags & 7 != 0 {
             desc.alignment = 0;
@@ -8375,38 +8648,93 @@ impl NativeQueue {
                 let bounded = crate::image_memory::scratch_budget();
                 let queries = crate::copy_backing::delta::timed_gather()
                     .then(|| (slot_timestamps, checkpoints::query_count()));
-                let reset_pool = || loop {
-                    match device.reset_command_pool(slot_pool, vk::CommandPoolResetFlags::empty()) {
-                        Ok(()) => break Ok(()),
-                        Err(error) if bounded && crate::image_memory::allocation_pressure(error) => {
-                            crate::copy_backing::wait_for_memory(&self.gpu, &error.into());
+                let reset_pool = || {
+                    let mut recover: Option<crate::copy_backing::MemoryRecover> = None;
+                    loop {
+                        match device.reset_command_pool(slot_pool, vk::CommandPoolResetFlags::empty()) {
+                            Ok(()) => {
+                                if let Some(r) = recover.take() {
+                                    r.log(None);
+                                }
+                                break Ok(true);
+                            }
+                            Err(error) if bounded && crate::image_memory::allocation_pressure(error) => {
+                                let r = recover.get_or_insert_with(|| crate::copy_backing::MemoryRecover::new(false));
+                                if !crate::copy_backing::wait_for_memory_recover(
+                                    &self.gpu,
+                                    &error.into(),
+                                    r,
+                                    "copy_delta_reset_pool",
+                                ) {
+                                    break Ok(false);
+                                }
+                            }
+                            Err(error) => break Err(error),
                         }
-                        Err(error) => break Err(error),
                     }
                 };
                 let mut delta_fence_waits = Vec::new();
                 let gather_result = (|| -> Result<()> {
+                    let mut gather_recover: Option<crate::copy_backing::MemoryRecover> = None;
                     loop {
                         match copied.gather(&self.gpu, slot_delta_command, runtime, queries) {
-                            Ok(false) => return Ok(()),
-                            Ok(true) => {}
+                            Ok(false) => {
+                                if let Some(r) = gather_recover.take() {
+                                    r.log(None);
+                                }
+                                return Ok(());
+                            }
+                            Ok(true) => {
+                                if let Some(r) = gather_recover.take() {
+                                    r.log(None);
+                                }
+                            }
                             Err(error) if bounded && crate::copy_backing::allocation_error(&error) => {
-                                crate::copy_backing::wait_for_memory(&self.gpu, &error);
-                                reset_pool()?;
+                                let r = gather_recover.get_or_insert_with(|| crate::copy_backing::MemoryRecover::new(false));
+                                if !crate::copy_backing::wait_for_memory_recover(
+                                    &self.gpu,
+                                    &error,
+                                    r,
+                                    "copy_delta_gather",
+                                ) {
+                                    return Ok(());
+                                }
+                                if !reset_pool()? {
+                                    return Ok(());
+                                }
                                 continue;
                             }
                             Err(error) => return Err(error),
                         }
                         let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(slot_delta_command)];
                         device.reset_fences(&[slot_fence])?;
+                        let mut submit_recover: Option<crate::copy_backing::MemoryRecover> = None;
+                        let mut submitted = true;
                         loop {
                             match crate::copy_backing::submit(&self.gpu, &commands, slot_fence) {
-                                Ok(()) => break,
+                                Ok(()) => {
+                                    if let Some(r) = submit_recover.take() {
+                                        r.log(None);
+                                    }
+                                    break;
+                                }
                                 Err(error) if bounded && crate::image_memory::allocation_pressure(error) => {
-                                    crate::copy_backing::wait_for_memory(&self.gpu, &error.into());
+                                    let r = submit_recover.get_or_insert_with(|| crate::copy_backing::MemoryRecover::new(false));
+                                    if !crate::copy_backing::wait_for_memory_recover(
+                                        &self.gpu,
+                                        &error.into(),
+                                        r,
+                                        "copy_delta_submit",
+                                    ) {
+                                        submitted = false;
+                                        break;
+                                    }
                                 }
                                 Err(error) => return Err(error.into()),
                             }
+                        }
+                        if !submitted {
+                            return Ok(());
                         }
                         {
                             let _watchdog = crate::title::watchdog::Wait::fence();
@@ -8432,7 +8760,9 @@ impl NativeQueue {
                             .then(victory_hle::oldwolf_graphics::lock_title_memory);
                         copied.publish_gather();
                         drop(_publish_mappings);
-                        reset_pool()?;
+                        if !reset_pool()? {
+                            return Ok(());
+                        }
                     }
                 })();
                 for elapsed in delta_fence_waits {
@@ -8885,38 +9215,93 @@ impl NativeQueue {
             let bounded = crate::image_memory::scratch_budget();
             let queries = crate::copy_backing::delta::timed_gather()
                 .then(|| (slot_timestamps, checkpoints::query_count()));
-            let reset_pool = || loop {
-                match unsafe { device.reset_command_pool(slot_pool, vk::CommandPoolResetFlags::empty()) } {
-                    Ok(()) => break Ok(()),
-                    Err(error) if bounded && crate::image_memory::allocation_pressure(error) => {
-                        crate::copy_backing::wait_for_memory(&self.gpu, &error.into());
+            let reset_pool = || {
+                let mut recover: Option<crate::copy_backing::MemoryRecover> = None;
+                loop {
+                    match unsafe { device.reset_command_pool(slot_pool, vk::CommandPoolResetFlags::empty()) } {
+                        Ok(()) => {
+                            if let Some(r) = recover.take() {
+                                r.log(None);
+                            }
+                            break Ok(true);
+                        }
+                        Err(error) if bounded && crate::image_memory::allocation_pressure(error) => {
+                            let r = recover.get_or_insert_with(|| crate::copy_backing::MemoryRecover::new(false));
+                            if !crate::copy_backing::wait_for_memory_recover(
+                                &self.gpu,
+                                &error.into(),
+                                r,
+                                "copy_delta_reset_pool",
+                            ) {
+                                break Ok(false);
+                            }
+                        }
+                        Err(error) => break Err(error),
                     }
-                    Err(error) => break Err(error),
                 }
             };
             let mut delta_fence_waits = Vec::new();
             let gather_result = (|| -> Result<()> {
+                let mut gather_recover: Option<crate::copy_backing::MemoryRecover> = None;
                 loop {
                     match copied.gather(&self.gpu, slot_delta_command, runtime, queries) {
-                        Ok(false) => return Ok(()),
-                        Ok(true) => {}
+                        Ok(false) => {
+                            if let Some(r) = gather_recover.take() {
+                                r.log(None);
+                            }
+                            return Ok(());
+                        }
+                        Ok(true) => {
+                            if let Some(r) = gather_recover.take() {
+                                r.log(None);
+                            }
+                        }
                         Err(error) if bounded && crate::copy_backing::allocation_error(&error) => {
-                            crate::copy_backing::wait_for_memory(&self.gpu, &error);
-                            reset_pool()?;
+                            let r = gather_recover.get_or_insert_with(|| crate::copy_backing::MemoryRecover::new(false));
+                            if !crate::copy_backing::wait_for_memory_recover(
+                                &self.gpu,
+                                &error,
+                                r,
+                                "copy_delta_gather",
+                            ) {
+                                return Ok(());
+                            }
+                            if !reset_pool()? {
+                                return Ok(());
+                            }
                             continue;
                         }
                         Err(error) => return Err(error),
                     }
                     let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(slot_delta_command)];
                     unsafe { device.reset_fences(&[slot_fence])? };
+                    let mut submit_recover: Option<crate::copy_backing::MemoryRecover> = None;
+                    let mut submitted = true;
                     loop {
                         match unsafe { crate::copy_backing::submit(&self.gpu, &commands, slot_fence) } {
-                            Ok(()) => break,
+                            Ok(()) => {
+                                if let Some(r) = submit_recover.take() {
+                                    r.log(None);
+                                }
+                                break;
+                            }
                             Err(error) if bounded && crate::image_memory::allocation_pressure(error) => {
-                                crate::copy_backing::wait_for_memory(&self.gpu, &error.into());
+                                let r = submit_recover.get_or_insert_with(|| crate::copy_backing::MemoryRecover::new(false));
+                                if !crate::copy_backing::wait_for_memory_recover(
+                                    &self.gpu,
+                                    &error.into(),
+                                    r,
+                                    "copy_delta_submit",
+                                ) {
+                                    submitted = false;
+                                    break;
+                                }
                             }
                             Err(error) => return Err(error.into()),
                         }
+                    }
+                    if !submitted {
+                        return Ok(());
                     }
                     {
                         let _watchdog = crate::title::watchdog::Wait::fence();
@@ -8939,7 +9324,9 @@ impl NativeQueue {
                         self.totals.gather_gpu += runtime.finish_gather_timing(queries)?;
                     }
                     copied.publish_gather();
-                    reset_pool()?;
+                    if !reset_pool()? {
+                        return Ok(());
+                    }
                 }
             })();
             for elapsed in delta_fence_waits {
@@ -10245,6 +10632,122 @@ mod tests {
     /// render targets (held by RTVs, SRVs, Authored tokens/standing cells, and
     /// Bindless slots) are destroyed BEFORE the new targets are allocated, and
     /// live image count and Vulkan image memory return cleanly to initial baseline.
+    #[test]
+    fn idle_targets_go_the_dead_ones_first_and_not_all_at_once() {
+        const MIB: u64 = 1 << 20;
+        let target = |from: u64, last: u64, rests: bool, mib: u64| IdleTarget { from: from * MIB, end: (from + mib) * MIB, last, rests, bytes: mib * MIB };
+        let small = IdleTarget { from: 900 * MIB, end: 900 * MIB + 4096, last: 0, rests: true, bytes: 4096 };
+        let all = [
+            target(0, 100, false, 8),    // in use
+            target(0, 99, false, 8),     // of the same frames, under the one above
+            target(100, 60, true, 200),  // rests
+            target(400, 95, false, 200), // nobody used it for 10 s
+            target(700, 97, false, 64),  // not long enough
+            target(800, 90, true, 40),   // rests, and a newer one lies there
+            target(800, 100, false, 40), // the newer one
+            small,
+        ];
+        assert_eq!(choose_idle_targets(&all, 100, u64::MAX), [5, 2, 3]);
+        assert_eq!(choose_idle_targets(&all, 100, 100 * MIB), [5, 2], "no more than it takes");
+        assert_eq!(choose_idle_targets(&all, 100, 1), [5]);
+        assert!(choose_idle_targets(&all[..2], 100, u64::MAX).is_empty(), "a report began between two of one frame");
+    }
+
+    /// A target gives its image back while nobody uses it. Drawn into again it has
+    /// a new one, and the view the title made long ago shows that one.
+    #[test]
+    fn gpu_a_target_that_gave_its_image_back_comes_back_in_its_views() {
+        let mut dev_ptr = ptr::null_mut();
+        let hr = unsafe { create(ptr::null(), &VERSION, &DEVICE11, &mut dev_ptr) };
+        assert_eq!(hr, com::OK, "create Device");
+        let device = unsafe { Ref::<Device>::borrow_raw(dev_ptr) }.expect("device ref");
+        unsafe { com::release::<Device>(dev_ptr) };
+        let dev_raw = (&*device as *const Device).cast_mut().cast();
+        let heap_storage = vec![0u8; 64 * 32];
+        let heap = heap_storage.as_ptr() as u64;
+        {
+            let mut tables = device.views.lock().unwrap();
+            let shared = device.native_queue.lock().unwrap().native.clone();
+            tables.native_setup = Some((device.gpu.clone(), shared));
+            assert!(tables.register(&device, heap, ViewHeapDesc { kind: 0, count: 64, flags: 1, nodes: 1 }));
+        }
+        let rtv = 0x7100_0000u64;
+        for i in 0..2 {
+            device.rtvs.lock().unwrap().insert(rtv + i * RTV_SIZE, None);
+        }
+        let make = |i: u64| {
+            let desc = ResourceDesc {
+                dimension: 3, alignment: 0, width: 1024, height: 1024, depth_or_array_size: 1, mip_levels: 1,
+                format: 28, sample_count: 1, sample_quality: 0, layout: 0, flags: 1,
+            };
+            let allocation = device.address_image_allocation(0x5_0000_0000 + i * 0x100_0000, desc, 4 << 20);
+            let Allocation::GuestImage { state, .. } = &allocation else { unreachable!() };
+            let state = state.clone();
+            state.hold();
+            let raw = Ref::new(Resource {
+                header: Header::new(&RESOURCE_METHODS),
+                device: device.clone(),
+                desc,
+                heap: HeapProperties { kind: 1, cpu_pages: 0, pool: 1, creation_nodes: 1, visible_nodes: 1 },
+                heap_flags: 0,
+                allocation,
+                _logical_range: None,
+            }).into_raw();
+            unsafe {
+                descriptors::update_attachment(dev_raw, raw, ptr::null(), rtv + i * RTV_SIZE, false);
+                let _ = descriptors::lookup_attachment(&device, rtv + i * RTV_SIZE).expect("resolve RTV");
+                descriptors::shader_view(dev_raw, raw, ptr::null(), heap + i * 32);
+            }
+            (raw, state)
+        };
+        let (idle, idle_state) = make(0);
+        let (used, used_state) = make(1);
+        descriptors::settle(&device);
+        let view = |state: &Arc<GuestImageState>| {
+            let ptr = Some(Arc::as_ptr(state).addr());
+            let mut views = descriptors::live_image_views(&device);
+            views.retain(|view| view.resource.guest_state_ptr() == ptr);
+            assert_eq!(views.len(), 1);
+            views.remove(0)
+        };
+        let (idle_view, used_view) = (view(&idle_state), view(&used_state));
+        assert!(idle_view.is_resident() && used_view.is_resident());
+        let was = Arc::downgrade(&idle_view.installed_view().unwrap().image);
+
+        let look = LOOK.fetch_add(40, Ordering::Relaxed) + 40;
+        used_state.touch_attachment(None);
+        assert_eq!(used_state.last_use(), look);
+        let (images, bytes) = device.reclaim_resting_targets_idle(true);
+        assert!(images == 1 && bytes >= 4 << 20, "{images} {bytes}");
+        assert!(!idle_view.is_resident() && used_view.is_resident());
+        assert!(was.upgrade().is_none(), "its memory is free");
+        assert_eq!(device.reclaim_resting_targets_idle(true), (0, 0), "nothing left that nobody uses");
+
+        // The title draws into it again.
+        let attachment = descriptors::lookup_attachment(&device, rtv).expect("resolve once more");
+        assert!(!idle_view.is_resident());
+        device.show_targets_again();
+        let shown = idle_view.installed_view().expect("an image");
+        assert!(idle_view.is_resident() && idle_view.handle() == shown.handle);
+        assert!(Arc::ptr_eq(&shown.image, attachment.image_arc()), "the one that is drawn into");
+
+        // And the same when a shader is the first to want it, with recordings about.
+        drop((shown, attachment));
+        LOOK.fetch_add(40, Ordering::Relaxed);
+        used_state.touch_attachment(None);
+        assert_eq!(device.reclaim_resting_targets_idle(false).0, 1);
+        assert!(!idle_view.is_resident());
+        idle_state.sampled(&device.gpu);
+        device.show_targets_again();
+        assert!(idle_view.is_resident());
+        unsafe { device.gpu.device.device_wait_idle() }.unwrap();
+        drop((idle_view, used_view, idle_state, used_state));
+        unsafe {
+            resource_release(idle);
+            resource_release(used);
+        }
+    }
+
     #[test]
     fn live_rescale_20_changes_reclaims_old_targets_before_new() {
         let mut dev_ptr = ptr::null_mut();

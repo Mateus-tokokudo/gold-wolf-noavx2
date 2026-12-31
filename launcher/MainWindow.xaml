@@ -11,7 +11,10 @@
         UseLayoutRounding="True"
         SnapsToDevicePixels="True"
         TextOptions.TextFormattingMode="Display"
-        TextOptions.TextRenderingMode="ClearType">
+        TextOptions.TextRenderingMode="ClearType"
+        PreviewKeyDown="Window_PreviewKeyDown"
+        PreviewMouseDown="Window_PreviewMouseDown"
+        PreviewMouseWheel="Window_PreviewMouseWheel">
 
     <WindowChrome.WindowChrome>
         <WindowChrome CaptionHeight="40"
@@ -726,6 +729,11 @@
                                          IsChecked="True"
                                          Style="{StaticResource SettingsTabRadio}"
                                          Checked="SettingsTab_Changed"/>
+                            <RadioButton x:Name="SettingsTabControls"
+                                         GroupName="SettingsSection"
+                                         Content="Controls"
+                                         Style="{StaticResource SettingsTabRadio}"
+                                         Checked="SettingsTab_Changed"/>
                             <RadioButton x:Name="SettingsTabLauncher"
                                          GroupName="SettingsSection"
                                          Content="Launcher"
@@ -750,7 +758,7 @@
                                     <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
                                         <TextBlock Text="Upscaler" FontSize="13" FontWeight="SemiBold"
                                                    Foreground="{StaticResource TextPrimaryBrush}"/>
-                                        <TextBlock Text="If the game does not start with FSR, try the game's own (people glow red)."
+                                        <TextBlock Text="If the game does not start with FSR, try the game's own."
                                                    FontSize="12" Foreground="{StaticResource TextSecondaryBrush}"
                                                    TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
                                     </StackPanel>
@@ -903,7 +911,78 @@
                         </Grid>
                     </StackPanel>
 
-                    <!-- TAB 2: LAUNCHER SETTINGS -->
+                    <!-- TAB 2: CONTROLS -->
+                    <StackPanel x:Name="SettingsControlsPanel" Grid.Row="2" Visibility="Collapsed">
+                        <Grid Margin="0,0,0,10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock x:Name="ControlsRestartNoticeText"
+                                       Grid.Column="0"
+                                       Text="Changes count from the next start."
+                                       FontSize="12"
+                                       Foreground="{StaticResource TextSecondaryBrush}"
+                                       TextWrapping="Wrap"
+                                       VerticalAlignment="Center"
+                                       Margin="0,0,16,0"/>
+                            <Button x:Name="ControlsResetButton"
+                                    Grid.Column="1"
+                                    Style="{StaticResource SecondaryButton}"
+                                    Height="32"
+                                    Content="Reset to defaults"
+                                    Click="ControlsResetDefaults_Click"/>
+                        </Grid>
+
+                        <Border x:Name="ControlsCaptureBanner"
+                                Style="{StaticResource CardStyle}"
+                                Background="#EC1E1B14"
+                                BorderBrush="{StaticResource BorderFocusBrush}"
+                                Padding="14,10"
+                                Margin="0,0,0,10"
+                                Visibility="Collapsed">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock x:Name="ControlsCaptureText"
+                                           Grid.Column="0"
+                                           FontSize="12"
+                                           FontWeight="SemiBold"
+                                           Foreground="{StaticResource GoldLightBrush}"
+                                           TextWrapping="Wrap"
+                                           VerticalAlignment="Center"
+                                           Margin="0,0,12,0"/>
+                                <Button x:Name="ControlsCancelCaptureButton"
+                                        Grid.Column="1"
+                                        Style="{StaticResource SecondaryButton}"
+                                        Height="28"
+                                        Padding="12,0"
+                                        Content="Cancel"
+                                        Click="ControlsCancelCapture_Click"/>
+                            </Grid>
+                        </Border>
+
+                        <Border x:Name="ControlsDuplicateWarningBorder"
+                                Style="{StaticResource CardStyle}"
+                                Background="#EC1D1A13"
+                                BorderBrush="{StaticResource StatusWarnBrush}"
+                                Padding="14,8"
+                                Margin="0,0,0,10"
+                                Visibility="Collapsed">
+                            <TextBlock x:Name="ControlsDuplicateWarningText"
+                                       FontSize="12"
+                                       Foreground="{StaticResource StatusWarnBrush}"
+                                       TextWrapping="Wrap"/>
+                        </Border>
+
+                        <Border Style="{StaticResource CardStyle}" Background="#EC17191D" Padding="20,4">
+                            <StackPanel x:Name="ControlsListPanel"/>
+                        </Border>
+                    </StackPanel>
+
+                    <!-- TAB 3: LAUNCHER SETTINGS -->
                     <StackPanel x:Name="SettingsLauncherPanel" Grid.Row="2" Visibility="Collapsed">
                         <Border Style="{StaticResource CardStyle}" Background="#EC17191D" Padding="20,4">
                             <StackPanel>

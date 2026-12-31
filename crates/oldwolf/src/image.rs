@@ -730,8 +730,8 @@ pub(crate) fn uncompressed_texel_bytes(dxgi: u32) -> Option<u32> {
 
 /// `OLDWOLF_E5_TARGET=1`: draws into R9G9B9E5 write its bits through an
 /// `R32_UINT` view. A card before RDNA 2 cannot draw into the format itself.
-/// The title's one pixel program that does so (PS_HairCopy `f79e8a2e`) has to
-/// be the ready file that packs the color, so the start script turns it on.
+/// The title's one pixel program that does so (PS_HairCopy `f79e8a2e`) packs
+/// its color in the pipeline for such a target (`picture::e5_pack`).
 pub(crate) fn draws_shared_exponent() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -746,6 +746,30 @@ pub(crate) fn target_format(dxgi: u32) -> Option<vk::Format> {
         return Some(vk::Format::R32_UINT);
     }
     format(dxgi).map(|(f, _)| f)
+}
+
+/// Whether the driver has a picture of R9G9B9E5 that is drawn into and stored
+/// to as its bits, which is what the title wants of FSR.
+pub(crate) fn shared_exponent_target(gpu: &Gpu) -> Result<()> {
+    use vk::{ImageCreateFlags as C, ImageUsageFlags as U};
+    let (kind, aspect) = (vk::ImageType::TYPE_2D, vk::ImageAspectFlags::COLOR);
+    let usage = crate::depth_write::transfer_usage(gpu, aspect, kind, 1) | U::SAMPLED | U::COLOR_ATTACHMENT | U::STORAGE;
+    // SAFETY: a question about a live physical device.
+    unsafe {
+        gpu.instance.get_physical_device_image_format_properties(
+            gpu.physical, vk::Format::E5B9G9R9_UFLOAT_PACK32, kind, vk::ImageTiling::OPTIMAL, usage,
+            C::MUTABLE_FORMAT | C::EXTENDED_USAGE,
+        )
+    }
+    .map(drop)
+    .context("the driver has no R9G9B9E5 picture that can be written")
+}
+
+/// `OLDWOLF_E5_BY_TARGET=0`: the hair copy writes R9G9B9E5's bits into every
+/// target, as it did until build 237. People glow red without FSR.
+pub(crate) fn shared_exponent_by_target() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OLDWOLF_E5_BY_TARGET").is_none_or(|v| v != "0"))
 }
 
 /// The bits of a color in R9G9B9E5.
@@ -1163,7 +1187,8 @@ impl Image {
         let floor = crate::copy_backing::vram_floor();
         let headroom_active = crate::copy_backing::vram_headroom_active();
         let effective_floor = effective_headroom_floor(is_attachment, headroom_active, floor);
-        let dedicated = dedicated.requires_dedicated_allocation != 0
+        let has_to_be_alone = dedicated.requires_dedicated_allocation != 0;
+        let dedicated = has_to_be_alone
             || target && gpu.resting.is_some() && requirements.size >= RESTS_FROM;
         let pool_has_room = !dedicated
             && requirements.size <= if crate::image_memory::shared_budget() { 64 << 20 } else { 32 << 20 }
@@ -1211,8 +1236,26 @@ impl Image {
         if spill && !target && !category_pressure && crate::live::on(crate::live::Id::TextureRoom) {
             crate::copy_backing::note_texture_misfit(requirements.size);
         }
-        let bind = |memory_type: usize| unsafe {
-            ImageMemory::bind(gpu, image, memory_type as u32, requirements, dedicated)
+        let bind = |memory_type: usize| {
+            // SAFETY: a new image of this device, and one that failed to get memory has none.
+            unsafe { ImageMemory::bind(gpu, image, memory_type as u32, requirements, dedicated) }.or_else(|error| {
+                // Alone it could rest later. With no memory left for that a place
+                // between the textures will do: a PC with 16 GB went without targets
+                // of 4 MiB while 185 MiB of the blocks were free.
+                let hole = into_a_hole(has_to_be_alone, dedicated, crate::copy_backing::allocation_error(&error), || {
+                    gpu.image_pool_can_fit(memory_type as u32, requirements.size, requirements.alignment)
+                });
+                if !hole {
+                    return Err(error);
+                }
+                static HOLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = HOLES.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 4 || n.is_power_of_two() {
+                    eprintln!("oldwolf target between the textures | n={n} bytes={} {format:?} {extent:?} | {error:#}", requirements.size);
+                }
+                // SAFETY: as above.
+                unsafe { ImageMemory::bind(gpu, image, memory_type as u32, requirements, false) }
+            })
         };
         let memory = match (spill, host) {
             (true, Some(host)) if budgeted => bind(host).or_else(|host_error| {
@@ -1660,6 +1703,21 @@ fn effective_headroom_floor(is_attachment: bool, headroom_active: bool, floor: u
     } else {
         floor
     }
+}
+
+/// Whether an image that got no memory of its own goes into a hole of the pool:
+/// only if it was to be alone by our own wish.
+fn into_a_hole(has_to_be_alone: bool, alone: bool, no_memory: bool, fits: impl FnOnce() -> bool) -> bool {
+    alone && !has_to_be_alone && no_memory && fits()
+}
+
+#[test]
+fn only_an_image_that_was_alone_by_our_wish_goes_into_a_hole() {
+    assert!(into_a_hole(false, true, true, || true));
+    assert!(!into_a_hole(false, true, true, || false), "no hole is large enough");
+    assert!(!into_a_hole(true, true, true, || panic!("the driver wants it alone")));
+    assert!(!into_a_hole(false, false, true, || panic!("the pool was asked already")));
+    assert!(!into_a_hole(false, true, false, || panic!("not for want of memory")));
 }
 
 #[allow(clippy::too_many_arguments)]

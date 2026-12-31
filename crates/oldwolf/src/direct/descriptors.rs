@@ -1147,6 +1147,31 @@ impl View {
         let image = self
             .resident_image()
             .context("shader view lost its image")?;
+        if self.placed.is_none()
+            && self.mip_handle.is_none()
+            && self.depth_storage.is_none()
+            && !self.is_resident()
+        {
+            let mut use_flags = vk::ImageViewUsageCreateInfo::default().usage(self.spec.usage);
+            let info = vk::ImageViewCreateInfo::default()
+                .image(image.image)
+                .view_type(self.spec.kind)
+                .format(self.spec.format)
+                .subresource_range(self.spec.range)
+                .components(self.spec.components)
+                .push_next(&mut use_flags);
+            let handle = unsafe { self.resource.device.gpu.device.create_image_view(&info, None) }
+                .context("recreate resting target Vulkan shader image view")?;
+            let created = Arc::new(OwnedImageView {
+                gpu: self.resource.device.gpu.clone(),
+                handle,
+                image: image.clone(),
+            });
+            return Ok(match self.install(created, None) {
+                Ok(old) => (image, handle, old, true),
+                Err(first) => (image, first, None, false),
+            });
+        }
         Ok((image, self.handle(), None, false))
     }
 
@@ -1476,6 +1501,30 @@ impl AttachmentSlot {
             Self::Resident(attachment) => attachment.resource.is_target_gone(),
             Self::Deferred(pending) => pending.resource.is_target_gone(),
         }
+    }
+
+    pub(super) fn resident_guest_state_ptr(&self) -> Option<usize> {
+        match self {
+            Self::Resident(attachment) => attachment.resource.guest_state_ptr(),
+            Self::Deferred(_) => None,
+        }
+    }
+
+    /// Clears a deferred attachment's cached `Arc<Attachment>` if its target
+    /// state is in `ptrs`, returning the old attachment so the caller can drop
+    /// or retire it safely. Next `resolve()` will re-materialize it on demand.
+    pub(super) fn take_deferred_for_states(
+        &self,
+        ptrs: &std::collections::HashSet<usize>,
+    ) -> Option<Arc<Attachment>> {
+        let Self::Deferred(pending) = self else {
+            return None;
+        };
+        let ptr = pending.resource.guest_state_ptr()?;
+        if !ptrs.contains(&ptr) {
+            return None;
+        }
+        pending.resolved.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     pub(super) fn into_attachment(self) -> Option<Arc<Attachment>> {
@@ -3173,6 +3222,13 @@ fn image_view(
     });
     image_views.insert(key, Arc::downgrade(&view));
     Ok(view)
+}
+
+/// Every view of an image that somebody holds: in a heap, authored, or in a
+/// recording. Not those of the mip events.
+pub(super) fn live_image_views(device: &Device) -> Vec<Arc<View>> {
+    let views = device.authored.image_views.lock().unwrap_or_else(|e| e.into_inner());
+    views.values().filter_map(Weak::upgrade).collect()
 }
 
 /// Computes the Vulkan [`ViewSpec`] for a sampled SRV over a mip-event handle
