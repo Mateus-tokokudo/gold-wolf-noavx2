@@ -24,7 +24,7 @@ use crate::{com::Ref, gpu::Gpu, record::Recording};
 
 use super::super::{
     Device, List,
-    bindless::{ComputeCompiler, Images, Keep, OwnedPipeline, Prepared, Shared, resolve_push},
+    bindless::{CompileTarget, ComputeCompiler, GraphicsVariants, Images, Keep, OwnedPipeline, Prepared, Shared, VariantFlags, VariantSlot, resolve_push},
     descriptors::Attachment,
     held::Held,
     reach::Reach,
@@ -606,6 +606,8 @@ pub(crate) struct GraphicsRecipe {
     vk_key: [u8; 32],
     /// See [`Self::is_quarantined`].
     quarantined: OnceLock<bool>,
+    /// See [`Self::needs_noopt`].
+    needs_noopt: OnceLock<bool>,
     pub(crate) layout: vk::PipelineLayout,
     pub(crate) vs: Arc<Prepared>,
     pub(crate) ps: Option<Arc<Prepared>>,
@@ -739,6 +741,15 @@ impl GraphicsRecipe {
         Ok(*self.quarantined.get_or_init(|| answer))
     }
 
+    /// Whether an earlier optimized compile crashed inside the driver, so this
+    /// pipeline must be probed and built with `DISABLE_OPTIMIZATION` and never
+    /// upgraded to optimized.
+    pub(crate) fn needs_noopt(&self) -> bool {
+        *self.needs_noopt.get_or_init(|| {
+            crate::pipeline_journal::needs_noopt(self.crash_key()).unwrap_or(false)
+        })
+    }
+
     pub(crate) fn word_count(&self) -> usize {
         self.vs.word_count() + self.ps.as_ref().map_or(0, |p| p.word_count())
     }
@@ -782,6 +793,9 @@ enum GfxStage {
 /// variants when EDS 1/2/3 is enabled), with fast-first + background optimized
 /// swap.
 pub(in crate::direct) struct VkGraphicsHandle {
+    variants: Option<Box<GraphicsVariants>>,
+    /// With the second translation of the pixel program (`programs::short`).
+    short: Option<Box<VariantSlot>>,
     gpu: Arc<Gpu>,
     recipe: GraphicsRecipe,
     cache: Option<Arc<crate::pipeline_cache::SharedPipelineCache>>,
@@ -882,6 +896,19 @@ pub(crate) fn create_vk_graphics_pipeline(
     vk_cache: vk::PipelineCache,
     flags: vk::PipelineCreateFlags,
 ) -> std::result::Result<(vk::Pipeline, bool), (vk::Result, anyhow::Error)> {
+    create_graphics_variant(gpu, r, vk_cache, flags, VariantFlags::default(), None)
+}
+
+fn create_graphics_variant(
+    gpu: &Gpu,
+    r: &GraphicsRecipe,
+    vk_cache: vk::PipelineCache,
+    flags: vk::PipelineCreateFlags,
+    variant: VariantFlags,
+    // Another translation of the pixel program, in the place of the recipe's.
+    // With where its root words stand in that one (`Prepared::fits`).
+    short: Option<(&Prepared, &[(u32, u32)])>,
+) -> std::result::Result<(vk::Pipeline, bool), (vk::Result, anyhow::Error)> {
     let d = &gpu.device;
     let mut vs_words = if let Some(replay) = r.mesh_replay {
         replay.vertex_shader(&r.vs.io_vars)
@@ -892,12 +919,25 @@ pub(crate) fn create_vk_graphics_pipeline(
     integer_inputs(&mut vs_words, &r.integer)
         .and_then(|()| crate::spirv::validation::add_vertex_outputs(&mut vs_words, &r.missing_outputs))
         .map_err(|e| (vk::Result::ERROR_UNKNOWN, e))?;
-    let mut ps_words = r
-        .ps
-        .as_ref()
-        .map(|p| {
+    // The other translation names its variables anew and may order them anew.
+    // Each place holds one of them, or `Prepared::fits` had said no.
+    let moved: Vec<(u32, u32)> = match (short, r.ps.as_deref()) {
+        (Some((short, _)), Some(first)) => r
+            .moved
+            .iter()
+            .filter_map(|&(id, to)| {
+                let at = first.io_vars.iter().find(|v| v.0 == id)?;
+                Some((short.io_vars.iter().find(|v| (v.1, v.2) == (at.1, at.2))?.0, to))
+            })
+            .collect(),
+        _ => r.moved.clone(),
+    };
+    let mut ps_words = short
+        .or(r.ps.as_deref().map(|p| (p, &[][..])))
+        .map(|(p, roots)| {
             let mut w = p.load_words().map_err(anyhow::Error::msg)?;
-            relocate(&mut w, &r.moved);
+            ensure!(roots.is_empty() || super::super::bindless::remap_push_indices(&mut w, roots), "a root word it reads has no place");
+            relocate(&mut w, &moved);
             alpha_to_red(&mut w, &r.alpha)?;
             if r.shared_exponent {
                 crate::picture::e5_pack(&mut w);
@@ -951,9 +991,23 @@ pub(crate) fn create_vk_graphics_pipeline(
     };
     let tiny = r.tiny.as_ref().zip(ps_words.as_ref())
         .map(|(b, ps)| (b, vs_words.clone(), ps.clone()));
-    gpu.buffer_views.bound(&mut vs_words);
-    if let Some(words) = &mut ps_words {
-        gpu.buffer_views.bound(words);
+    let mut forwarded = 0;
+    let mut saved = 0;
+    for words in std::iter::once(&mut vs_words).chain(ps_words.iter_mut()) {
+        if variant.packed {
+            forwarded += super::super::packed_fields::forward(words);
+        }
+        if variant.uniform {
+            saved += gpu.buffer_views.bound_uniform(words);
+        } else {
+            gpu.buffer_views.bound(words);
+        }
+    }
+    if (variant.uniform && !variant.packed && saved == 0)
+        || (variant.packed && !variant.uniform && forwarded == 0)
+        || (variant.uniform && variant.packed && saved == 0 && forwarded == 0)
+    {
+        return Err((vk::Result::ERROR_UNKNOWN, anyhow::anyhow!("no variant changes")));
     }
     if r.gpu_shader_cleanup {
         super::super::gpu_fps::cleanup_spirv(&mut vs_words);
@@ -1086,8 +1140,23 @@ pub(crate) fn create_vk_graphics_pipeline(
     if vk_cache != vk::PipelineCache::null() {
         info = info.push_next(&mut report);
     }
-    let label = format!("graphics vk={}", blake3::Hash::from_bytes(r.vk_key));
-    let created = unsafe { crate::pipeline_journal::graphics(d, vk_cache, r.crash_key(), &label, &info) };
+    // A failure of an optional variant must never quarantine the original.
+    let key = if variant.slot_index().is_some() {
+        let mut hash = blake3::Hasher::new();
+        hash.update(variant.key_tag());
+        hash.update(&r.vk_key);
+        *hash.finalize().as_bytes()
+    } else if short.is_some() {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"short program v1");
+        hash.update(&r.vk_key);
+        *hash.finalize().as_bytes()
+    } else {
+        r.vk_key
+    };
+    let label = format!("graphics vk={}", blake3::Hash::from_bytes(key));
+    let crash_key = crate::pipeline_journal::graphics_key(&key);
+    let created = unsafe { crate::pipeline_journal::graphics(d, vk_cache, crash_key, &label, &info) };
     for m in modules {
         unsafe { d.destroy_shader_module(m, None) };
     }
@@ -1238,11 +1307,18 @@ impl VkGraphicsHandle {
             return Err(());
         }
         let vk_cache = cache.handle();
+        let force_noopt = self.recipe.needs_noopt();
+        let first_probe = if force_noopt {
+            vk::PipelineCreateFlags::DISABLE_OPTIMIZATION
+                | vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED
+        } else {
+            vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED
+        };
         if let Ok((pipe, _)) = create_vk_graphics_pipeline(
             &self.gpu,
             &self.recipe,
             vk_cache,
-            vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED,
+            first_probe,
         ) {
             cache.note_live_result(true);
             let mut st = self.stage.lock().unwrap_or_else(|e| e.into_inner());
@@ -1256,7 +1332,8 @@ impl VkGraphicsHandle {
             unsafe { self.gpu.device.destroy_pipeline(pipe, None) };
             return Ok(true);
         }
-        if crate::pipeline_cache::fast_pso_enabled()
+        if !force_noopt
+            && crate::pipeline_cache::fast_pso_enabled()
             && let Ok((pipe, _)) = create_vk_graphics_pipeline(
                 &self.gpu,
                 &self.recipe,
@@ -1321,14 +1398,18 @@ impl VkGraphicsHandle {
         let mode = crate::pipeline_cache::fast_pso_mode();
         let words = self.word_count();
         let is_giant = words >= crate::pipeline_cache::GIANT_WORDS;
+        let force_noopt = self.recipe.needs_noopt();
         // On AMD 25.8.1, DISABLE_OPTIMIZATION is slower than optimized for <200k-word shaders,
-        // so only use it in DisableOpt mode or for giant graphics shaders.
-        let use_disable_opt = mode == crate::pipeline_cache::FastPsoMode::DisableOpt
+        // so only use it in DisableOpt mode, for giant graphics shaders, or after a driver crash.
+        // Not where the driver crashed on just that.
+        let use_disable_opt = !crate::pipeline_journal::needs_opt(self.recipe.crash_key()).unwrap_or(false)
+            && (force_noopt
+            || mode == crate::pipeline_cache::FastPsoMode::DisableOpt
             || (matches!(
                 mode,
                 crate::pipeline_cache::FastPsoMode::DisableOptGiants
                     | crate::pipeline_cache::FastPsoMode::Noop
-            ) && is_giant);
+            ) && is_giant));
         let mesh_res = replay.unwrap_or(Ok(()));
         let res = mesh_res.and_then(|()| {
             let kind = match (is_giant, use_disable_opt) {
@@ -1358,10 +1439,11 @@ impl VkGraphicsHandle {
                 if let Some(cache) = &self.cache {
                     cache.note_live_result(cache_hit);
                 }
+                let wants_upgrade = use_disable_opt && !force_noopt;
                 {
                     let mut st = self.stage.lock().unwrap_or_else(|e| e.into_inner());
                     self.active.store(vk::Handle::as_raw(pipe), Ordering::Release);
-                    *st = if use_disable_opt {
+                    *st = if wants_upgrade {
                         GfxStage::FastReady(pipe)
                     } else {
                         GfxStage::OptimizedReady(pipe)
@@ -1370,8 +1452,9 @@ impl VkGraphicsHandle {
                     self.stage_cv.notify_all();
                 }
                 self.trace_build("built", format_args!("cache_hit={cache_hit} fast={use_disable_opt} ms={}", started.elapsed().as_millis()));
-                // A draw may stand still for a slow one.
-                if n <= 64 || n.is_power_of_two() || ms > 1000.0 {
+                // A draw may stand still for a slow one. From these lines of all
+                // players comes the list of what the preparation builds.
+                if n <= 64 || n.is_power_of_two() || ms > 1000.0 || !cache_hit && ms > 30.0 {
                     println!(
                         "oldwolf native graphics | n={n} {} fast={use_disable_opt} hit={cache_hit} eds={} ms={ms:.1} targets={} words={words} demand={demand}",
                         self.name,
@@ -1379,7 +1462,7 @@ impl VkGraphicsHandle {
                         self.recipe.colors.len(),
                     );
                 }
-                use_disable_opt
+                wants_upgrade
             }
             Err(err) => {
                 let msg = format!("{err:#}");
@@ -1401,7 +1484,7 @@ impl VkGraphicsHandle {
     }
 
     fn build_optimized(&self) {
-        if !crate::pipeline_cache::fast_pso_enabled() {
+        if !crate::pipeline_cache::fast_pso_enabled() || self.recipe.needs_noopt() {
             return;
         }
         if !crate::pipeline_cache::compile_limiter().can_afford_upgrade(self.word_count()) {
@@ -1626,6 +1709,50 @@ impl NativeGraphics {
 
     pub(in crate::direct) fn build_optimized(&self) {
         self.vk.build_optimized();
+    }
+
+    pub(in crate::direct) fn build_variant(&self, variant: VariantFlags) {
+        let vk = &self.vk;
+        let Some(slot) = vk.variants.as_deref().and_then(|v| v.slot(variant)) else { return };
+        if vk.recipe.needs_noopt() || vk.recipe.tiny.is_some() || vk.recipe.is_quarantined().unwrap_or(true) {
+            return;
+        }
+        let cache = vk.cache.as_ref().map_or(vk::PipelineCache::null(), |c| c.compile_handle());
+        match create_graphics_variant(&vk.gpu, &vk.recipe, cache, vk::PipelineCreateFlags::empty(), variant, None) {
+            Ok((pipeline, hit)) => {
+                if let Some(cache) = &vk.cache { cache.note_live_result(hit); }
+                slot.publish(vk.gpu.clone(), pipeline, variant, &self.name);
+            }
+            Err((_, why)) => eprintln!("oldwolf {} | keeping original {}: {why}", variant.log_name(), self.name),
+        }
+    }
+
+    /// Builds the pipeline with the second translation of its pixel program
+    /// (`programs::short`). Whatever goes wrong, the first one keeps drawing.
+    pub(in crate::direct) fn build_short(&self) {
+        let vk = &self.vk;
+        let Some(slot) = &vk.short else { return };
+        let clock = std::time::Instant::now();
+        let made = || -> Result<vk::Pipeline> {
+            let first = vk.recipe.ps.as_ref().context("no pixel program")?;
+            let code = short_code(&self.name).context("the title's program is gone")?;
+            let dir = super::super::pipeline::shader_cache_directory()?.join("native");
+            let short = crate::programs::with_short(|| Prepared::load(&dir, &code)).map_err(anyhow::Error::msg)?;
+            let roots = first.fits(&short).context("it reads or writes something else")?;
+            let cache = vk.cache.as_ref().map_or(vk::PipelineCache::null(), |c| c.compile_handle());
+            let (pipeline, hit) = create_graphics_variant(&vk.gpu, &vk.recipe, cache, vk::PipelineCreateFlags::empty(), VariantFlags::default(), Some((&short, &roots)))
+                .map_err(|(_, why)| why)?;
+            if let Some(cache) = &vk.cache { cache.note_live_result(hit); }
+            println!(
+                "oldwolf short program | {} words={} instead of {} ms={}",
+                self.name, short.word_count(), first.word_count(), clock.elapsed().as_millis()
+            );
+            Ok(pipeline)
+        };
+        match made() {
+            Ok(pipeline) => slot.hand_over(vk.gpu.clone(), pipeline),
+            Err(why) => eprintln!("oldwolf short program | keeping the first of {}: {why:#}", self.name),
+        }
     }
 
     pub(in crate::direct) fn current_pipeline(&self) -> Option<vk::Pipeline> {
@@ -2210,6 +2337,7 @@ fn build_recipe_core(
     let recipe = GraphicsRecipe {
         tiny: tiny_capture::binaries(&rec.vs_hash, rec.ps_hash.as_ref()),
         quarantined: OnceLock::new(),
+        needs_noopt: OnceLock::new(),
         vk_key,
         layout,
         vs,
@@ -2333,7 +2461,29 @@ pub(in crate::direct) fn get(device: &Device, desc: &Desc<'_>) -> Result<Arc<Nat
 /// A vertex or pixel program, shared by every state that uses it: from
 /// memory, else the disk cache, else compiled.
 fn program(device: &Device, code: &[u8], stage: u32) -> Result<(blake3::Hash, Arc<Prepared>)> {
-    program_of(device, blake3::hash(code), Some(code), stage)
+    let hash = blake3::hash(code);
+    if stage == 1 && crate::programs::short(&hash.to_hex()).is_some() {
+        let mut known = SHORT_CODE.lock().unwrap_or_else(|e| e.into_inner());
+        if !known.iter().any(|(h, _)| *h == hash) {
+            known.push((hash, code.into()));
+        }
+    }
+    program_of(device, hash, Some(code), stage)
+}
+
+/// The title's own bytes of the programs that have a second translation.
+static SHORT_CODE: Mutex<Vec<(blake3::Hash, Arc<[u8]>)>> = Mutex::new(Vec::new());
+
+/// Those of the pixel program in a pipeline's name.
+fn short_code(name: &str) -> Option<Arc<[u8]>> {
+    let ps = name.split_once("ps=")?.1;
+    let known = SHORT_CODE.lock().unwrap_or_else(|e| e.into_inner());
+    known.iter().find(|(h, _)| h.to_hex().starts_with(ps)).map(|(_, code)| Arc::clone(code))
+}
+
+/// Whether the pixel program in a pipeline's name has a second translation.
+fn has_short(name: &str) -> bool {
+    name.split_once("ps=").is_some_and(|(_, ps)| crate::programs::short(ps).is_some())
 }
 
 /// [`program`] by its hash; without its bytes only from memory.
@@ -2388,6 +2538,8 @@ fn shared_handle(
                 upgrade_queued: AtomicBool::new(false),
                 early_z_code: std::sync::atomic::AtomicU8::new(u8::MAX),
                 pipe_break: Default::default(),
+                variants: GraphicsVariants::for_name(name),
+                short: has_short(name).then(Box::default),
                 name: name.to_owned(),
             })
         })
@@ -3359,6 +3511,8 @@ impl NativeDraw {
             upgrade_queued: AtomicBool::new(false),
             early_z_code: std::sync::atomic::AtomicU8::new(u8::MAX),
             pipe_break: Default::default(),
+            variants: None,
+            short: None,
             name: "test_pending_gfx".to_owned(),
         });
         let program = Arc::new(NativeGraphics {
@@ -3572,6 +3726,8 @@ impl NativeDraw {
             upgrade_queued: AtomicBool::new(false),
             early_z_code: std::sync::atomic::AtomicU8::new(u8::MAX),
             pipe_break: Default::default(),
+            variants: None,
+            short: None,
             name: name.clone(),
         });
         let program = Arc::new(NativeGraphics {
@@ -5442,6 +5598,24 @@ impl NativeDraw {
                 eprintln!("oldwolf native draw skipped pending pipeline | n={n} shader={}", p.name);
             }
             return;
+        };
+        let pipeline = match &p.vk.variants {
+            Some(variants) => {
+                let flags = variants.active();
+                match variants.slot(flags) {
+                    Some(slot) => slot.select(pipeline, || {
+                        self.device.compute_compiler.queue_uniform(p.word_count(), CompileTarget::VariantGraphics(Arc::clone(p), flags));
+                    }),
+                    None => pipeline,
+                }
+            }
+            None => pipeline,
+        };
+        let pipeline = match &p.vk.short {
+            Some(slot) if crate::live::on(crate::live::Id::ShortPixelPrograms) => slot.select(pipeline, || {
+                self.device.compute_compiler.queue_uniform(p.word_count(), CompileTarget::ShortGraphics(Arc::clone(p)));
+            }),
+            _ => pipeline,
         };
         if let Some(pass) = world && !indirect.is_some_and(|(_, _, max)| max == 0) {
             pass.emitted(p.vk.recipe.world_key, self.is_mesh_draw());

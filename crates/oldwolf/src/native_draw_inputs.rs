@@ -230,7 +230,12 @@ pub(crate) struct Fixed {
     pub(crate) count: usize,
     pub(crate) index: Option<Buffer>,
 }
-/// The flush sets the kinds 6 and 19 as lists of triangles, any other as it is.
+
+/// The kind of primitive a context draws.
+pub(super) const KIND: usize = noted::TOPOLOGY.0;
+
+/// The flush sets the kinds 6 (fan) and 19 (quads) as lists of triangles, any
+/// other as it is. The indices for it: [`super::Corners`].
 unsafe fn topology(ctx: usize) -> u32 {
     match unsafe { get::<u8>(ctx + noted::TOPOLOGY.0) } {
         6 | 19 => 4,

@@ -17,12 +17,24 @@
 //! shortened) plus a hash of the exact name, so names differing only in
 //! case get different folders. Offline there is no cloud copy, so nothing
 //! ever needs a sync.
+//!
+//! An update is submitted asynchronously, and the title holds a lock of its
+//! own during that call which its other threads want every frame: the disk
+//! must not be waited for inside it. The update goes to a thread of ours
+//! with copies of everything in it, and the call completes when the new
+//! version is committed. Each update has a [`Ticket`] from the moment it is
+//! submitted: updates reach the disk in that order, and whatever reads,
+//! deletes or counts afterwards first waits for those before it, so the
+//! title never sees a save older than the one it submitted.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{CString, c_char, c_void};
+use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
 use super::xgameruntime::{
@@ -71,8 +83,85 @@ const READABLE: usize = 100;
 /// Every save operation, so none sees another's half-made version.
 static SAVES: Mutex<()> = Mutex::new(());
 
-fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
+/// For everything but a submitted update: waits for the updates submitted
+/// before now, then keeps others out.
+fn saves_lock() -> MutexGuard<'static, ()> {
+    drop(order_when(None, |order, now| order.none_before(now)));
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `SAVE_BEHIND`, the host's live switch: off, a submit waits for the disk.
+pub static BEHIND: AtomicBool = AtomicBool::new(true);
+
+/// The updates submitted and not yet on disk (or refused), by number.
+struct Order {
+    next: u64,
+    open: BTreeSet<u64>,
+}
+
+impl Order {
+    fn none_before(&self, number: u64) -> bool {
+        self.open.first().is_none_or(|first| *first >= number)
+    }
+}
+
+static ORDER: Mutex<Order> = Mutex::new(Order { next: 0, open: BTreeSet::new() });
+static DONE: Condvar = Condvar::new();
+
+/// Waits until `until` holds (it also gets the number of the next update at
+/// the time of the call), at most until `deadline`.
+fn order_when(deadline: Option<Instant>, until: impl Fn(&Order, u64) -> bool) -> MutexGuard<'static, Order> {
+    let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let now = order.next;
+    while !until(&order, now) {
+        order = match deadline.map(|d| d.saturating_duration_since(Instant::now())) {
+            None => DONE.wait(order).unwrap_or_else(|e| e.into_inner()),
+            Some(Duration::ZERO) => break,
+            Some(left) => DONE.wait_timeout(order, left).unwrap_or_else(|e| e.into_inner()).0,
+        };
+    }
+    order
+}
+
+/// The place of a submitted update; given up when it is dropped, however
+/// that comes about.
+struct Ticket(u64);
+
+impl Ticket {
+    fn take() -> Ticket {
+        let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        let number = order.next;
+        order.next += 1;
+        order.open.insert(number);
+        Ticket(number)
+    }
+
+    /// Waits until every update before this one is over.
+    fn wait(&self) {
+        drop(order_when(None, |order, _| order.none_before(self.0)));
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        let mut order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        order.open.remove(&self.0);
+        DONE.notify_all();
+    }
+}
+
+/// How long the end of the process waits for saves on their way.
+const SETTLE: Duration = Duration::from_secs(4);
+
+/// Waits (a few seconds at most) until every submitted update is on disk;
+/// called before the process ends. An update cut off after that leaves the
+/// save before it, whole.
+pub fn settle() {
+    let start = Instant::now();
+    let left = order_when(Some(start + SETTLE), |order, now| order.none_before(now)).open.len();
+    if left != 0 || start.elapsed() > Duration::from_millis(1) {
+        println!("oldwolf save at the end | waited_ms={} still_open={left}", start.elapsed().as_millis());
+    }
 }
 
 /// `name` as a file name: letters, digits, `-` and `_` stay, every other
@@ -375,6 +464,7 @@ struct Container {
     name: String,
     dir: PathBuf,
 }
+#[derive(Clone)]
 struct Update {
     name: String,
     dir: PathBuf,
@@ -459,9 +549,31 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
 }
 
 impl Update {
-    /// Applies the update as one new version of the container.
+    /// Applies the update as one new version of the container, now.
     fn submit(&self) -> HRESULT {
-        let _saves = saves_lock();
+        let ticket = Ticket::take();
+        self.write(ticket, false)
+    }
+
+    /// Applies the update when it is `ticket`'s turn, and gives that up.
+    fn write(&self, ticket: Ticket, behind: bool) -> HRESULT {
+        let start = Instant::now();
+        ticket.wait();
+        let hr = {
+            // Not `saves_lock`: that would wait for this very ticket.
+            let _saves = SAVES.lock().unwrap_or_else(|e| e.into_inner());
+            self.apply()
+        };
+        let bytes: usize = self.changes.iter().filter_map(|(_, data)| data.as_ref()).map(Vec::len).sum();
+        println!(
+            "oldwolf save written | ms={} bytes={bytes} result={hr:#010x} behind={behind}",
+            start.elapsed().as_millis()
+        );
+        hr
+    }
+
+    /// The update as one new version; the caller holds `SAVES`.
+    fn apply(&self) -> HRESULT {
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -933,8 +1045,21 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
 }
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
-    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+    let identity = (&raw const SUBMIT).cast();
+    let Some(update) = get(update) else {
+        return xasync::finished(block, identity, E_INVALIDARG);
+    };
+    if !BEHIND.load(Relaxed) {
+        return xasync::finished(block, identity, update.submit());
+    }
+    // The title may close the update, and use its own memory again, as soon
+    // as this returns: the thread gets a copy. The ticket is taken here, so
+    // the order is that of the calls.
+    let (update, ticket) = (update.clone(), Ticket::take());
+    xasync::pending_with(block, identity, move || match update.write(ticket, true) {
+        hr if hr < 0 => Err(hr),
+        _ => Ok(Vec::new()),
+    })
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -1421,6 +1546,74 @@ mod tests {
         assert!(found.is_empty());
         close_container(this, container);
         close_provider(this, provider);
+    }
+
+    /// A submit returns before anything is on disk; the title may then
+    /// close the update and reuse its memory, submit again, and read: the
+    /// updates land in order, whole, and the read sees the last of them.
+    #[test]
+    fn a_submitted_update_goes_to_disk_behind_the_title() {
+        let this: This = &OBJECT;
+        let saves = tempfile::tempdir().unwrap();
+        let provider = give(Provider::open(saves.path(), Some("scid")).unwrap());
+        let container = give(get(provider).unwrap().container("Slot"));
+        // An update before them that is not done: theirs have to wait.
+        let before = Ticket::take();
+        let mut blocks = [block(), block(), block()];
+        for (i, b) in blocks.iter_mut().enumerate() {
+            let mut update = std::ptr::null_mut();
+            assert_eq!(create_update(this, container, c"Chapter".as_ptr(), &mut update), S_OK);
+            let mut data = vec![b'0' + i as u8; 100_000];
+            assert_eq!(write_blob(this, update, c"data".as_ptr(), data.as_ptr(), data.len()), S_OK);
+            assert_eq!(submit_async(this, update, b), S_OK);
+            data.fill(b'!');
+            close_update(this, update);
+            assert_eq!(xasync::XAsyncGetStatus(b, false), xasync::E_PENDING);
+        }
+        let dir = get(container).unwrap().dir.clone();
+        assert!(!dir.exists(), "written before its turn");
+
+        // A read that comes now waits for all three.
+        let reader = std::thread::spawn({
+            let c = Container { name: "Slot".into(), dir: dir.clone() };
+            move || read(&c, None).unwrap()
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!reader.is_finished(), "read past a submitted save");
+        drop(before);
+        assert_eq!(reader.join().unwrap(), [("data".to_string(), vec![b'2'; 100_000])]);
+        for b in &mut blocks {
+            assert_eq!(xasync::XAsyncGetStatus(b, true), S_OK);
+            assert_eq!(submit_result(this, b), S_OK);
+        }
+        // Each was a version of its own, above the one before.
+        assert!(dir.join("v3").is_dir());
+        settle();
+        close_container(this, container);
+        close_provider(this, provider);
+    }
+
+    /// An update the disk refuses reaches the title as the call's result.
+    #[test]
+    fn a_refused_update_behind_the_title_reports_it() {
+        let this: This = &OBJECT;
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(update(root.path(), "one", &[("a", Some("old a")), ("b", Some("old b"))]), S_OK);
+        let slot = container_dir(root.path(), "Slot");
+        let manifest = std::fs::read(slot.join("v1").join(MANIFEST)).unwrap();
+        std::fs::write(slot.join("v1").join(MANIFEST), [1, 2, 3]).unwrap();
+        let update = give(Update {
+            name: "Slot".into(),
+            dir: slot.clone(),
+            display: None,
+            changes: vec![("a".into(), Some(b"new a".to_vec()))],
+        });
+        let mut b = block();
+        assert_eq!(submit_async(this, update, &mut b), S_OK);
+        close_update(this, update);
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, true), NO_ACCESS);
+        std::fs::write(slot.join("v1").join(MANIFEST), manifest).unwrap();
+        assert_eq!(state(root.path()), old_state(), "the save before it is whole");
     }
 
     /// Only `v<N>` as `commit` writes it is a version: `v01` and the like

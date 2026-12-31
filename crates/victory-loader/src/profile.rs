@@ -14,13 +14,13 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{
-    GetThreadTimes, OpenThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+    OpenThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
 use crate::crash::locate;
-use crate::stacks::{frames_of, name_of, other_threads, start_of};
+use crate::stacks::{cpu, frames_of, name_of, other_threads, start_of};
 
 /// The threads sampled: those that ran most since they were last chosen.
 const BUSIEST: usize = 28;
@@ -46,16 +46,6 @@ struct Thread {
     last: u64,
     now: u64,
     samples: u64,
-}
-
-fn cpu(thread: HANDLE) -> u64 {
-    // SAFETY: zeroed is a valid FILETIME, and the calls write them.
-    let mut t: [FILETIME; 4] = unsafe { std::mem::zeroed() };
-    let [a, b, c, d] = &mut t;
-    // SAFETY: an open thread; the pointers are to the structures above.
-    unsafe { GetThreadTimes(thread, a, b, c, d) };
-    let of = |f: &FILETIME| u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime);
-    of(&t[2]) + of(&t[3])
 }
 
 /// Reads `VICTORY_PROFILE` and, if set, starts the thread that samples.

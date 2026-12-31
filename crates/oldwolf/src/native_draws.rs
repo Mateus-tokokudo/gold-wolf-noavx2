@@ -447,7 +447,91 @@ unsafe fn attempt(ctx: usize, work: Work) -> Outcome {
     }
 }
 
+/// Where the engine keeps the indices it draws quads and fans with.
+const QUAD_INDICES: usize = 0x75e_77c8;
+const FAN_INDICES: usize = 0x75e_77d0;
+/// The bound index buffer of a context, and the draw bit that says it changed.
+const INDEX: usize = 0x12638;
+const INDEX_CHANGED: u64 = 1 << 24;
+
+/// Unindexed vertices that are the corners of quads (kind 19) or a fan (6).
+/// The card draws neither: the flush asks for a list of triangles, and the
+/// engine's own draw puts the indices of those triangles in the place of the
+/// bound ones, for this draw. So do we. Without them three corners in a row
+/// make a triangle, whichever quads they are of (the dotted lines half way
+/// between two lamps at night).
+struct Corners {
+    ctx: usize,
+    /// What was bound, to be put back.
+    bound: usize,
+}
+
+impl Corners {
+    /// What `work` is for a list of triangles, with those indices bound.
+    /// `Err`: only the engine's draw knows what to do.
+    ///
+    /// # Safety
+    /// `ctx` is a graphics context of this thread, `indices` where the two
+    /// buffers are kept, that of the quads first.
+    unsafe fn bind(ctx: usize, work: Work, indices: [usize; 2]) -> Result<(Work, Option<Self>), ()> {
+        let Work::Linear(count, instances, first) = work else {
+            return Ok((work, None));
+        };
+        // SAFETY: as the caller says.
+        unsafe {
+            let (indices, triangles) = match ((ctx + inputs::KIND) as *const u8).read() {
+                19 => (indices[0], count.wrapping_mul(6) / 4),
+                6 => (indices[1], count.wrapping_mul(3).wrapping_sub(6)),
+                _ => return Ok((work, None)),
+            };
+            let indices = (indices as *const usize).read_unaligned();
+            if indices == 0 || count < 3 {
+                return Err(());
+            }
+            let corners = Self {
+                ctx,
+                bound: ((ctx + INDEX) as *const usize).read_unaligned(),
+            };
+            corners.set(indices);
+            Ok((Work::Indexed(triangles, instances, 0, first as i32), Some(corners)))
+        }
+    }
+
+    unsafe fn set(&self, to: usize) {
+        unsafe {
+            let index = (self.ctx + INDEX) as *mut usize;
+            if index.read_unaligned() != to {
+                index.write_unaligned(to);
+                let bits = (self.ctx + DRAW_BITS) as *mut u64;
+                bits.write_unaligned(bits.read_unaligned() | INDEX_CHANGED);
+            }
+        }
+    }
+}
+
+impl Drop for Corners {
+    fn drop(&mut self) {
+        // SAFETY: made by `bind`, on the thread and for the time of one draw.
+        unsafe { self.set(self.bound) }
+    }
+}
+
 fn route(ctx: usize, work: Work, call: impl FnOnce()) {
+    let base = inputs::BASE.load(Acquire);
+    let bound = match ctx {
+        0 => Ok((work, None)),
+        // SAFETY: the engine draws with this context on this thread.
+        _ => unsafe { Corners::bind(ctx, work, [base + QUAD_INDICES, base + FAN_INDICES]) },
+    };
+    // The engine's draw binds the same indices, finds them there and leaves
+    // them, so what was bound comes back here on either way.
+    let (work, _corners) = match bound {
+        Ok((work, corners)) if corners.is_none() || live::on(Id::QuadCorners) => (work, corners),
+        _ => {
+            count(1);
+            return call();
+        }
+    };
     let result = std::panic::catch_unwind(|| unsafe { attempt(ctx, work) });
     let expected = match result.unwrap_or(Err(Miss::Panic.into())) {
         Ok(None) => {
@@ -708,6 +792,43 @@ mod tests {
         assert_eq!(within(0x4030), is(Kind::Indexed, 0x8000, 0x30));
         // An address ahead of the buffer reaches past its end.
         assert!(within(0x3ff0).offset > u64::from(u32::MAX));
+    }
+
+    #[test]
+    fn quads_and_fans_are_drawn_with_the_engines_indices() {
+        let mut ctx = vec![0u64; (INDEX + 8) / 8];
+        let at = ctx.as_mut_ptr() as usize;
+        let kept = [0x1111usize, 0x2222];
+        let indices = [&raw const kept[0] as usize, &raw const kept[1] as usize];
+        let read = |offset: usize| unsafe { ((at + offset) as *const u64).read_volatile() };
+        let write = |offset: usize, v: u64| unsafe { ((at + offset) as *mut u64).write_volatile(v) };
+        let kind = |v: u8| unsafe { ((at + inputs::KIND) as *mut u8).write_volatile(v) };
+        write(INDEX, 0x3333);
+        for (of, count, triangles, object) in [(19, 56, 84, 0x1111), (19, 48, 72, 0x1111), (6, 7, 15, 0x2222)] {
+            kind(of);
+            write(DRAW_BITS, 0);
+            let (work, corners) = unsafe { Corners::bind(at, Work::Linear(count, 2, 8), indices) }.unwrap();
+            assert!(matches!(work, Work::Indexed(n, 2, 0, 8) if n == triangles));
+            assert_eq!((read(INDEX), read(DRAW_BITS)), (object, INDEX_CHANGED));
+            write(DRAW_BITS, 0);
+            drop(corners);
+            assert_eq!((read(INDEX), read(DRAW_BITS)), (0x3333, INDEX_CHANGED));
+        }
+        // Every other draw is what it was, and so is the context.
+        write(DRAW_BITS, 0);
+        for (of, work) in [(4, Work::Linear(6, 1, 0)), (19, Work::Indexed(6, 1, 0, 0)), (17, Work::Linear(3, 1, 0))] {
+            kind(of);
+            let (same, corners) = unsafe { Corners::bind(at, work, indices) }.unwrap();
+            assert!(corners.is_none());
+            assert_eq!(std::mem::discriminant(&same), std::mem::discriminant(&work));
+        }
+        // Too early for the buffers, or nothing to draw: the engine's business.
+        kind(19);
+        let none = [0usize; 2];
+        let none = [&raw const none[0] as usize; 2];
+        assert!(unsafe { Corners::bind(at, Work::Linear(4, 1, 0), none) }.is_err());
+        assert!(unsafe { Corners::bind(at, Work::Linear(2, 1, 0), indices) }.is_err());
+        assert_eq!((read(INDEX), read(DRAW_BITS)), (0x3333, 0));
     }
 
     #[test]

@@ -5,7 +5,7 @@
 
 use std::{
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -37,6 +37,54 @@ struct Clock {
     group: bool,
 }
 
+/// The batch the card is asked for now, for who reports a lost device or a
+/// picture that stands still.
+struct InHand {
+    seq: u64,
+    aside: bool,
+    segments: usize,
+    commands: usize,
+    frame: u64,
+    first: Option<String>,
+    last: Option<String>,
+    since: Instant,
+}
+
+static IN_HAND: Mutex<Option<InHand>> = Mutex::new(None);
+
+fn take_in_hand(batch: &Batch) {
+    let held = InHand {
+        seq: batch.seq,
+        aside: batch.aside,
+        segments: batch.segments.len(),
+        commands: batch.segments.iter().map(|segment| segment.commands).sum(),
+        frame: batch.segments.last().map_or(0, |segment| segment.frame),
+        first: batch.segments.iter().find_map(|segment| segment.shaders[0].clone()),
+        last: batch.segments.iter().rev().find_map(|segment| segment.shaders[1].clone()),
+        since: Instant::now(),
+    };
+    *lock(&IN_HAND) = Some(held);
+}
+
+/// The oldest batch that is not known to be done, in a few words.
+pub(super) fn in_hand() -> String {
+    let Ok(held) = IN_HAND.try_lock() else { return "unfinished batch: not known".into() };
+    match &*held {
+        None => "no unfinished batch".into(),
+        Some(held) => format!(
+            "unfinished batch={}{} asked_for_ms={} frame={} segments={} commands={} first=[{}] last=[{}]",
+            held.seq,
+            if held.aside { " aside" } else { "" },
+            held.since.elapsed().as_millis(),
+            held.frame,
+            held.segments,
+            held.commands,
+            held.first.as_deref().unwrap_or("none"),
+            held.last.as_deref().unwrap_or("none")
+        ),
+    }
+}
+
 enum Waited {
     Done(Duration),
     /// The core stops, or the device is gone.
@@ -59,7 +107,11 @@ pub(super) fn run(shared: &Arc<Shared>) {
                 batches = shared.batched.wait(batches).unwrap_or_else(|e| e.into_inner());
             }
         };
+        take_in_hand(&batch);
         let waited = wait(shared, &batch, &clock);
+        if matches!(waited, Waited::Done(_)) {
+            *lock(&IN_HAND) = None;
+        }
         #[cfg(test)]
         super::tests::disturb();
         let behind = Instant::now();

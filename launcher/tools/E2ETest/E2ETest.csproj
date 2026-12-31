@@ -17,6 +17,7 @@
     <Compile Include="..\..\Services\SystemMemory.cs" Link="Services\SystemMemory.cs" />
     <Compile Include="..\..\Services\ExitSummary.cs" Link="Services\ExitSummary.cs" />
     <Compile Include="..\..\Services\EngineSessionService.cs" Link="Services\EngineSessionService.cs" />
+    <Compile Include="..\..\Services\LogThinner.cs" Link="Services\LogThinner.cs" />
     <Compile Include="..\..\Services\ReportZipService.cs" Link="Services\ReportZipService.cs" />
     <Compile Include="..\..\Services\LiveSettingsService.cs" Link="Services\LiveSettingsService.cs" />
     <Compile Include="..\..\Services\SavesBackupService.cs" Link="Services\SavesBackupService.cs" />

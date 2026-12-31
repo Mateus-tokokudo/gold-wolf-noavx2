@@ -1412,7 +1412,10 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     eprintln!("host GPU failure: {text}");
     match ON_FAILURE.get() {
         Some(report) => report(&text),
-        None => std::process::abort(),
+        None => {
+            eprintln!("VIctory: host GPU fatal failure: {text}");
+            std::process::abort()
+        }
     }
 }
 

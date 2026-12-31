@@ -232,6 +232,7 @@ pub(super) fn round(worker: &mut Worker, gpu: &Arc<Gpu>, now: u32) {
     if level() >= 3 {
         open_side(gpu);
     }
+    release_done_nonblocking(gpu);
     let mut trials = lock(&ON_TRIAL);
     trials.retain(|t| {
         let still = t.faces.iter().all(on_trial);
@@ -298,7 +299,7 @@ pub(super) fn round(worker: &mut Worker, gpu: &Arc<Gpu>, now: u32) {
         REFUSED_OWN[No::Full as usize].fetch_add(1, Relaxed);
         for f in &trial.faces {
             release(f.area, f.index, None);
-            f.page().rest.store(now + 16 * REST, Relaxed);
+            f.page().rest.store(now + room_rest(), Relaxed);
         }
         trial.home.shown().hot.store(0, SeqCst);
     }
@@ -355,6 +356,14 @@ fn short_rest() -> bool {
     crate::live::on(crate::live::Id::HotVramRest)
 }
 
+/// `HOT_ROOM_REST`: frames a page waits that only went, or did not come, because the card
+/// was full. The CPU never came for it, and whether there is room again is asked anew when
+/// it is its turn. With `SHORT_REST` a moment without room kept hundreds of MiB in system
+/// memory for three minutes at 12 frames a second, beside 1,000 MiB of free card memory.
+fn room_rest() -> u32 {
+    crate::live::int(crate::live::Id::HotRoomRest) as u32
+}
+
 fn rest_grows() -> bool {
     crate::live::on(crate::live::Id::HotRestGrows)
 }
@@ -384,7 +393,7 @@ fn tire(page: &Page, cause: Option<Cause>, was_taken: bool) {
             page.tries.store(tries + 1, Relaxed);
             REST << tries
         }
-        Some(Cause::Room) => 32 * REST,
+        Some(Cause::Room) => room_rest(),
         _ => REST,
     };
     let rest = match short_rest() {
@@ -731,10 +740,19 @@ impl Drop for Side {
     }
 }
 
+/// One reusable exchange command buffer, its bind timeline value, and the
+/// buffers referenced by its in-flight GPU copies/merges.
+struct ShopCommand {
+    pool: vk::CommandPool,
+    command: vk::CommandBuffer,
+    value: u64,
+    held: Vec<Arc<Buffer>>,
+}
+
 /// Command buffers of the exchanges, with the bind value that ends each.
 struct Shop {
     device: u64,
-    commands: Vec<(vk::CommandPool, vk::CommandBuffer, u64)>,
+    commands: Vec<ShopCommand>,
     last: u32,
     side: Option<Side>,
     no_side: bool,
@@ -750,10 +768,63 @@ static SHOP: Mutex<Shop> = Mutex::new(Shop {
     came: BTreeMap::new(),
 });
 
+/// `SIDE_READY` avoids taking `SHOP` every 10 ms from `hot-vram` once the
+/// second queue is initialized or declined (`OLDWOLF_OWN_FAST_OPEN=0` reverts).
+static SIDE_READY: AtomicBool = AtomicBool::new(false);
+/// Whether any `ShopCommand::held` vector currently holds buffers.
+static HAS_HELD: AtomicBool = AtomicBool::new(false);
+
+fn fast_open() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OLDWOLF_OWN_FAST_OPEN").is_none_or(|v| v != "0"))
+}
+
+/// Keeps imported section and VRAM block `Arc<Buffer>` handles alive until
+/// `send()`'s bind timeline value completes (`OLDWOLF_OWN_HOLD_BUFFERS=0` reverts).
+fn hold_buffers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OLDWOLF_OWN_HOLD_BUFFERS").is_none_or(|v| v != "0"))
+}
+
+impl Shop {
+    fn release_done(&mut self, done: u64) {
+        let mut any = false;
+        for entry in &mut self.commands {
+            if entry.value <= done {
+                entry.held.clear();
+            } else if !entry.held.is_empty() {
+                any = true;
+            }
+        }
+        HAS_HELD.store(any, Release);
+    }
+}
+
+/// Drops exchange buffers whose bind timeline value has already completed,
+/// without blocking `hot-vram` if `own-vram` currently holds `SHOP`.
+pub(super) fn release_done_nonblocking(gpu: &Gpu) {
+    if !HAS_HELD.load(Acquire) {
+        return;
+    }
+    let Ok(mut shop) = SHOP.try_lock() else { return };
+    if shop.device == gpu.device.handle().as_raw() {
+        shop.release_done(bind_done(gpu));
+    }
+}
+
+/// Whether `own-vram` holds `SHOP` right now (non-blocking, for stall reports).
+pub(in super::super) fn shop_taken() -> bool {
+    matches!(SHOP.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+}
+
 /// Before the first page is taken: making it takes longer than a page may.
 fn open_side(gpu: &Arc<Gpu>) {
+    if fast_open() && SIDE_READY.load(Acquire) {
+        return;
+    }
     let mut shop = lock(&SHOP);
     if shop.side.is_some() || shop.no_side {
+        SIDE_READY.store(true, Release);
         return;
     }
     match Side::new(gpu) {
@@ -763,6 +834,7 @@ fn open_side(gpu: &Arc<Gpu>) {
             shop.no_side = true;
         }
     }
+    SIDE_READY.store(true, Release);
 }
 
 /// Copies pages home over the second queue and waits for that alone. Each has
@@ -770,6 +842,7 @@ fn open_side(gpu: &Arc<Gpu>) {
 fn bring(gpu: &Arc<Gpu>, shop: &mut Shop, slots: &[u32]) -> Vec<(u32, usize)> {
     let done = bind_done(gpu);
     shop.came.retain(|_, value| *value > done);
+    shop.release_done(done);
     let Some(side) = shop.side.as_mut() else { return Vec::new() };
     let mut out = Vec::new();
     let mut takes = Vec::new();
@@ -895,9 +968,11 @@ fn exchange(gpu: &Arc<Gpu>) -> bool {
     let before = super::super::flush_binds_on(gpu);
     let mut merges = Vec::new();
     let mut copies = Vec::new();
+    let mut held: Vec<Arc<Buffer>> = Vec::new();
     let mut binds = Vec::new();
     let mut back: Vec<(&'static Area, usize)> = Vec::new();
     let mut slots = Vec::new();
+    let keep_buffers = hold_buffers();
     {
         let still = MAPS.try_write();
         let mut guard = lock(&HOT);
@@ -908,6 +983,7 @@ fn exchange(gpu: &Arc<Gpu>) -> bool {
                 let leaving = hot.block(slot).leaving;
                 let handle = hot.block(slot).handle;
                 let to = hot.block(slot).buffer.handle;
+                let block_buf = keep_buffers.then(|| hot.block(slot).buffer.clone());
                 let Some(moved) = hot.slots[slot as usize].as_mut().filter(|m| m.own) else { continue };
                 let home = &moved.home;
                 // `slot`: the page was given up and is on trial again.
@@ -927,6 +1003,10 @@ fn exchange(gpu: &Arc<Gpu>) -> bool {
                 }
                 let offset = (slot as usize % BLOCK_PAGES * PAGE) as u64;
                 copies.push(Copy { from: home.import.handle, from_offset: home.offset, to, to_offset: offset });
+                if let Some(block_buf) = block_buf {
+                    held.push(home.import.clone());
+                    held.push(block_buf);
+                }
                 for face in &mut moved.faces {
                     face.sent = true;
                     let start = face.start();
@@ -951,6 +1031,7 @@ fn exchange(gpu: &Arc<Gpu>) -> bool {
                 continue;
             }
             let (from, address) = (hot.block(slot).buffer.handle, hot.block(slot).buffer.address);
+            let block_buf = keep_buffers.then(|| hot.block(slot).buffer.clone());
             let moved = hot.slots[slot as usize].as_ref().expect("seen above");
             let snap = brought.iter().find(|b| b.0 == slot).map(|b| b.1);
             let going = |s: u16| (s & OWN != 0 && s & (TRIAL | LEAVING) == 0).then_some(s & !ARMED | LEAVING | OPENING);
@@ -973,6 +1054,10 @@ fn exchange(gpu: &Arc<Gpu>) -> bool {
                 continue;
             }
             let home = &moved.home;
+            if let Some(block_buf) = block_buf {
+                held.push(block_buf);
+                held.push(home.import.clone());
+            }
             let there = table
                 .as_ref()
                 .and_then(|t| t.sections.get(&home.handle))
@@ -1008,10 +1093,21 @@ fn exchange(gpu: &Arc<Gpu>) -> bool {
     let goes = binds.len() > slots.len() || !merges.is_empty() || copies.len() > slots.len();
     EXCHANGES[usize::from(goes) + usize::from(goes && comes)].fetch_add(1, Relaxed);
     copies.sort_unstable_by_key(|c| (c.from, c.to, c.from_offset));
-    let made = send(gpu, &mut shop, &copies, &merges, before);
+    let made = send(gpu, &mut shop, &copies, &merges, before, held);
     let value = match made {
         Ok((semaphore, value)) => {
             shop.came.extend(slots.iter().map(|&slot| (slot, value)));
+            // Incoming slots now have a GPU copy in flight into `block.buffer`;
+            // mark `used = true` before `flush_binds` so a concurrent remap cannot
+            // recycle the slot straight into `block.free` while the copy runs.
+            if keep_buffers && !slots.is_empty() {
+                let mut hot = lock(&HOT);
+                for &slot in &slots {
+                    if let Some(moved) = hot.slots[slot as usize].as_mut() {
+                        moved.used = true;
+                    }
+                }
+            }
             *lock(&AFTER) = Some((semaphore, value));
             lock(&BINDS).append(&mut binds);
             HAS_BINDS.store(true, SeqCst);
@@ -1061,17 +1157,20 @@ fn send(
     copies: &[Copy],
     merges: &[(usize, Merge)],
     before: Option<(vk::Semaphore, u64)>,
+    held: Vec<Arc<Buffer>>,
 ) -> Result<(vk::Semaphore, u64), vk::Result> {
     use vk::PipelineStageFlags2 as S;
     let d = &gpu.device;
     if shop.device != d.handle().as_raw() {
         shop.commands.clear();
         shop.came.clear();
+        HAS_HELD.store(false, Release);
         shop.device = d.handle().as_raw();
     }
     let semaphore = super::super::bind_semaphore(gpu).ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
     let done = bind_done(gpu);
-    let at = match shop.commands.iter().position(|c| c.2 <= done) {
+    shop.release_done(done);
+    let at = match shop.commands.iter().position(|c| c.value <= done) {
         Some(at) => at,
         None => {
             // SAFETY: our own pool, kept with its command buffer.
@@ -1080,16 +1179,16 @@ fn send(
                 let info = vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1);
                 (pool, d.allocate_command_buffers(&info)?[0])
             };
-            shop.commands.push((pool, command, 0));
+            shop.commands.push(ShopCommand { pool, command, value: 0, held: Vec::new() });
             shop.commands.len() - 1
         }
     };
-    let (pool, command, _) = shop.commands[at];
+    let (pool, command) = (shop.commands[at].pool, shop.commands[at].command);
     let side = shop.side.as_ref();
     record(gpu, pool, command, &[copies], |command| {
         let Some(side) = side.filter(|_| !merges.is_empty()) else { return };
         // SAFETY: the command buffer being recorded; all three places live
-        // until the card is past the value below.
+        // until the card is past the value below (`ShopCommand::held` + `Side`).
         unsafe {
             d.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, side.merge);
             for (_, m) in merges {
@@ -1114,10 +1213,14 @@ fn send(
         .command_buffer_infos(&commands)
         .wait_semaphore_infos(&waits)
         .signal_semaphore_infos(&signals)];
-    // SAFETY: the submit lock is held; every buffer is held by its slot, its
-    // block or its section until the card is past this value.
+    // SAFETY: the submit lock is held; `held` keeps every referenced buffer
+    // alive in `shop.commands[at]` until `bind_done(gpu) >= value`.
     unsafe { d.queue_submit2(gpu.queue, &info, vk::Fence::null()) }?;
-    shop.commands[at].2 = value;
+    shop.commands[at].value = value;
+    if !held.is_empty() {
+        shop.commands[at].held = held;
+        HAS_HELD.store(true, Release);
+    }
     if let Some(side) = shop.side.as_mut() {
         for (snap, _) in merges {
             side.busy[*snap] = value;
@@ -1333,14 +1436,56 @@ pub(super) fn clear(gpu: &Gpu) {
     }
     shop.side = None;
     shop.no_side = false;
+    SIDE_READY.store(false, Release);
+    HAS_HELD.store(false, Release);
     shop.came.clear();
     if shop.device == gpu.device.handle().as_raw() {
-        for (pool, _, _) in shop.commands.drain(..) {
+        for entry in shop.commands.drain(..) {
+            drop(entry.held);
             // SAFETY: idle, see above.
-            unsafe { gpu.device.destroy_command_pool(pool, None) };
+            unsafe { gpu.device.destroy_command_pool(entry.pool, None) };
         }
     }
     shop.device = 0;
     shop.last = 0;
     TEST_OWN.store(0, SeqCst);
+}
+
+#[cfg(test)]
+mod shop_tests {
+    use super::*;
+
+    #[test]
+    fn shop_taken_tracks_lock_and_side_ready_skips_shop() {
+        let _serial = super::super::super::tests::SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(!shop_taken());
+        let guard = lock(&SHOP);
+        assert!(shop_taken());
+        // With SIDE_READY set, the fast path returns before touching SHOP even while held.
+        SIDE_READY.store(true, Release);
+        assert!(fast_open() && SIDE_READY.load(Acquire));
+        SIDE_READY.store(false, Release);
+        drop(guard);
+        assert!(!shop_taken());
+    }
+
+    #[test]
+    fn shop_release_done_tracks_timeline_and_has_held_flag() {
+        let _serial = super::super::super::tests::SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        let mut shop = Shop {
+            device: 1,
+            commands: vec![
+                ShopCommand { pool: vk::CommandPool::null(), command: vk::CommandBuffer::null(), value: 10, held: Vec::new() },
+                ShopCommand { pool: vk::CommandPool::null(), command: vk::CommandBuffer::null(), value: 20, held: Vec::new() },
+            ],
+            last: 0,
+            side: None,
+            no_side: false,
+            came: BTreeMap::new(),
+        };
+        assert!(hold_buffers());
+        HAS_HELD.store(true, Release);
+        shop.release_done(15);
+        assert!(!HAS_HELD.load(Acquire));
+    }
 }

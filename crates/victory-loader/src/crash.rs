@@ -18,14 +18,14 @@ use windows_sys::Win32::Foundation::{
 };
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, M128A, RtlLookupFunctionEntry,
-    RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
+    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, M128A, RtlCaptureStackBackTrace,
+    RtlLookupFunctionEntry, RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-    GetModuleFileNameW, GetModuleHandleExW,
+    GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW, GetProcAddress,
 };
-use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
+use windows_sys::Win32::System::Threading::{GetCurrentThreadId, GetCurrentThreadStackLimits};
 
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 /// Frames listed per report.
@@ -68,7 +68,155 @@ pub fn log_crash(text: &str) {
     let text = format!("{text}
 {}", title_output());
     eprint!("{text}");
+    let _ = std::io::Write::flush(&mut std::io::stderr());
     append_to_log(&text);
+}
+
+/// Formats and logs an imminent fatal abort (`0xC0000409` / `__fastfail` /
+/// `SIGABRT` / CRT invalid parameter / internal `abort()`) with the calling
+/// thread's stack trace so the process never dies silently.
+pub fn report_abort(reason: &str) {
+    thread_local! {
+        static IN_ABORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    let entered = IN_ABORT.try_with(|flag| {
+        if flag.get() {
+            false
+        } else {
+            flag.set(true);
+            true
+        }
+    });
+    if entered != Ok(true) {
+        return;
+    }
+    let text = format_abort_report(reason);
+    log_crash(&text);
+    let _ = IN_ABORT.try_with(|flag| flag.set(false));
+}
+
+/// [`report_abort`] for what the program may live through and do again: the
+/// first eight, then each power of two.
+pub fn report_invalid(reason: &str) {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        report_abort(&format!("{reason}, n={n}"));
+    }
+}
+
+fn format_abort_report(reason: &str) -> String {
+    let mut frames = [null_mut(); 24];
+    // SAFETY: fills at most `frames.len()` return addresses on the current thread.
+    let count = unsafe {
+        RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), null_mut())
+    } as usize;
+    // SAFETY: plain Win32 query.
+    let tid = unsafe { GetCurrentThreadId() };
+    let thread = std::thread::current();
+    let name = thread.name().unwrap_or("-");
+    let mut text = format!("VIctory: fatal abort ({reason}) on thread {name:?} (tid={tid})\n");
+    for (i, &pc) in frames[..count].iter().enumerate() {
+        text.push_str(&format!("  #{i:<2} {}\n", locate(pc as usize)));
+    }
+    text
+}
+
+fn crt_abort_hook_enabled() -> bool {
+    std::env::var_os("OLDWOLF_CRT_ABORT_HOOK").is_none_or(|v| v != "0")
+}
+
+fn wide_lossy(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    // SAFETY: caller passes a NUL-terminated UTF-16 string from the CRT; capped at 256 code units.
+    unsafe {
+        while len < 256 && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+    }
+}
+
+extern "C" fn on_sigabrt(sig: i32) {
+    report_abort(&format!("CRT SIGABRT (signal={sig})"));
+}
+
+extern "C" fn on_invalid_parameter(
+    expr: *const u16,
+    func: *const u16,
+    file: *const u16,
+    line: u32,
+    _reserved: usize,
+) {
+    let expr = wide_lossy(expr);
+    let func = wide_lossy(func);
+    let file = wide_lossy(file);
+    report_invalid(&format!(
+        "CRT invalid parameter (func={func:?} file={file:?}:{line} expr={expr:?})"
+    ));
+}
+
+extern "C" fn on_purecall() {
+    report_abort("CRT purecall");
+    std::process::abort();
+}
+
+/// Registers `SIGABRT`, invalid-parameter, and purecall handlers on both the
+/// process's linked CRT and loaded host CRT DLLs (`ucrtbase.dll`, `vcruntime140.dll`)
+/// so host C/C++ aborts log their site and stack trace before `__fastfail` (`0xC0000409`).
+fn install_crt_abort_hooks() {
+    if !crt_abort_hook_enabled() {
+        return;
+    }
+    const SIGABRT: i32 = 22;
+    type SigHandler = extern "C" fn(i32);
+    type InvalidParamHandler = extern "C" fn(*const u16, *const u16, *const u16, u32, usize);
+    type PurecallHandler = extern "C" fn();
+    type SignalFn = unsafe extern "C" fn(i32, SigHandler) -> usize;
+    type SetInvalidParamFn = unsafe extern "C" fn(InvalidParamHandler) -> usize;
+    type SetPurecallFn = unsafe extern "C" fn(PurecallHandler) -> usize;
+
+    unsafe extern "C" {
+        fn signal(sig: i32, handler: SigHandler) -> usize;
+        fn _set_invalid_parameter_handler(handler: InvalidParamHandler) -> usize;
+        fn _set_purecall_handler(handler: PurecallHandler) -> usize;
+    }
+    // SAFETY: installing valid C-ABI handlers in the linked CRT.
+    unsafe {
+        signal(SIGABRT, on_sigabrt);
+        _set_invalid_parameter_handler(on_invalid_parameter);
+        _set_purecall_handler(on_purecall);
+    }
+
+    let hook_dll = |dll_w: &[u16]| {
+        // SAFETY: NUL-terminated UTF-16 DLL name; queries an already-loaded module only.
+        let module = unsafe { GetModuleHandleW(dll_w.as_ptr()) };
+        if module.is_null() {
+            return;
+        }
+        // SAFETY: `module` is a live handle and symbol names are NUL-terminated ASCII.
+        unsafe {
+            if let Some(f) = GetProcAddress(module, c"signal".as_ptr().cast()) {
+                let f: SignalFn = std::mem::transmute(f);
+                f(SIGABRT, on_sigabrt);
+            }
+            if let Some(f) = GetProcAddress(module, c"_set_invalid_parameter_handler".as_ptr().cast()) {
+                let f: SetInvalidParamFn = std::mem::transmute(f);
+                f(on_invalid_parameter);
+            }
+            if let Some(f) = GetProcAddress(module, c"_set_purecall_handler".as_ptr().cast()) {
+                let f: SetPurecallFn = std::mem::transmute(f);
+                f(on_purecall);
+            }
+        }
+    };
+    let ucrt: Vec<u16> = "ucrtbase.dll\0".encode_utf16().collect();
+    let vcrun: Vec<u16> = "vcruntime140.dll\0".encode_utf16().collect();
+    hook_dll(&ucrt);
+    hook_dll(&vcrun);
 }
 
 fn append_to_log(text: &str) {
@@ -201,6 +349,7 @@ fn vectored() {
     // SAFETY: as in `report_crashes`.
     VECTORED.call_once(|| {
         let _ = OVERFLOW.set(Overflow::start());
+        install_crt_abort_hooks();
         unsafe { AddVectoredExceptionHandler(0, Some(handler)) };
     });
 }
@@ -1762,5 +1911,13 @@ mod tests {
             assert_eq!(instruction_bytes(end as usize), "0f 01 fd");
             VirtualFree(page.cast(), 0, MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn abort_report_includes_reason_and_frames_and_crt_hooks_install() {
+        install_crt_abort_hooks();
+        let text = format_abort_report("unit test abort check");
+        assert!(text.contains("VIctory: fatal abort (unit test abort check)"), "{text}");
+        assert!(text.contains("  #0  "), "expected at least one stack frame: {text}");
     }
 }

@@ -52,6 +52,8 @@ pub(super) enum Mail {
     Recorded { lane: usize, id: u64 },
     /// Something outside may have met a wait, or a batch retired.
     Look,
+    /// Say what stands at the head of each queue.
+    Tell,
     /// Drain the GPU and destroy all released render targets before allocating new ones.
     ReclaimTargets {
         why: &'static str,
@@ -373,6 +375,7 @@ impl Order<'_> {
                 }
             }
             Mail::Look => {}
+            Mail::Tell => self.tell(),
             Mail::ReclaimTargets { why, done } => {
                 let reclaimed = self.reclaim_targets_idle(why);
                 let (lock, cv) = &*done;
@@ -388,6 +391,44 @@ impl Order<'_> {
                 *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(freed);
                 cv.notify_all();
             }
+        }
+    }
+
+    /// What stands at the head of each queue of the title, see `still`.
+    fn tell(&self) {
+        eprintln!(
+            "oldwolf stall | submit thread | group={} next={} settled={} groups_on_card={} asides={} retired_views={} lanes={}",
+            self.group.len(),
+            self.next,
+            self.settled,
+            self.on_card(),
+            self.asides.len(),
+            self.retired.len(),
+            self.lanes.len()
+        );
+        for lane in &self.lanes {
+            let Some(item) = lane.items.front() else { continue };
+            let step = match &item.step {
+                Step::Record => format!("commands recorded={} segments={}", item.recorded, item.segments.len()),
+                Step::WaitValue { address, comparison, reference, .. } => {
+                    format!("waits for memory {address:#x} compare={comparison} reference={reference:#x}")
+                }
+                Step::WaitFence(fence, value) => format!(
+                    "waits for fence {:#x} value={value:#x} of {:#x} sent",
+                    std::ptr::from_ref(&**fence).addr(),
+                    fence.gpu_submitted_value()
+                ),
+                Step::Signal(_, value) => format!("signals {value:#x}"),
+                Step::Present { token, .. } => format!("shows a picture token={token}"),
+                Step::Pages(id) => format!("maps pages id={id}"),
+            };
+            eprintln!(
+                "oldwolf stall | submit thread | lane={:#x} steps={} first={} for_ms={} {step}",
+                lane.id,
+                lane.items.len(),
+                item.id,
+                item.since.map_or(0, |since| since.elapsed().as_millis())
+            );
         }
     }
 
@@ -513,10 +554,13 @@ impl Order<'_> {
     fn reclaim_targets_idle(&mut self, why: &'static str) -> (u64, u64) {
         self.drain(why);
         let d = &self.shared.gpu.device;
-        unsafe {
-            let _ = d.queue_wait_idle(self.shared.gpu.queue);
-            if let Some((queue, _)) = self.shared.gpu.lanes {
-                let _ = d.queue_wait_idle(queue);
+        {
+            let _submit = crate::guest::core_memory::queue_idle_lock();
+            unsafe {
+                let _ = d.queue_wait_idle(self.shared.gpu.queue);
+                if let Some((queue, _)) = self.shared.gpu.lanes {
+                    let _ = d.queue_wait_idle(queue);
+                }
             }
         }
         let drop_retired_now = self.all_recorders_and_lanes_idle();
@@ -1843,9 +1887,12 @@ impl Order<'_> {
             lock(&self.shared.pads).push(pad);
         }
         // Batches on the queue may still use the views.
-        let _ = unsafe { self.shared.gpu.device.queue_wait_idle(self.shared.gpu.queue) };
-        if let Some((queue, _)) = self.shared.gpu.lanes {
-            let _ = unsafe { self.shared.gpu.device.queue_wait_idle(queue) };
+        {
+            let _submit = crate::guest::core_memory::queue_idle_lock();
+            let _ = unsafe { self.shared.gpu.device.queue_wait_idle(self.shared.gpu.queue) };
+            if let Some((queue, _)) = self.shared.gpu.lanes {
+                let _ = unsafe { self.shared.gpu.device.queue_wait_idle(queue) };
+            }
         }
         self.retired.clear();
     }

@@ -1262,6 +1262,16 @@ fn bind_done(gpu: &Gpu) -> u64 {
     super::bind_semaphore(gpu).map_or(0, |s| unsafe { gpu.device.get_semaphore_counter_value(s) }.unwrap_or(0))
 }
 
+/// Whether the hot-VRAM table lock is held right now (non-blocking, for stall reports).
+pub(super) fn taken() -> bool {
+    matches!(HOT.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+}
+
+/// Whether `own-vram` holds `SHOP` right now (non-blocking, for stall reports).
+pub(super) fn shop_taken() -> bool {
+    own::shop_taken()
+}
+
 /// There are binds to make before the next submit.
 pub(super) fn waiting(gpu: &Gpu) -> bool {
     if !is_device(gpu) {
@@ -1495,6 +1505,8 @@ pub(crate) fn reclaim_all_blocks(gpu: &Arc<Gpu>) -> u64 {
             }
         }
         let (work, bind, beside) = (work_done(gpu), bind_done(gpu), super::beside::done(gpu));
+        // Not waited for: `SHOP` may be held by one that wants what our caller holds. The next round asks again.
+        own::release_done_nonblocking(gpu);
         let mut empty = Vec::new();
         let remaining;
         {
@@ -1828,6 +1840,7 @@ impl Worker {
     /// Slots the card is past, and blocks nothing is in any more.
     fn reclaim(&mut self, gpu: &Arc<Gpu>) {
         let (work, bind, beside) = (work_done(gpu), bind_done(gpu), super::beside::done(gpu));
+        own::release_done_nonblocking(gpu);
         let mut empty = Vec::new();
         {
             let mut hot = lock(&HOT);

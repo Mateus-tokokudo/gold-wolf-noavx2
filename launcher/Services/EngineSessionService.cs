@@ -27,6 +27,8 @@ public sealed partial class EngineSessionService : IDisposable
     private int? _ownedPid;
     private DateTime _ownedStartUtc;
     private StreamWriter? _logWriter;
+    /// Only while the game runs; a preparation is written whole.
+    private LogThinner? _thinner;
     private CancellationTokenSource? _monitorCts;
     private readonly Queue<string> _tail = new();
 
@@ -36,7 +38,11 @@ public sealed partial class EngineSessionService : IDisposable
     private bool _isPrepareMode;
     private MemorySnapshot? _lastSample;
     private double? _lowestCommit;
+    /// The lowest since the engine's last line: what came after a crash is not the game's.
+    private double? _commitSinceLine;
     private double? _highestPrivate;
+    /// The engine said that the picture stands still, and not yet that it moves again.
+    private bool _standsStill;
 
     // Real-rate ETA tracker (resets on stage change; never counts cached instant jump as build speed).
     private string _rateStage = string.Empty;
@@ -177,10 +183,14 @@ public sealed partial class EngineSessionService : IDisposable
             _lastOutputUtc = _startedUtc;
             _lastSample = null;
             _lowestCommit = null;
+            _commitSinceLine = null;
             _highestPrivate = null;
+            _standsStill = false;
             ResetRateTracker();
             lock (_tail) { _tail.Clear(); }
 
+            // GOLDWOLF_FULL_LOG=1: every line goes into the file, as before.
+            _thinner = _isPrepareMode ? null : new LogThinner(WriteLogLine, Environment.GetEnvironmentVariable("GOLDWOLF_FULL_LOG") == "1");
             WriteLogLine($"[launcher] start: {Path.GetFileName(engineExePath)} {string.Join(' ', arguments)}");
 
             process.OutputDataReceived += (_, e) => HandleLine(e.Data);
@@ -232,7 +242,11 @@ public sealed partial class EngineSessionService : IDisposable
                 {
                     var sample = SystemMemory.Sample(process);
                     _lastSample = sample;
-                    _lowestCommit = Math.Min(_lowestCommit ?? double.MaxValue, sample.CommitHeadroomGb);
+                    lock (_tail)
+                    {
+                        _commitSinceLine = Math.Min(_commitSinceLine ?? double.MaxValue, sample.CommitHeadroomGb);
+                    }
+
                     if (sample.ProcessPrivateGb is double pv)
                     {
                         _highestPrivate = Math.Max(_highestPrivate ?? 0, pv);
@@ -321,10 +335,33 @@ public sealed partial class EngineSessionService : IDisposable
         }
 
         _lastOutputUtc = DateTime.UtcNow;
-        WriteLogLine(line);
+        if (_thinner is { } thinner)
+        {
+            thinner.Add(line, _lastOutputUtc);
+        }
+        else
+        {
+            WriteLogLine(line);
+        }
+
+        if (line.StartsWith("oldwolf stall | the picture stands still", StringComparison.Ordinal))
+        {
+            _standsStill = true;
+            _thinner?.WriteLastMinute();
+        }
+        else if (line.StartsWith("oldwolf stall | the picture moves again", StringComparison.Ordinal))
+        {
+            _standsStill = false;
+        }
 
         lock (_tail)
         {
+            if (_commitSinceLine is double commit)
+            {
+                _lowestCommit = Math.Min(_lowestCommit ?? double.MaxValue, commit);
+                _commitSinceLine = null;
+            }
+
             _tail.Enqueue(line);
             while (_tail.Count > 300)
             {
@@ -454,8 +491,12 @@ public sealed partial class EngineSessionService : IDisposable
             _lastSample,
             _lowestCommit,
             _highestPrivate,
-            tail));
+            tail,
+            StoodStill: _standsStill,
+            CommitHeadroomAfterLastLineGb: _commitSinceLine,
+            ProcessId: _ownedPid));
 
+        _thinner?.WriteLastMinute();
         if (!_isPrepareMode || code != 0)
         {
             WriteLogLine(report.LogBlock);

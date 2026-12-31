@@ -730,8 +730,102 @@ pub(crate) static REBIND_WAITS: AtomicU64 = AtomicU64::new(0);
 /// the bind timeline only ever signals increasing values.
 static SUBMIT: Mutex<()> = Mutex::new(());
 
+/// Whether somebody submits or binds right now.
+pub(crate) fn submit_taken() -> bool {
+    matches!(SUBMIT.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+}
+
+/// Whether a writer holds the core-memory mapping table right now.
+pub(crate) fn table_taken() -> bool {
+    matches!(TABLE.try_read(), Err(std::sync::TryLockError::WouldBlock))
+}
+
+/// Whether the hot-VRAM lock is held right now.
+pub(crate) fn hot_taken() -> bool {
+    hot::taken()
+}
+
+/// Whether `own-vram` holds its exchange lock (`SHOP`) right now.
+pub(crate) fn shop_taken() -> bool {
+    hot::shop_taken()
+}
+
+/// Whether the beside sparse-bind lock is held right now.
+pub(crate) fn beside_taken() -> bool {
+    beside::taken()
+}
+
 pub(crate) fn submit_lock() -> std::sync::MutexGuard<'static, ()> {
     SUBMIT.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn queue_idle_lock_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OLDWOLF_QUEUE_IDLE_LOCK").is_none_or(|v| v != "0"))
+}
+
+/// Serializes `vkQueueWaitIdle` on `gpu.queue` / `gpu.lanes` against concurrent
+/// sparse binds and `own-vram` submits (`OLDWOLF_QUEUE_IDLE_LOCK=0` reverts).
+pub(crate) fn queue_idle_lock() -> Option<std::sync::MutexGuard<'static, ()>> {
+    (enabled() && queue_idle_lock_enabled()).then(submit_lock)
+}
+
+pub(super) fn sparse_bind_diag() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OLDWOLF_SPARSE_BIND_DIAG").is_none_or(|v| v != "0"))
+}
+
+fn format_sparse_bind_error(
+    lane: &str,
+    error: ash::vk::Result,
+    regions: usize,
+    pieces: usize,
+    waits: usize,
+    elapsed_ns: u64,
+    probe: Option<std::result::Result<u64, ash::vk::Result>>,
+) -> (String, bool) {
+    let probe_lost = matches!(probe, Some(Err(ash::vk::Result::ERROR_DEVICE_LOST)));
+    let lost = error == ash::vk::Result::ERROR_DEVICE_LOST || probe_lost;
+    let probe_text = match probe {
+        Some(Ok(v)) => format!("ok({v})"),
+        Some(Err(e)) => format!("err({e:?})"),
+        None => "none".to_string(),
+    };
+    let line = format!(
+        "oldwolf core memory sparse bind failed | {lane}{error:?} ms={:.2} regions={regions} pieces={pieces} waits={waits} sem={probe_text} lost={lost}",
+        elapsed_ns as f64 / 1e6,
+    );
+    (line, lost)
+}
+
+/// Logs sparse bind failure context, probes the timeline semaphore to tell
+/// whether the device is already lost, and reports to `gpu.faults` on loss.
+/// Returns `true` when the device appears lost.
+pub(super) fn report_sparse_bind_error(
+    gpu: &Gpu,
+    lane: &'static str,
+    error: ash::vk::Result,
+    semaphore: Option<ash::vk::Semaphore>,
+    regions: usize,
+    pieces: usize,
+    waits: usize,
+    elapsed_ns: u64,
+) -> bool {
+    if !sparse_bind_diag() {
+        eprintln!("oldwolf core memory sparse bind failed | {lane}{error:?}");
+        return false;
+    }
+    // SAFETY: plain read-only query of our own timeline semaphore.
+    let probe = semaphore.map(|s| unsafe { gpu.device.get_semaphore_counter_value(s) });
+    let (line, lost) = format_sparse_bind_error(lane, error, regions, pieces, waits, elapsed_ns, probe);
+    eprintln!("{line}");
+    if lost {
+        let op = if lane.is_empty() { "vkQueueBindSparse(main)" } else { "vkQueueBindSparse(beside)" };
+        gpu.faults.report(op, |out| {
+            let _ = std::io::Write::write_fmt(out, format_args!("{line}\n"));
+        });
+    }
+    lost
 }
 
 /// Scratch memory that every page of a region's sparse buffer without a live
@@ -1666,7 +1760,11 @@ fn zero_fill(gpu: &Gpu, fills: Vec<Arc<Buffer>>, after: Option<(ash::vk::Semapho
 /// it can read, with `NEW_PAGES_BESIDE` ([`beside::new_pages`] is for what comes after).
 fn bind_pending(gpu: &Arc<Gpu>) -> Option<(ash::vk::Semaphore, u64)> {
     let (mut aside, mut news) = (Vec::new(), beside::News::default());
-    let bound = bind_most(gpu, &mut aside, &mut news);
+    let mut device_lost = false;
+    let bound = bind_most(gpu, &mut aside, &mut news, &mut device_lost);
+    if device_lost {
+        return bound;
+    }
     beside::send_new(gpu, news);
     if !aside.is_empty() {
         beside::send(gpu, aside);
@@ -1675,7 +1773,12 @@ fn bind_pending(gpu: &Arc<Gpu>) -> Option<(ash::vk::Semaphore, u64)> {
 }
 
 /// `later`, `news`: the binds that are not in it.
-fn bind_most(gpu: &Arc<Gpu>, later: &mut Vec<Bind>, news: &mut beside::News) -> Option<(ash::vk::Semaphore, u64)> {
+fn bind_most(
+    gpu: &Arc<Gpu>,
+    later: &mut Vec<Bind>,
+    news: &mut beside::News,
+    device_lost: &mut bool,
+) -> Option<(ash::vk::Semaphore, u64)> {
     use ash::vk;
     let at = std::time::Instant::now();
     let (ops, behind_work, ordered) = {
@@ -2010,7 +2113,10 @@ fn bind_most(gpu: &Arc<Gpu>, later: &mut Vec<Bind>, news: &mut beside::News) -> 
             Some((semaphore, value))
         }
         Err(error) => {
-            fail(&error);
+            for (region, _) in &plans {
+                region.break_up();
+            }
+            *device_lost = report_sparse_bind_error(gpu, "", error, Some(semaphore), infos.len(), pieces, wait_sems.len(), called);
             None
         }
     }
@@ -5999,5 +6105,37 @@ pub(crate) mod tests {
         assert!(copy_a_ok && copy_b_ok, "256KiB cross-section vkCmdCopyBuffer 4GiB->36GiB failed");
         assert!(lo_intact && lo7_intact, "low-32-bit sentinel page corrupted!");
         Ok(())
+    }
+
+    #[test]
+    fn sparse_bind_diag_and_queue_idle_lock_format_and_defaults() {
+        assert!(queue_idle_lock_enabled());
+        assert!(sparse_bind_diag());
+        let (line, lost) = format_sparse_bind_error(
+            "",
+            ash::vk::Result::ERROR_UNKNOWN,
+            2,
+            17,
+            1,
+            2_500_000,
+            Some(Err(ash::vk::Result::ERROR_DEVICE_LOST)),
+        );
+        assert!(lost);
+        assert!(line.contains("ERROR_UNKNOWN"));
+        assert!(line.contains("regions=2 pieces=17 waits=1"));
+        assert!(line.contains("sem=err(ERROR_DEVICE_LOST) lost=true"));
+
+        let (line2, lost2) = format_sparse_bind_error(
+            "beside: ",
+            ash::vk::Result::ERROR_UNKNOWN,
+            1,
+            4,
+            0,
+            500_000,
+            Some(Ok(42)),
+        );
+        assert!(!lost2);
+        assert!(line2.contains("beside: ERROR_UNKNOWN"));
+        assert!(line2.contains("sem=ok(42) lost=false"));
     }
 }

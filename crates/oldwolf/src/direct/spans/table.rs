@@ -13,9 +13,9 @@ pub(super) trait Stretch {
     fn holds(&self) -> bool;
 }
 
-const ROOM: usize = 512;
+const ROOM: usize = 2048;
 const GRANULE_BITS: u32 = 16;
-const PLACE_BITS: u32 = 12;
+const PLACE_BITS: u32 = 14;
 
 struct Kept<S> {
     stretch: S,

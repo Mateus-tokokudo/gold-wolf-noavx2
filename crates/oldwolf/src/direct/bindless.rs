@@ -3941,6 +3941,45 @@ impl Prepared {
         self.cache_path.as_deref()
     }
 
+    /// What it takes and hands over, as (input, location) in order. None if two
+    /// of its variables share a place, so that the place does not name one.
+    fn io_places(&self) -> Option<Vec<(bool, u32)>> {
+        let mut places: Vec<_> = self.io_vars.iter().map(|v| (v.1, v.2)).collect();
+        places.sort_unstable();
+        places.windows(2).all(|w| w[0] != w[1]).then_some(places)
+    }
+
+    /// Whether a pipeline made with `other` in this one's place gets all it
+    /// reads: the descriptors, the root words and what the stages hand over.
+    /// The root words may stand elsewhere: which one of `other` is which one
+    /// here, for [`remap_push_indices`]. Empty when all are in their places.
+    pub(super) fn fits(&self, other: &Self) -> Option<Vec<(u32, u32)>> {
+        let same = self.stage == other.stage
+            && (self.dynamic_tables || !other.dynamic_tables)
+            && self.io_places().is_some_and(|own| Some(own) == other.io_places())
+            && self.colors == other.colors
+            && self.writes_depth == other.writes_depth
+            // Each constant sampler has its own place, whichever program names it.
+            && other.samplers.iter().all(|s| self.samplers.contains(s));
+        if !same {
+            return None;
+        }
+        let mut here = std::collections::HashMap::new();
+        for p in &other.push {
+            let own = self.push.iter().find(|q| (q.slot, q.root, q.dword, q.offset) == (p.slot, p.root, p.dword, p.offset))?;
+            here.insert(p.index, own.index);
+        }
+        if !other.table_uses.iter().all(|&(i, at)| here.get(&i).is_some_and(|&own| self.table_uses.contains(&(own, at)))) {
+            return None;
+        }
+        let mut moved: Vec<_> = here.into_iter().map(|(i, own)| (other.push_base + i, self.push_base + own)).collect();
+        moved.sort_unstable();
+        if moved.iter().all(|(from, to)| from == to) {
+            moved.clear();
+        }
+        Some(moved)
+    }
+
     /// Read shader metadata for the offline graphics PSO builder.
     pub(crate) fn load_cached_file(path: &std::path::Path) -> Option<Result<Self, String>> {
         Self::read_metadata(path).map(|entry| entry.map(|mut program| {
@@ -4447,7 +4486,228 @@ pub(super) fn compute_memory_stats() -> [u64; 3] {
     ]
 }
 
+/// Remap constant push-constant array indices in `OpAccessChain` on the
+/// `PushConstant` block variable from `old_word` to `new_word`.
+pub(super) fn remap_push_indices(words: &mut Vec<u32>, map: &[(u32, u32)]) -> bool {
+    if words.len() < 5 || words[0] != 0x0723_0203 {
+        return false;
+    }
+    let mut u32_ty = None;
+    let mut push_var = None;
+    let mut const_val = std::collections::HashMap::<u32, u32>::new();
+    let mut val_const = std::collections::HashMap::<u32, u32>::new();
+    let mut first_fn = None;
+    let mut i = 5;
+    while i < words.len() {
+        let n = (words[i] >> 16) as usize;
+        if n == 0 || i + n > words.len() {
+            return false;
+        }
+        let op = (words[i] & 0xFFFF) as u16;
+        let a = &words[i + 1..i + n];
+        match (op, a) {
+            (21, &[id, 32, 0]) => u32_ty = Some(id),
+            (43, &[ty, id, val]) if Some(ty) == u32_ty => {
+                const_val.insert(id, val);
+                val_const.entry(val).or_insert(id);
+            }
+            (59, &[_, id, 9, ..]) => {
+                if push_var.is_some() {
+                    return false;
+                }
+                push_var = Some(id);
+            }
+            (54, _) if first_fn.is_none() => first_fn = Some(i),
+            _ => {}
+        }
+        i += n;
+    }
+    let (Some(u32_ty), Some(push_var), Some(insert_at)) = (u32_ty, push_var, first_fn) else {
+        return false;
+    };
+    let lookup: std::collections::HashMap<u32, u32> = map.iter().copied().collect();
+    let mut new_consts = Vec::<u32>::new();
+    let mut target_id = std::collections::HashMap::<u32, u32>::new();
+    for &(_, new_val) in map {
+        let cid = *val_const.entry(new_val).or_insert_with(|| {
+            let id = words[3];
+            words[3] += 1;
+            new_consts.extend([(4u32 << 16) | 43, u32_ty, id, new_val]);
+            id
+        });
+        target_id.insert(new_val, cid);
+    }
+    let mut ac_patches = Vec::<(usize, u32)>::new();
+    let mut i = insert_at;
+    while i < words.len() {
+        let n = (words[i] >> 16) as usize;
+        if n == 0 || i + n > words.len() {
+            return false;
+        }
+        let op = (words[i] & 0xFFFF) as u16;
+        if (op == 65 || op == 66) && n >= 6 && words[i + 3] == push_var {
+            let idx_id = words[i + 5];
+            let Some(&old_val) = const_val.get(&idx_id) else {
+                return false;
+            };
+            let Some(&new_val) = lookup.get(&old_val) else {
+                return false;
+            };
+            let &new_cid = target_id.get(&new_val).unwrap();
+            ac_patches.push((i + 5, new_cid));
+        }
+        i += n;
+    }
+    if ac_patches.is_empty() {
+        return false;
+    }
+    for (pos, cid) in ac_patches {
+        words[pos] = cid;
+    }
+    if !new_consts.is_empty() {
+        words.splice(insert_at..insert_at, new_consts);
+    }
+    true
+}
+
+/// Which live-switchable SPIR-V optimizations are active for a background pipeline variant.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(in crate::direct) struct VariantFlags {
+    pub(in crate::direct) uniform: bool,
+    pub(in crate::direct) packed: bool,
+}
+
+impl VariantFlags {
+    pub(in crate::direct) fn slot_index(self) -> Option<usize> {
+        match (self.uniform, self.packed) {
+            (false, false) => None,
+            (true, false) => Some(0),
+            (false, true) => Some(1),
+            (true, true) => Some(2),
+        }
+    }
+
+    pub(in crate::direct) fn key_tag(self) -> &'static [u8] {
+        match (self.uniform, self.packed) {
+            (true, false) => b"uniform tables v1",
+            (false, true) => b"packed fields v1",
+            (true, true) => b"uniform+packed v1",
+            (false, false) => b"",
+        }
+    }
+
+    pub(in crate::direct) fn log_name(self) -> &'static str {
+        match (self.uniform, self.packed) {
+            (true, false) => "uniform tables",
+            (false, true) => "packed fields",
+            (true, true) => "uniform+packed",
+            (false, false) => "original",
+        }
+    }
+}
+
+/// An optional pipeline built only for a program the frame actually uses.
+/// Its owner keeps both handles until all recorded work has retired.
+#[derive(Default)]
+pub(in crate::direct) struct VariantSlot {
+    queued: AtomicBool,
+    ready: OnceLock<OwnedPipeline>,
+}
+
+impl VariantSlot {
+    pub(in crate::direct) fn select(&self, original: vk::Pipeline, enqueue: impl FnOnce()) -> vk::Pipeline {
+        if let Some(made) = self.ready.get() {
+            return made.handle;
+        }
+        if !self.queued.load(Ordering::Relaxed) && !self.queued.swap(true, Ordering::Relaxed) {
+            enqueue();
+        }
+        original
+    }
+
+    /// As [`Self::publish`], without its line in the log.
+    pub(in crate::direct) fn hand_over(&self, gpu: Arc<Gpu>, handle: vk::Pipeline) {
+        let _ = self.ready.set(OwnedPipeline::new(gpu, handle));
+    }
+
+    pub(in crate::direct) fn publish(&self, gpu: Arc<Gpu>, handle: vk::Pipeline, flags: VariantFlags, name: &str) {
+        let _ = self.ready.set(OwnedPipeline::new(gpu, handle));
+        static MADE_UNIFORM: AtomicU64 = AtomicU64::new(0);
+        static MADE_PACKED: AtomicU64 = AtomicU64::new(0);
+        let counter = if flags.packed { &MADE_PACKED } else { &MADE_UNIFORM };
+        let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 4 || n.is_power_of_two() {
+            eprintln!("oldwolf {} | ready={n} last={name}", flags.log_name());
+        }
+    }
+}
+
+/// Optional live-switchable background pipeline variants for one graphics handle.
+pub(in crate::direct) struct GraphicsVariants {
+    can_uniform: bool,
+    can_packed: bool,
+    slots: [VariantSlot; 3],
+}
+
+impl GraphicsVariants {
+    pub(in crate::direct) fn for_name(name: &str) -> Option<Box<Self>> {
+        let can_uniform = uniform_candidate(name);
+        let can_packed = super::packed_fields::candidate(name);
+        (can_uniform || can_packed).then(|| Box::new(Self {
+            can_uniform,
+            can_packed,
+            slots: Default::default(),
+        }))
+    }
+
+    pub(in crate::direct) fn active(&self) -> VariantFlags {
+        VariantFlags {
+            uniform: self.can_uniform && crate::live::on(crate::live::Id::UniformTables),
+            packed: self.can_packed && crate::live::on(crate::live::Id::PackedFields),
+        }
+    }
+
+    pub(in crate::direct) fn slot(&self, flags: VariantFlags) -> Option<&VariantSlot> {
+        flags.slot_index().map(|i| &self.slots[i])
+    }
+}
+
+struct ComputeVariants {
+    can_uniform: bool,
+    can_packed: bool,
+    /// `[pack64_active][variant_slot]`
+    slots: [[VariantSlot; 3]; 2],
+}
+
+impl ComputeVariants {
+    fn for_name(name: &str) -> Option<Box<Self>> {
+        let can_uniform = uniform_candidate(name);
+        let can_packed = super::packed_fields::candidate(name);
+        (can_uniform || can_packed).then(|| Box::new(Self {
+            can_uniform,
+            can_packed,
+            slots: Default::default(),
+        }))
+    }
+
+    fn active(&self) -> VariantFlags {
+        VariantFlags {
+            uniform: self.can_uniform && crate::live::on(crate::live::Id::UniformTables),
+            packed: self.can_packed && crate::live::on(crate::live::Id::PackedFields),
+        }
+    }
+}
+
+pub(in crate::direct) fn uniform_candidate(name: &str) -> bool {
+    // Frame 7817, >= 40 us total per name and >= 4 candidate broadcast
+    // sites. The name only limits compile work. Each module must prove
+    // uniformity again after all runtime patches, regardless of its name.
+    static PROGRAMS: OnceLock<std::collections::HashSet<&str>> = OnceLock::new();
+    PROGRAMS.get_or_init(|| include_str!("uniform_tables.txt").lines().collect()).contains(name)
+}
+
 pub(super) struct NativeCompute {
+    variants: Option<Box<ComputeVariants>>,
     gpu: Arc<Gpu>,
     layout: vk::PipelineLayout,
     noop: vk::Pipeline,
@@ -4932,8 +5192,18 @@ pub(crate) fn create_compute_vk(
     mut words: Vec<u32>,
     flags: vk::PipelineCreateFlags,
 ) -> std::result::Result<(vk::Pipeline, bool), (vk::Result, String)> {
-    let device = &gpu.device;
     gpu.buffer_views.bound(&mut words);
+    create_bound_compute(gpu, layout, vk_cache, words, flags)
+}
+
+fn create_bound_compute(
+    gpu: &Gpu,
+    layout: vk::PipelineLayout,
+    vk_cache: vk::PipelineCache,
+    mut words: Vec<u32>,
+    flags: vk::PipelineCreateFlags,
+) -> std::result::Result<(vk::Pipeline, bool), (vk::Result, String)> {
+    let device = &gpu.device;
     if crate::live::on(crate::live::Id::PlainTexels) {
         let plain = super::halves::plain_texels(&mut words);
         if plain != 0 {
@@ -5011,6 +5281,7 @@ impl NativeCompute {
             threads,
             gpu,
             layout,
+            variants: None,
             noop: vk::Pipeline::null(),
             cache: None,
             shared: None,
@@ -5078,6 +5349,7 @@ impl NativeCompute {
         }
         Self {
             threads: p.threads,
+            variants: ComputeVariants::for_name(&name),
             gpu: gpu.clone(),
             layout,
             noop,
@@ -5449,19 +5721,61 @@ impl NativeCompute {
         });
     }
 
+    fn packed_words(&self) -> std::result::Result<Vec<u32>, String> {
+        let source = self.spirv_words(false)?;
+        let mut words = super::pack64::load_or_build(&self.name, self.cache_path.as_deref(), &source)?;
+        super::own_memory::any_frame(&self.name, &mut words);
+        if crate::live::on(crate::live::Id::GpuShaderCleanup) {
+            super::gpu_fps::cleanup_spirv(&mut words);
+        }
+        Ok(words)
+    }
+
+    pub(super) fn variant_pipeline(
+        self: &Arc<Self>, compiler: &ComputeCompiler, original: vk::Pipeline, packed64: bool,
+    ) -> vk::Pipeline {
+        let Some(variants) = &self.variants else { return original };
+        if original == self.noop {
+            return original;
+        }
+        let flags = variants.active();
+        let Some(idx) = flags.slot_index() else { return original };
+        variants.slots[usize::from(packed64)][idx].select(original, || {
+            compiler.queue_uniform(self.word_count(), CompileTarget::VariantCompute(self.clone(), packed64, flags));
+        })
+    }
+
+    fn build_variant(&self, packed64: bool, flags: VariantFlags) {
+        let Some(variants) = &self.variants else { return };
+        let Some(idx) = flags.slot_index() else { return };
+        let Ok(mut words) = (if packed64 { self.packed_words() } else { self.load_spirv(false) }) else { return };
+        let forwarded = if flags.packed { super::packed_fields::forward(&mut words) } else { 0 };
+        let saved = if flags.uniform {
+            self.gpu.buffer_views.bound_uniform(&mut words)
+        } else {
+            self.gpu.buffer_views.bound(&mut words);
+            0
+        };
+        if (flags.packed && !flags.uniform && forwarded == 0)
+            || (flags.uniform && !flags.packed && saved == 0)
+            || (flags.uniform && flags.packed && saved == 0 && forwarded == 0)
+        {
+            return;
+        }
+        let cache = self.cache.as_ref().map_or(vk::PipelineCache::null(), |c| c.compile_handle());
+        match create_bound_compute(&self.gpu, self.layout, cache, words, compute_pipeline_flags()) {
+            Ok((pipeline, hit)) => {
+                if let Some(cache) = &self.cache { cache.note_live_result(hit); }
+                variants.slots[usize::from(packed64)][idx].publish(self.gpu.clone(), pipeline, flags, &self.name);
+            }
+            Err((_, why)) => eprintln!("oldwolf {} | keeping original {}: {why}", flags.log_name(), self.name),
+        }
+    }
+
     pub(super) fn pack64_pipeline(&self) -> Result<vk::Pipeline> {
         self.pack64_pipeline
             .get_or_init(|| {
-                let source = self.spirv_words(false)?;
-                let mut words = super::pack64::load_or_build(
-                    &self.name,
-                    self.cache_path.as_deref(),
-                    &source,
-                )?;
-                super::own_memory::any_frame(&self.name, &mut words);
-                if crate::live::on(crate::live::Id::GpuShaderCleanup) {
-                    super::gpu_fps::cleanup_spirv(&mut words);
-                }
+                let words = self.packed_words()?;
                 let cache = self
                     .cache
                     .as_ref()
@@ -5858,7 +6172,10 @@ impl Drop for NativeCompute {
 }
 
 #[derive(Clone)]
-enum CompileTarget {
+pub(in crate::direct) enum CompileTarget {
+    VariantCompute(Arc<NativeCompute>, bool, VariantFlags),
+    VariantGraphics(Arc<super::graphics::native::NativeGraphics>, VariantFlags),
+    ShortGraphics(Arc<super::graphics::native::NativeGraphics>),
     Compute(Arc<NativeCompute>),
     ComputeUpgrade(Arc<NativeCompute>),
     BoundedCompute(Arc<NativeCompute>),
@@ -5874,6 +6191,9 @@ impl CompileTarget {
             format!("{kind} words={} file={file}", p.word_count())
         };
         match self {
+            Self::VariantCompute(p, _, flags) => compute(flags.log_name(), p),
+            Self::VariantGraphics(p, flags) => p.compile_label(flags.log_name()),
+            Self::ShortGraphics(p) => p.compile_label("short graphics"),
             Self::Compute(p) => compute("compute", p),
             Self::ComputeUpgrade(p) => compute("compute upgrade", p),
             Self::BoundedCompute(p) => compute("compute bounded", p),
@@ -5966,6 +6286,27 @@ impl ComputeCompiler {
                         crate::pipeline_cache::set_current_thread_boost(boosted);
                         let (told, started) = (job.target.clone(), std::time::Instant::now());
                         match job.target {
+                            CompileTarget::VariantCompute(program, packed64, flags) => {
+                                let limiter = crate::pipeline_cache::compile_limiter();
+                                if limiter.can_afford_upgrade(job.words) {
+                                    let _permit = limiter.acquire_kind(crate::pipeline_cache::CompileKind::Normal(job.words));
+                                    program.build_variant(packed64, flags);
+                                }
+                            }
+                            CompileTarget::VariantGraphics(program, flags) => {
+                                let limiter = crate::pipeline_cache::compile_limiter();
+                                if limiter.can_afford_upgrade(job.words) {
+                                    let _permit = limiter.acquire_kind(crate::pipeline_cache::CompileKind::Normal(job.words));
+                                    program.build_variant(flags);
+                                }
+                            }
+                            // Few, and each is worth milliseconds of a frame: no
+                            // look at the memory that is left, as for the others.
+                            CompileTarget::ShortGraphics(program) => {
+                                let _permit = crate::pipeline_cache::compile_limiter()
+                                    .acquire_kind(crate::pipeline_cache::CompileKind::Normal(job.words));
+                                program.build_short();
+                            }
                             CompileTarget::Compute(program) => {
                                 let needs_upgrade = program.build_initial(false);
                                 if needs_upgrade
@@ -6104,6 +6445,19 @@ impl ComputeCompiler {
         {
             eprintln!("oldwolf world PSO enqueue failed | {error:#}");
         }
+    }
+
+    // Lower priority than the original pipelines, including world warmup.
+    pub(in crate::direct) fn queue_uniform(&self, words: usize, target: CompileTarget) {
+        let (lock, cv) = &*self.state;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if q.closed || words >= crate::pipeline_cache::GIANT_WORDS {
+            return;
+        }
+        q.seq += 1;
+        let seq = q.seq;
+        q.jobs.push(Reverse(CompileJob { priority: 4, words, seq, target }));
+        cv.notify_one();
     }
 
     pub(super) fn enqueue(&self, program: Arc<NativeCompute>) {

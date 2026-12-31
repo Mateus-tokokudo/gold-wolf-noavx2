@@ -1127,13 +1127,13 @@ public partial class MainWindow : Window
             _hangTimer.Stop();
             UpdateAmbientAnimation();
 
+            _lastCrashReport = report;
             if (_inPrepareFlow)
             {
-                HandlePrepareStepEnded(exitCode, stoppedByUser);
+                HandlePrepareStepEnded(exitCode, stoppedByUser, report);
                 return;
             }
 
-            _lastCrashReport = report;
             RefreshAllState();
             if (report.IsNormalExit)
             {
@@ -1159,7 +1159,7 @@ public partial class MainWindow : Window
         });
     }
 
-    private void HandlePrepareStepEnded(int exitCode, bool stoppedByUser)
+    private void HandlePrepareStepEnded(int exitCode, bool stoppedByUser, ExitReport report)
     {
         if (_prepareCancelled)
         {
@@ -1228,7 +1228,9 @@ public partial class MainWindow : Window
         _settings.PrepareStepIndex = _activePrepareStep;
         _settings.Save(_paths.SettingsPath);
         SetPrepareNotice(
-            Loc.T("Preparation stopped with an error. Progress so far is kept; press Resume to continue."),
+            // The summary knows why (disk full, wrong game version, memory): without it the player cannot fix it.
+            Loc.T("Preparation stopped with an error. Progress so far is kept; press Resume to continue.")
+                + $"\n{Loc.T(report.Headline)} {Loc.T(report.Detail)}",
             CheckLevel.Block,
             showKillButton: false);
         UpdatePrepareButtons(running: false);

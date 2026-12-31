@@ -453,9 +453,36 @@ pub(crate) fn note_bind(is: [bool; 5]) {
     LAST_BIND.store(is.iter().enumerate().map(|(at, &on)| u64::from(on) << at).sum(), Relaxed);
 }
 
+/// A picture went to the window and no work has gone to the main queue since.
+static PRESENTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Submits behind a bind that waits for work not done: those that were the first
+/// after a present, how many of them stood 1 ms or more in the driver, and the same
+/// of the others. While the driver has the screen alone they do not stand at all
+/// (2026-12-31, runs of five players), in a window they do.
+pub(crate) static WINDOW_BINDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// A picture has just gone to the window, on the main queue. With `BATCH_AFTER_PRESENT`
+/// a batch of no work follows it at once, so that no bind is the first thing behind it.
+///
+/// # Safety
+/// The caller owns the main queue, as for the present itself.
+pub(crate) unsafe fn presented(gpu: &Gpu) {
+    PRESENTED.store(true, Relaxed);
+    if !crate::live::on(crate::live::Id::BatchAfterPresent) {
+        return;
+    }
+    let Some(nothing) = crate::guest::core_memory::host_flush(gpu, gpu.family) else { return };
+    let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(nothing)];
+    let batch = [vk::SubmitInfo2::default().command_buffer_infos(&commands)];
+    // SAFETY: a barrier recorded once for any number of submits; nothing waits for it.
+    if unsafe { gpu.device.queue_submit2(gpu.queue, &batch, vk::Fence::null()) }.is_ok() {
+        PRESENTED.store(false, Relaxed);
+    }
+}
+
 /// Says what a submit was like that stood long in the driver.
 #[cold]
-fn long_submit(took: std::time::Duration, bound: bool, into_vram: bool, batches: usize, behind: (u64, u64)) {
+fn long_submit(took: std::time::Duration, bound: bool, into_vram: bool, batches: usize, behind: (u64, u64), first: bool) {
     let add = |part: usize, n: u64| SUBMIT_PARTS[part].fetch_add(n, Relaxed);
     if bound {
         add(9, 1);
@@ -468,7 +495,7 @@ fn long_submit(took: std::time::Duration, bound: bool, into_vram: bool, batches:
     let n = SAID.fetch_add(1, Relaxed);
     if took.as_millis() >= 5 && (n < 60 || n.is_multiple_of(50)) {
         eprintln!(
-            "oldwolf long submit | n={n} ms={:.1} bind_in_front={} binds_so_far={} into_vram={} batches={batches} batches_not_done_before={} after={} last_bind={}",
+            "oldwolf long submit | n={n} ms={:.1} bind_in_front={} binds_so_far={} into_vram={} batches={batches} batches_not_done_before={} after={} last_bind={} first_after_present={}",
             took.as_secs_f64() * 1e3, u8::from(bound), SUBMIT_PARTS[6].load(Relaxed), u8::from(into_vram),
             behind.0, behind.1,
             {
@@ -476,6 +503,7 @@ fn long_submit(took: std::time::Duration, bound: bool, into_vram: bool, batches:
                 let names = ["waits_for_work", "exchange", "hot_pages", "title", "in_order"];
                 names.iter().enumerate().filter(|(at, _)| is >> at & 1 != 0).map(|(_, name)| *name).collect::<Vec<_>>().join("+")
             },
+            u8::from(first),
         );
     }
 }
@@ -838,12 +866,18 @@ unsafe fn submit_to(
     let at = submit_part(4, at);
     let mut result = submit();
     let took = submit_part(5, at) - at;
+    let first = aside.is_none() && PRESENTED.swap(false, Relaxed);
+    if bound.is_some() && LAST_BIND.load(Relaxed) & 1 != 0 {
+        let of = if first { 0 } else { 2 };
+        WINDOW_BINDS[of].fetch_add(1, Relaxed);
+        WINDOW_BINDS[of + 1].fetch_add(u64::from(took >= std::time::Duration::from_millis(1)), Relaxed);
+    }
     if took >= std::time::Duration::from_millis(1) {
         SUBMIT_PARTS[8].fetch_add(1, Relaxed);
         let now = if last == 0 { 0 } else { crate::guest::core_memory::work_counter(gpu) };
         long_submit(
             took, bound.is_some(), into_vram.is_some(), infos.len(),
-            (last.saturating_sub(done), last.saturating_sub(now)),
+            (last.saturating_sub(done), last.saturating_sub(now)), first,
         );
     }
     if crate::image_memory::shared_budget() {
@@ -1530,6 +1564,16 @@ pub(crate) fn reclaim_idle_buffers() {
     if residency() {
         let _time = timing::measure(timing::Phase::Residency);
         evict(&mut CACHE.lock().unwrap_or_else(|e| e.into_inner()), true);
+    }
+}
+
+/// Idle buffer reclaim that does not wait for `CACHE`. The buffers that go lock
+/// the memory pools: never call it with a pool locked (`Gpu::pools_unlocked`).
+pub(crate) fn try_reclaim_idle_buffers() {
+    if residency()
+        && let Ok(mut cache) = CACHE.try_lock()
+    {
+        evict(&mut cache, true);
     }
 }
 

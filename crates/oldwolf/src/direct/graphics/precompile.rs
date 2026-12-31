@@ -468,14 +468,21 @@ fn compile_one(gpu: &crate::gpu::Gpu, cache: vk::PipelineCache, job: &Job, ordin
         unsafe { gpu.device.destroy_pipeline(pipeline, None) };
     }
     phase("probe graphics cache");
-    let noopt = std::env::var_os("OLDWOLF_GFX_PRECOMPILE_NOOPT").is_some_and(|v| v == "1");
-    let cached = (gpu.pipeline_cache_control && !noopt)
-        .then(|| native::create_vk_graphics_pipeline(gpu, recipe, cache, cache_only).ok()).flatten();
+    let env_noopt = std::env::var_os("OLDWOLF_GFX_PRECOMPILE_NOOPT").is_some_and(|v| v == "1");
+    let retry_noopt = crate::pipeline_journal::needs_noopt(recipe.crash_key())?;
+    let noopt = env_noopt || retry_noopt;
+    let probe_flags = if retry_noopt {
+        cache_only | vk::PipelineCreateFlags::DISABLE_OPTIMIZATION
+    } else {
+        cache_only
+    };
+    let cached = (gpu.pipeline_cache_control && !env_noopt)
+        .then(|| native::create_vk_graphics_pipeline(gpu, recipe, cache, probe_flags).ok()).flatten();
     let (pipe, graphics_hit) = if let Some((pipe, _)) = cached {
         (pipe, true)
     } else {
         phase("compile graphics pipeline");
-        // `OLDWOLF_GFX_PRECOMPILE_NOOPT=1`: build as the game's fast path does, no cache probe (driver crash tests).
+        // `OLDWOLF_GFX_PRECOMPILE_NOOPT=1` or post-crash `retry_noopt`: compile without driver optimization.
         eprintln!("oldwolf precompile build | crash_key={} words={} noopt={noopt}", recipe.crash_key(), recipe.word_count());
         native::create_vk_graphics_pipeline(gpu, recipe, cache,
             if noopt { vk::PipelineCreateFlags::DISABLE_OPTIMIZATION } else { vk::PipelineCreateFlags::empty() })
@@ -561,13 +568,33 @@ fn checkpoint_key(vk_key: [u8; 32], vs_id: [u8; 32], ps_id: [u8; 32]) -> [u8; 32
     *key.finalize().as_bytes()
 }
 
+/// The list of the launcher (`OLDWOLF_GRAPHICS_PRECOMPILE_CATALOG`), which goes
+/// before the one in here.
+fn catalog_of_the_launcher() -> Option<PathBuf> {
+    std::env::var_os("OLDWOLF_GRAPHICS_PRECOMPILE_CATALOG")
+        .filter(|value| value != "0" && !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// The programs of the pipelines that [`run`] builds from a list. It cannot
+/// translate one, so all of them have to have their file by then.
+pub(crate) fn listed_programs() -> Result<HashSet<[u8; 32]>> {
+    programs_of(catalog_of_the_launcher().as_deref())
+}
+
+fn programs_of(launcher: Option<&Path>) -> Result<HashSet<[u8; 32]>> {
+    let mut all = read_embedded_world()?;
+    if let Some(path) = launcher {
+        all.extend(read_catalog(path)?);
+    }
+    Ok(all.iter().flat_map(|r| [Some(r.vs_hash), r.ps_hash]).flatten().collect())
+}
+
 /// Builds the recorded graphics catalog with durable, keyed cache checkpoints.
 pub(crate) fn run() -> Result<()> {
     let start = std::time::Instant::now();
     let cache_dir = crate::direct::pipeline::shader_directory()?.join("native");
-    let custom_cat = std::env::var_os("OLDWOLF_GRAPHICS_PRECOMPILE_CATALOG")
-        .filter(|value| value != "0" && !value.is_empty())
-        .map(PathBuf::from);
+    let custom_cat = catalog_of_the_launcher();
     let (records, cat_desc) = match custom_cat {
         Some(path) => (read_catalog(&path)?, path.display().to_string()),
         None if crate::programs::enabled() => {
@@ -775,7 +802,10 @@ pub(crate) fn run() -> Result<()> {
                 scope.spawn(|| loop {
                     let index = next.fetch_add(1, Ordering::Relaxed);
                     let Some(job) = batch.get(index) else { break };
-                    let result = match known.map(|known| holds(&gpu, known, &job.recipe, true)) {
+                    let result = match known
+                        .filter(|_| !crate::pipeline_journal::needs_noopt(job.recipe.crash_key()).unwrap_or(false))
+                        .map(|known| holds(&gpu, known, &job.recipe, true))
+                    {
                         Some(Ok(true)) => Ok(None),
                         _ => compile_one(&gpu, cache.handle, job, first + index + 1).map(Some),
                     };
@@ -911,6 +941,140 @@ mod tests {
         assert_eq!(loaded[0].inputs[0].name, "POSITION");
         assert!(loaded[0].rect);
         assert!(loaded[0].depth_bounds);
+
+        // What is only on the launcher's list is translated too.
+        let (without, with) = (programs_of(None).unwrap(), programs_of(Some(&path)).unwrap());
+        assert!(!without.contains(&rec.vs_hash) && with.contains(&rec.vs_hash) && with.contains(&[0x22; 32]));
+        assert!(without.is_subset(&with));
+    }
+
+    /// Translates and builds the states of a list (`OLDWOLF_GRAPHICS_PRECOMPILE_CATALOG`)
+    /// whose programs are named in the file `OLDWOLF_LIST_PAIRS`, 16 digits of each
+    /// and one pair a line, from the title's own `OLDWOLF_GAME_SHADERS`. Only the
+    /// one pipeline whose key begins with `OLDWOLF_ONLY_VK`, if that is set.
+    /// `OLDWOLF_WITH=<prefix>=<options>`: that program with these options.
+    #[test]
+    #[ignore = "needs a card and the title's shaders.rpf"]
+    fn gpu_states_of_the_list_are_built() -> Result<()> {
+        crate::programs::with_clean(states_of_the_list_are_built)
+    }
+
+    fn env_of(name: &str) -> Result<String> {
+        std::env::var(name).with_context(|| name.to_owned())
+    }
+
+    fn states_of_the_list_are_built() -> Result<()> {
+        let other = env_of("OLDWOLF_WITH").unwrap_or_default();
+        let env = env_of;
+        let named: HashSet<String> = fs::read_to_string(env("OLDWOLF_LIST_PAIRS")?)?.lines().map(str::to_owned).collect();
+        let hex = |hash: &[u8; 32]| blake3::Hash::from_bytes(*hash).to_hex()[..16].to_owned();
+        let pair = |r: &RecordedGraphicsPso| format!("{} {}", hex(&r.vs_hash), r.ps_hash.as_ref().map_or("none".to_owned(), hex));
+        let mut records = read_catalog(&catalog_of_the_launcher().context("no list")?)?;
+        records.retain(|r| named.contains(&pair(r)));
+        let mut wanted: HashSet<[u8; 32]> = records.iter().flat_map(|r| [Some(r.vs_hash), r.ps_hash]).flatten().collect();
+        println!("states={} pairs={} programs={}", records.len(), named.len(), wanted.len());
+        let dir = crate::direct::pipeline::shader_directory()?.join("native");
+        fs::create_dir_all(&dir)?;
+        let archive = fs::read(env("OLDWOLF_GAME_SHADERS")?)?;
+        let mut shaders = HashMap::new();
+        for record in victory_game::sgd5::records(&archive) {
+            let Some(bytes) = record.unpack() else { continue };
+            let hash = *blake3::hash(&bytes).as_bytes();
+            if !wanted.remove(&hash) { continue; }
+            let clock = std::time::Instant::now();
+            let options = other.split_once('=').filter(|o| hex(&hash).starts_with(o.0)).map(|o| o.1.to_owned());
+            match crate::programs::with_options(options, || Prepared::load_unthrottled(&dir, &bytes)) {
+                Ok(made) => {
+                    println!("program {} words={} ms={}", hex(&hash), made.load_words().map_or(0, |w| w.len()), clock.elapsed().as_millis());
+                    shaders.insert(hash, Arc::new(made));
+                }
+                Err(why) => println!("program {} refused: {why}", hex(&hash)),
+            }
+        }
+        println!("programs that are not in the archive: {}", wanted.len());
+        crate::pipeline_journal::install_exception_handler();
+        let gpu = crate::gpu::Gpu::open()?;
+        let eds = native::eds_enabled(&gpu);
+        let (_, layout, _, _, _) = bindless::create_layout(&gpu, bindless::CANONICAL_VIEWS)?;
+        let cache = unsafe { gpu.device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)? };
+        let mut seen = HashSet::new();
+        for rec in &records {
+            let Some(vs) = shaders.get(&rec.vs_hash).cloned() else { continue };
+            let ps = rec.ps_hash.and_then(|h| shaders.get(&h).cloned());
+            if rec.ps_hash.is_some() != ps.is_some() { continue; }
+            let (vk_key, recipe) = native::build_recipe_from_recorded(&gpu, layout, rec, vs, ps, eds)?;
+            if !seen.insert(vk_key) { continue; }
+            let (words, vk) = (recipe.word_count(), blake3::Hash::from_bytes(vk_key).to_hex());
+            println!("{} vk={vk} words={words}", pair(rec));
+            if let Ok(out) = std::env::var("OLDWOLF_ISA_OUT") {
+                what_the_card_runs(&gpu, cache, &recipe, &format!("{out}\\{}", &vk[..16]))?;
+                continue;
+            }
+            if std::env::var("OLDWOLF_ONLY_VK").is_ok_and(|only| !vk.starts_with(&only)) { continue; }
+            let clock = std::time::Instant::now();
+            let hit = compile_one(&gpu, cache, &Job { key: vk_key, recipe, shaders: pair(rec) }, seen.len());
+            println!("  hit={hit:?} ms={}", clock.elapsed().as_millis());
+        }
+        println!("pipelines={}", seen.len());
+        Ok(())
+    }
+
+    /// The second translation of a program (`programs::short`) reads and writes
+    /// what the first does, and is the shorter one. `OLDWOLF_CONTAINERS=<folder>`
+    /// with the title's programs.
+    #[test]
+    #[ignore = "needs programs of the title"]
+    fn a_second_translation_fits_where_the_first_was() {
+        let folder = std::env::var_os("OLDWOLF_CONTAINERS").expect("OLDWOLF_CONTAINERS");
+        let mut looked = 0;
+        for file in fs::read_dir(folder).unwrap() {
+            let container = fs::read(file.unwrap().path()).unwrap();
+            if crate::programs::short(&blake3::hash(&container).to_hex()).is_none() { continue; }
+            let dir = tempfile::tempdir().unwrap();
+            let load = || crate::programs::with_clean(|| Prepared::load_unthrottled(dir.path(), &container)).unwrap();
+            let (first, short) = (load(), crate::programs::with_short(load));
+            println!("words {} -> {}", first.word_count(), short.word_count());
+            println!("table_uses {} -> {}, push {} -> {}, dynamic {} -> {}", first.table_uses.len(), short.table_uses.len(),
+                first.push_dwords, short.push_dwords, first.dynamic_tables, short.dynamic_tables);
+            println!("io {:?} -> {:?}", first.io_vars, short.io_vars);
+            assert_ne!(first.cached_path(), short.cached_path());
+            let roots = first.fits(&short).unwrap();
+            println!("root words moved {roots:?}");
+            let mut words = short.load_words().unwrap();
+            assert!(roots.is_empty() || crate::direct::bindless::remap_push_indices(&mut words, &roots));
+            if let Some(out) = std::env::var_os("OLDWOLF_SHORT_OUT") {
+                let bytes = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
+                let name = blake3::hash(&container).to_hex()[..16].to_owned();
+                fs::write(std::path::Path::new(&out).join(format!("{name}.first.spv")), bytes(&first.load_words().unwrap())).unwrap();
+                fs::write(std::path::Path::new(&out).join(format!("{name}.short.spv")), bytes(&words)).unwrap();
+            }
+            assert!(short.word_count() * 3 < first.word_count() * 2);
+            looked += 1;
+        }
+        assert!(looked > 0);
+    }
+
+    /// The registers, scratch memory and code of a pipeline's pixel program on
+    /// this card, its code to `<out>.isa.txt`.
+    fn what_the_card_runs(gpu: &crate::gpu::Gpu, cache: vk::PipelineCache, recipe: &GraphicsRecipe, out: &str) -> Result<()> {
+        let info = gpu.shader_info.as_ref().context("no VK_AMD_shader_info")?;
+        let clock = std::time::Instant::now();
+        let (pipeline, _) = native::create_vk_graphics_pipeline(gpu, recipe, cache, vk::PipelineCreateFlags::empty()).map_err(|(_, why)| why)?;
+        let ms = clock.elapsed().as_millis();
+        let stage = vk::ShaderStageFlags::FRAGMENT;
+        // SAFETY: the pipeline just made, which nothing uses.
+        let (stats, code) = unsafe { (info.get_shader_info_statistics(pipeline, stage)?, info.get_shader_info_disassembly(pipeline, stage)?) };
+        let used = stats.resource_usage;
+        let code = String::from_utf8_lossy(&code);
+        println!(
+            "  card vgpr={} sgpr={} scratch={} lines={} image={} buffer={} scratch_ops={} ms={ms}",
+            used.num_used_vgprs, used.num_used_sgprs, used.scratch_mem_usage_in_bytes, code.lines().count(),
+            code.matches("image_").count(), code.matches("buffer_load").count(), code.matches("scratch_").count(),
+        );
+        fs::write(format!("{out}.isa.txt"), &*code)?;
+        // SAFETY: as above.
+        unsafe { gpu.device.destroy_pipeline(pipeline, None) };
+        Ok(())
     }
 
     #[test]

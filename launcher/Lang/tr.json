@@ -160,6 +160,7 @@
   "Engine profile": "Motor profili",
   "The graphics card ran out of memory.": "Ekran kartı belleği (VRAM) doldu.",
   "Close other apps that use the GPU (browsers with video, overlays) and try again. Make a report if this keeps happening.": "Ekran kartı kullanan diğer uygulamaları (video açık tarayıcı, overlay vb.) kapatıp tekrar dene. Sorun sürerse rapor oluştur.",
+  "The game was frozen when it closed.": "Oyun kapandığında donmuş durumdaydı.",
   "The PC ran out of memory (RAM + page file).": "PC belleği doldu (RAM + sanal bellek).",
   "Close heavy background apps and set a larger page file on an SSD, then restart the PC.": "Arka plandaki ağır programları kapat, SSD'de daha büyük sanal bellek (pagefile) ayarla ve PC'yi yeniden başlat.",
   "The graphics driver reset or crashed.": "Ekran kartı sürücüsü sıfırlandı ya da çöktü.",

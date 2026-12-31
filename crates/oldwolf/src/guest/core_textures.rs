@@ -132,6 +132,8 @@ pub(crate) static REFUSED_SPANS: AtomicU64 = AtomicU64::new(0);
 /// only pages of one allocation (one view), and a texture often spans the
 /// views of several 64 KiB physical page runs (was: error 87, `tex_refused`).
 /// On a piece that will not take it, the pieces done go back to read-write.
+/// Where they are to be read-write, the rest of them still get it: nobody comes
+/// back for what lies behind a page that is gone.
 fn protect(start: u64, end: u64, protection: PAGE_PROTECTION_FLAGS) -> bool {
     let mut old: PAGE_PROTECTION_FLAGS = 0;
     // Most lie in one view. Over more than one it changes nothing and says no.
@@ -140,6 +142,7 @@ fn protect(start: u64, end: u64, protection: PAGE_PROTECTION_FLAGS) -> bool {
         return true;
     }
     let mut done: Vec<(u64, u64)> = Vec::new();
+    let mut all = true;
     let mut at = start;
     while at < end {
         let mut info = MEMORY_BASIC_INFORMATION::default();
@@ -159,6 +162,11 @@ fn protect(start: u64, end: u64, protection: PAGE_PROTECTION_FLAGS) -> bool {
                     info.State, info.Protect, info.Type, info.AllocationBase as u64
                 );
             }
+            if protection == PAGE_READWRITE {
+                all = false;
+                at = piece_end;
+                continue;
+            }
             for &(s, e) in &done {
                 let mut old: PAGE_PROTECTION_FLAGS = 0;
                 // SAFETY: as above; undoing our own change.
@@ -169,7 +177,7 @@ fn protect(start: u64, end: u64, protection: PAGE_PROTECTION_FLAGS) -> bool {
         done.push((at, piece_end));
         at = piece_end;
     }
-    true
+    all
 }
 
 fn page_range(start: u64, end: u64) -> (u64, u64) {
@@ -1044,6 +1052,16 @@ pub(crate) fn ended() -> u64 {
     ENDED.load(Acquire)
 }
 
+/// Whether the list of loads in flight is held right now.
+pub(crate) fn loads_taken() -> bool {
+    matches!(ACTIVE.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+}
+
+/// Whether pages change their protection for a watch right now.
+pub(crate) fn pages_taken() -> bool {
+    matches!(PAGES.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+}
+
 /// Where the host is loading something now, to ask [`landing_in`].
 pub(crate) fn active() -> Vec<(u64, u64)> {
     ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -1062,19 +1080,43 @@ pub(crate) fn landing(address: u64, size: u64) -> bool {
 
 /// The title changed the protection of `address..+size`, or the memory is
 /// going away: watches over it stop arming (the pages are not ours to
-/// protect any more).
+/// protect any more). What else they have read-only goes back to read-write:
+/// it stays where it is, and when such a watch goes it opens nothing.
 pub(crate) fn unmanaged(address: usize, size: usize) {
     if size == 0 || !enabled() && !super::core_memory::hot::running() {
         return;
     }
     let (start, end) = page_range(address as u64, address as u64 + size as u64);
+    let_go(start, end);
+}
+
+fn let_go(start: u64, end: u64) {
     let _active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
     super::core_memory::hot::protected(start, end);
-    over(start, end, |watch| {
+    // Not from inside of `over`, which `open_own` looks up again.
+    let mut found = Vec::new();
+    over(start, end, |watch| found.push(watch.clone()));
+    let common = common();
+    for watch in &found {
         let _gate = watch.gate();
+        let mut keep = Vec::new();
+        let pages = common.then(|| PAGES.lock().unwrap_or_else(|e| e.into_inner()));
         watch.released.store(true, Release);
-        watch.armed.store(false, Release);
-    });
+        if !watch.armed.swap(false, AcqRel) {
+            continue;
+        }
+        // One found by its section can lie at other addresses altogether.
+        let rest = [(watch.start, watch.end.min(start)), (watch.start.max(end), watch.end)];
+        for (from, to) in rest.into_iter().filter(|(from, to)| from < to) {
+            if common {
+                open_own(from, to, &mut keep);
+            } else {
+                protect(from, to, PAGE_READWRITE);
+            }
+        }
+        drop(pages);
+        rest.into_iter().filter(|(from, to)| from < to).for_each(|(from, to)| opened_here(from, to));
+    }
 }
 
 /// First store into an armed texture's pages: mark it, pages read-write.
@@ -1104,7 +1146,10 @@ unsafe extern "system" fn fault(info: *mut EXCEPTION_POINTERS) -> i32 {
     let mut owners = Vec::new();
     let common = common();
     let mut found = Vec::new();
+    // One found by its section alone opens its own addresses and not this one.
+    let mut here = false;
     over(address, address + 1, |watch| {
+        here |= !watch.quiet && (watch.start..watch.end).contains(&address);
         watch.writes.fetch_add(1, AcqRel);
         if tells_all {
             owners.extend(watch.owner.get().cloned());
@@ -1136,6 +1181,11 @@ unsafe extern "system" fn fault(info: *mut EXCEPTION_POINTERS) -> i32 {
         return CONTINUE_EXECUTION;
     }
     tell(owners);
+    if ours && !here && !again(address) {
+        // Read-only for nobody here: tried again it would come back for ever.
+        FAULTS.fetch_add(1, Relaxed);
+        return CONTINUE_SEARCH;
+    }
     if ours {
         FAULTS.fetch_add(1, Relaxed);
         CONTINUE_EXECUTION
@@ -1199,6 +1249,138 @@ mod tests {
         let faults = FAULTS.load(Relaxed);
         unsafe { (base as *mut u8).add(0x2000).write_volatile(1) };
         assert_eq!(FAULTS.load(Relaxed), faults);
+        // SAFETY: our own allocation.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    fn is_read_only(at: u64) -> bool {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: plain query.
+        assert_ne!(unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) }, 0);
+        assert!(info.Protect == PAGE_READONLY || info.Protect == PAGE_READWRITE, "{:#x}", info.Protect);
+        info.Protect == PAGE_READONLY
+    }
+
+    /// The title maps another page over the end of a texture (or changes its
+    /// protection). What of the texture lies before and behind that is nobody's
+    /// then, and must take a store after the texture is gone (0.1.4: a file was
+    /// unpacked into such a page).
+    #[test]
+    fn core_texture_watch_leaves_no_page_read_only_beside_a_remapping() {
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        const SIZE: usize = 256 << 10;
+        for mode in [0, 2] {
+            crate::live::set_for_test(crate::live::Id::WatchShared, mode);
+            // SAFETY: plain committed read-write memory owned by the test.
+            let base = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as u64;
+            assert_ne!(base, 0);
+            // The last small page of one 64 KiB page, all of the next one, the first of a third.
+            let one = watch(base + 0xf000, 0x1_2000).expect("read-write pages");
+            one.detiled();
+            assert!(is_read_only(base + 0xf000) && is_read_only(base + 0x2_0000));
+            let_go(base + 0x1_0000, base + 0x2_0000);
+            assert!(one.dirty() && one.released());
+            assert!(!is_read_only(base + 0xf000), "mode {mode}: before what went");
+            assert!(!is_read_only(base + 0x2_0000), "mode {mode}: behind what went");
+            assert!(is_read_only(base + 0x1_0000), "what the title changes itself is left to it");
+            drop(one);
+            // SAFETY: the test's own memory.
+            unsafe { (base as *mut u8).add(0xf000).write_volatile(7) };
+
+            if mode == 2 {
+                // Another texture that needs the page keeps it, and hears of a store.
+                let other = watch(base + 0x3_0000, 0x1000).expect("read-write pages");
+                other.detiled();
+                let two = watch(base + 0x3_0000, 0x2000).expect("one page of it is the other one's");
+                two.detiled();
+                let_go(base + 0x3_1000, base + 0x3_2000);
+                drop(two);
+                assert!(is_read_only(base + 0x3_0000) && !other.dirty());
+                // SAFETY: as above; the store faults once and is let through.
+                unsafe { (base as *mut u8).add(0x3_0000).write_volatile(7) };
+                assert!(other.dirty());
+            }
+            // SAFETY: our own allocation.
+            unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+        }
+        crate::live::set_for_test(crate::live::Id::WatchShared, 0);
+    }
+
+    /// A store into a read-only page that no watch lies over, though one lies
+    /// over the same memory at another address: that one hears of it, and the
+    /// store is not sent back to the page for ever.
+    #[test]
+    fn core_texture_watch_of_another_address_does_not_hold_a_store() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD;
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        const SIZE: usize = 64 << 10;
+        const SECTION: u64 = 0x7e57_0239;
+        // SAFETY: a section and two views of the test's own.
+        let (section, one, two) = unsafe {
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, SIZE as u32, std::ptr::null());
+            assert!(!section.is_null());
+            (section, MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE), MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE))
+        };
+        let (a, b) = (one.Value as u64, two.Value as u64);
+        assert!(a != 0 && b != 0);
+        for at in [a, b] {
+            crate::guest::mapped::map(at as usize, at as usize + SIZE, SECTION, 0);
+        }
+        let store = |at: u64| {
+            // SAFETY: zeroed is a valid record.
+            let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+            record.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+            record.NumberParameters = 2;
+            (record.ExceptionInformation[0], record.ExceptionInformation[1]) = (1, at as usize);
+            let mut info = EXCEPTION_POINTERS { ExceptionRecord: &mut record, ContextRecord: std::ptr::null_mut() };
+            // SAFETY: what the system would pass.
+            unsafe { fault(&mut info) }
+        };
+        for mode in [0, 2] {
+            crate::live::set_for_test(crate::live::Id::WatchShared, mode);
+            let watch = watch(a + 0x4000, 0x2000).expect("read-write pages");
+            watch.detiled();
+            // Its own page: heard and opened.
+            assert_eq!(store(a + 0x4000), -1);
+            assert!(watch.dirty() && !is_read_only(a + 0x4000));
+            watch.detiled();
+            assert!(!watch.dirty());
+            // The same bytes at the other address, read-only for nobody.
+            assert!(protect(b + 0x4000, b + 0x5000, PAGE_READONLY));
+            assert_eq!(store(b + 0x4000), 0, "mode {mode}: who comes behind decides");
+            assert!(watch.dirty(), "mode {mode}: it heard of the store");
+            assert!(protect(b + 0x4000, b + 0x5000, PAGE_READWRITE));
+            // Opened by another thread meanwhile: the store is made again.
+            assert_eq!(store(b + 0x4000), -1);
+        }
+        crate::live::set_for_test(crate::live::Id::WatchShared, 0);
+        for (at, view) in [(a, one), (b, two)] {
+            crate::guest::mapped::unmap(at as usize);
+            // SAFETY: our own view.
+            unsafe { UnmapViewOfFile(view) };
+        }
+        // SAFETY: our own section.
+        unsafe { CloseHandle(section) };
+    }
+
+    /// Some of a texture's pages are gone when it lets go of the rest.
+    #[test]
+    fn core_texture_watch_opens_what_lies_behind_a_hole() {
+        let _alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        const SIZE: usize = 64 << 10;
+        // SAFETY: plain committed read-write memory owned by the test.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as u64;
+        assert_ne!(base, 0);
+        let watch = watch(base, 0x8000).expect("read-write pages");
+        watch.detiled();
+        // SAFETY: one page of our own goes, and nobody is told.
+        assert_ne!(unsafe { VirtualFree((base + 0x3000) as *mut _, 0x1000, windows_sys::Win32::System::Memory::MEM_DECOMMIT) }, 0);
+        mark_host_write(base as usize, 0x8000, None);
+        assert!(!is_read_only(base) && !is_read_only(base + 0x2000));
+        assert!(!is_read_only(base + 0x4000) && !is_read_only(base + 0x7000), "behind the hole");
+        drop(watch);
         // SAFETY: our own allocation.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }

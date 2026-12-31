@@ -1,5 +1,6 @@
 using System.Diagnostics.Eventing.Reader;
 using System.Globalization;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -26,7 +27,10 @@ public static partial class ExitSummary
         double? LowestCommitHeadroomGb,
         double? HighestPrivateGb,
         IReadOnlyList<string> LogTail,
-        int? DriverResetCountOverride = null);
+        int? DriverResetCountOverride = null,
+        bool StoodStill = false,
+        double? CommitHeadroomAfterLastLineGb = null,
+        int? ProcessId = null);
 
     [GeneratedRegex(@"os error (?<code>\d+)", RegexOptions.IgnoreCase)]
     private static partial Regex OsErrorRegex();
@@ -105,11 +109,51 @@ public static partial class ExitSummary
         }
     }
 
+    /// Where Windows says the program stopped: the module and the offset in it, never a path.
+    private static string? FaultingModule(DateTime sinceUtc, int processId)
+    {
+        try
+        {
+            string since = sinceUtc.AddSeconds(-5).ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
+            var query = new EventLogQuery("Application", PathType.LogName,
+                $"*[System[Provider[@Name='Application Error'] and (EventID=1000) and TimeCreated[@SystemTime>='{since}']]]");
+            using var reader = new EventLogReader(query);
+            for (EventRecord? e = reader.ReadEvent(); e is not null; e = reader.ReadEvent())
+            {
+                using (e)
+                {
+                    // Program, version, stamp, module, version, stamp, code, offset, process.
+                    string Field(int i) => i < e.Properties.Count
+                        ? Convert.ToString(e.Properties[i].Value, CultureInfo.InvariantCulture) ?? string.Empty
+                        : string.Empty;
+                    static bool Hex(string s, out ulong v) => ulong.TryParse(
+                        s.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? s[2..] : s,
+                        NumberStyles.HexNumber, CultureInfo.InvariantCulture, out v);
+                    if (Hex(Field(8), out ulong pid) && pid == (ulong)processId && Hex(Field(7), out ulong offset))
+                    {
+                        return $"{Path.GetFileName(Field(3))}+0x{offset:x} (0x{Field(6)})";
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return null;
+    }
+
     public static ExitReport Build(Input input)
     {
         var inv = CultureInfo.InvariantCulture;
         uint code = unchecked((uint)input.ExitCode);
         string meaning = Codes.TryGetValue(code, out string? m) ? m : "unexpected exit code";
+        // Whoever ends a frozen game leaves code 0 behind: that is no normal exit.
+        bool frozen = input.StoodStill && !input.StoppedByUser;
+        if (frozen && code == 0)
+        {
+            meaning = "closed while it was frozen";
+        }
 
         var osCodes = new SortedSet<int>();
         var hresults = new SortedSet<uint>();
@@ -118,6 +162,7 @@ public static partial class ExitSummary
         bool outOfDeviceMem = false;
         bool precompileDiskFull = false;
         bool precompileWrongVersion = false;
+        bool changedGameExe = false;
 
         foreach (string line in input.LogTail)
         {
@@ -165,9 +210,14 @@ public static partial class ExitSummary
             {
                 precompileWrongVersion = true;
             }
+
+            if (line.Contains("off: unknown build hash", StringComparison.OrdinalIgnoreCase))
+            {
+                changedGameExe = true;
+            }
         }
 
-        int resets = input.StoppedByUser || code == 0
+        int resets = input.StoppedByUser || (code == 0 && !frozen)
             ? 0
             : (input.DriverResetCountOverride ?? DriverResets(input.StartedUtc));
 
@@ -182,19 +232,25 @@ public static partial class ExitSummary
                 || hresults.Overlaps([0x887A0005u, 0x887A0006u, 0x887A0007u])
                 || code is 0x887A0005 or 0x887A0006 or 0x887A0007);
 
-        bool isNormal = input.StoppedByUser || code == 0;
+        bool isNormal = input.StoppedByUser || (code == 0 && !frozen);
         string headline;
         string detail;
 
         if (isNormal)
         {
-            headline = input.StoppedByUser ? "Game stopped." : "Game closed normally.";
+            headline = !input.StoppedByUser ? "Game closed normally."
+                : input.StoodStill ? "Game stopped. The picture was frozen." : "Game stopped.";
             detail = string.Empty;
         }
         else if (precompileWrongVersion)
         {
             headline = "These game files are a different version.";
             detail = "The game folder does not match the supported build. Check that you selected the right game folder.";
+        }
+        else if (changedGameExe && input.RunTime < TimeSpan.FromMinutes(1))
+        {
+            headline = "The game's program file is not the original one.";
+            detail = "game_scarlett_master.exe differs from the supported 1.0.2.1 file. It may be patched or damaged. Put the original file back and try again.";
         }
         else if (precompileDiskFull || osCodes.Contains(112) || osCodes.Contains(39))
         {
@@ -221,6 +277,11 @@ public static partial class ExitSummary
             headline = "The engine stopped after an internal error.";
             detail = "Make a report zip to collect the logs on your desktop. Your Windows user name is removed automatically.";
         }
+        else if (frozen)
+        {
+            headline = "The game was frozen when it closed.";
+            detail = "Make a report zip to collect the logs on your desktop. Your Windows user name is removed automatically.";
+        }
         else
         {
             headline = $"The game closed unexpectedly (exit code 0x{code:X8}).";
@@ -233,17 +294,32 @@ public static partial class ExitSummary
         sb.AppendLine(string.Create(inv, $"exit code: {input.ExitCode} (0x{code:X8}) = {meaning}"));
         sb.AppendLine(string.Create(inv, $"ran for: {(int)input.RunTime.TotalMinutes} min {input.RunTime.Seconds} s"));
         sb.AppendLine("stopped by: " + (input.StoppedByUser ? "the user" : "itself"));
+        if (input.StoodStill)
+        {
+            sb.AppendLine("picture: stood still when the game ended");
+        }
+
         if (input.LastSample is MemorySnapshot s)
         {
             string priv = s.ProcessPrivateGb is double p ? p.ToString("0.0", inv) + " GB" : "--";
             sb.AppendLine(string.Create(inv,
                 $"memory: process {priv} (peak {input.HighestPrivateGb ?? 0:0.0} GB), free RAM {s.FreePhysicalGb:0.0} GB, commit left {s.CommitHeadroomGb:0.0} GB (lowest {input.LowestCommitHeadroomGb ?? s.CommitHeadroomGb:0.0} GB)"));
+            if (input.CommitHeadroomAfterLastLineGb is double late && late < (input.LowestCommitHeadroomGb ?? s.CommitHeadroomGb) - 1.0)
+            {
+                // Windows copies a program that crashed while it writes its report, all its memory with it.
+                sb.AppendLine(string.Create(inv, $"commit left after the engine's last line: {late:0.0} GB (Windows copies a crashed game for its report)"));
+            }
+
             sb.AppendLine(string.Create(inv, $"PC: RAM {s.TotalPhysicalGb:0} GB, commit limit {s.CommitLimitGb:0} GB"));
         }
 
         if (!isNormal)
         {
             sb.AppendLine("GPU driver resets (event 4101): " + (resets < 0 ? "could not read" : resets.ToString(inv)));
+            if (code >= 0x80000000 && input.ProcessId is int pid && FaultingModule(input.StartedUtc, pid) is string where)
+            {
+                sb.AppendLine("Windows says it stopped in: " + where);
+            }
         }
 
         if (osCodes.Count > 0 || hresults.Count > 0 || panicLine is not null || deviceLost)

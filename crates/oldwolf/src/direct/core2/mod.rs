@@ -30,6 +30,7 @@ mod record;
 mod refresh;
 mod retire;
 mod slots;
+mod still;
 mod sync_track;
 mod targets;
 pub(super) mod reuse;
@@ -106,6 +107,11 @@ pub(super) fn enter_order_thread() {
 /// Whether the current thread is the core 2 order thread.
 pub(super) fn on_order_thread() -> bool {
     IN_ORDER.with(|flag| flag.get())
+}
+
+/// The oldest batch the card has not finished, and how far everybody is.
+pub(super) fn unfinished_batch() -> String {
+    still::unfinished()
 }
 
 /// This thread records for core 2: textures are refreshed at submit.
@@ -879,6 +885,7 @@ impl Core {
                 shared.spawn_recorder(&mut jobs);
             }
         }
+        still::watch(&shared);
         println!(
             "oldwolf core2 | recorders={} segment={} | one order, title stores on the GPU",
             recorders(),
@@ -1034,9 +1041,12 @@ impl Core {
         }
         let d = &shared.gpu.device;
         unsafe {
-            let _ = d.queue_wait_idle(shared.gpu.queue);
-            if let Some((queue, _)) = shared.gpu.lanes {
-                let _ = d.queue_wait_idle(queue);
+            {
+                let _submit = crate::guest::core_memory::queue_idle_lock();
+                let _ = d.queue_wait_idle(shared.gpu.queue);
+                if let Some((queue, _)) = shared.gpu.lanes {
+                    let _ = d.queue_wait_idle(queue);
+                }
             }
             crate::guest::core_memory::aside_ends(&shared.gpu);
             lock(&shared.mail).clear();
@@ -1304,6 +1314,11 @@ fn report(shared: &Shared, frame: u64) {
         per[handed + 6], per[handed + 7], per[handed + 8], per[handed + 9], ms(handed + 10), per[handed + 11],
         per[handed + 12] / per[handed + 8].max(f64::MIN_POSITIVE), per[handed + 13], per[handed + 14],
         per[after_use], per[after_use + 1], per[after_use + 2], per[after_use + 3], per[after_use + 4],
+    );
+    let window = crate::copy_backing::WINDOW_BINDS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
+    eprintln!(
+        "oldwolf binds and the window | frame={frame} screen={} | submits behind a waiting bind: first after a present={:.3} long={:.3} others={:.3} long={:.3}",
+        crate::wsi::screen_now(), window[0], window[1], window[2], window[3],
     );
     let lists = crate::guest::core_memory::LISTS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
     let adj = crate::guest::core_memory::LISTS_ADJ.each_ref().map(|n| n.load(Ordering::Relaxed));

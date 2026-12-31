@@ -45,6 +45,7 @@ pub mod render;
 pub mod ring;
 pub mod sync;
 pub mod tables;
+pub mod turn;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -639,6 +640,9 @@ pub unsafe fn apply_with_config(
             println!("surgical recomp [sync]: {replaced} of 5 lock/MPMC/streaming-bit functions replaced in Rust");
             tracing::info!(replaced, "surgical recomp [sync]: active");
         }
+        // SAFETY: delegated to caller.
+        let turns = unsafe { turn::apply(base, size, &mut pool) };
+        println!("surgical recomp [turn]: {turns} of 2 waits for a turn give the processor away");
     }
     if cfg.render {
         // SAFETY: delegated to caller.
@@ -876,6 +880,8 @@ mod tests {
             ("vic_AlignUpRel", alloc::ALIGN_UP_REL_RVA, alloc::ALIGN_UP_REL_PROLOGUE),
             ("vic_ComputeLodScale", lod::COMPUTE_LOD_SCALE_RVA, lod::COMPUTE_LOD_SCALE_PROLOGUE),
             ("vic_GetLodMultipliers", lod::GET_LOD_MULTIPLIERS_RVA, lod::GET_LOD_MULTIPLIERS_PROLOGUE),
+            ("the wait for a turn, pushing", turn::PUSH_LOOP_RVA, turn::PUSH_LOOP),
+            ("the wait for a turn, draining", turn::DRAIN_LOOP_RVA, turn::DRAIN_LOOP),
         ] {
             let slice = rva_bytes(rva, expected.len());
             assert_eq!(slice, expected, "{name} prologue mismatch at {rva:#x}");

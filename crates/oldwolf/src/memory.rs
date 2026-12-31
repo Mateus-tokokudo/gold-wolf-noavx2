@@ -1047,8 +1047,17 @@ impl Buffer {
             })
             .with_context(|| format!("no memory type supports required flags {required:?}; candidate mask 0x{candidates:x}"))?;
         let mut selected_memory_type = memory_type;
+        let allow_over_floor = !crate::copy_backing::vram_headroom_active()
+            || !matches!(placement, Placement::Local | Placement::CopyLocal | Placement::Scratch);
         let mut span = if pool_local && dedicated_requirements.requires_dedicated_allocation == vk::FALSE {
-            gpu.local_buffer_pool.lock().unwrap_or_else(|e| e.into_inner()).take(gpu, selected_memory_type, requirements, map_owned, allocation_kind)?
+            gpu.local_buffer_pool.lock().unwrap_or_else(|e| e.into_inner()).take(
+                gpu,
+                selected_memory_type,
+                requirements,
+                map_owned,
+                allocation_kind,
+                allow_over_floor,
+            )?
         } else {
             None
         };
@@ -1101,7 +1110,7 @@ impl Buffer {
                                 gpu.local_buffer_pool
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
-                                    .take(gpu, host_type, requirements, false, host_kind)?
+                                    .take(gpu, host_type, requirements, false, host_kind, true)?
                             } else {
                                 None
                             };
@@ -1136,6 +1145,7 @@ impl Buffer {
                     Ok(memory) => {
                         buffer.memory = memory;
                         buffer.allocation_bytes = size_bytes;
+                        0
                     }
                     Err(host_error)
                         if spilled_local && !crate::guest::is_device_lost(&host_error) =>
@@ -1143,17 +1153,37 @@ impl Buffer {
                         spilled_local = false;
                         allocation_kind = AllocationKind::LocalBuffer;
                         buffer.allocation_kind = allocation_kind;
-                        let fallback = allocation.memory_type_index(memory_type);
-                        buffer.memory = gpu
-                            .allocate_memory(&fallback, allocation_kind)
-                            .with_context(|| {
-                                format!("system-memory local buffer spill failed: {host_error:#}")
-                            })?;
-                        buffer.allocation_bytes = size_bytes;
+                        let local_span = if pool_local
+                            && crate::image_memory::small_buffer_pool_on()
+                            && dedicated_requirements.requires_dedicated_allocation == vk::FALSE
+                        {
+                            gpu.local_buffer_pool
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take(gpu, memory_type, requirements, false, allocation_kind, true)
+                                .ok()
+                                .flatten()
+                        } else {
+                            None
+                        };
+                        if let Some(span) = local_span {
+                            buffer.memory = span.memory;
+                            let off = span.offset;
+                            buffer.local_span = Some(span);
+                            off
+                        } else {
+                            let fallback = allocation.memory_type_index(memory_type);
+                            buffer.memory = gpu
+                                .allocate_memory(&fallback, allocation_kind)
+                                .with_context(|| {
+                                    format!("system-memory local buffer spill failed: {host_error:#}")
+                                })?;
+                            buffer.allocation_bytes = size_bytes;
+                            0
+                        }
                     }
                     Err(error) => return Err(error),
                 }
-                0
             };
             gpu.device
                 .bind_buffer_memory(handle, buffer.memory, offset)

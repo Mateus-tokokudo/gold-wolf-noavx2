@@ -639,13 +639,30 @@ impl Runtime {
         ensure!(meshlets > 0, "zero meshlets");
         let started = Instant::now();
         let publication = guest_addr.and_then(|ga| crate::guest::watch_publication(ga, size).ok());
-        let entry = Arc::new(TopologyCache::new(
+        self.reclaim_for_allocation_pressure(frame);
+        let entry = match TopologyCache::new(
             &self.gpu,
             meshlets,
             size as u32,
-            publication,
+            publication.clone(),
             frame,
-        )?);
+        ) {
+            Ok(entry) => Arc::new(entry),
+            Err(error)
+                if crate::image_memory::small_buffer_pool_on()
+                    && crate::copy_backing::allocation_error(&error)
+                    && self.evict_idle_now(frame) > 0 =>
+            {
+                Arc::new(TopologyCache::new(
+                    &self.gpu,
+                    meshlets,
+                    size as u32,
+                    publication,
+                    frame,
+                )?)
+            }
+            Err(error) => return Err(error),
+        };
         self.keep(key, &entry, started, frame);
         Ok(entry)
     }
@@ -686,11 +703,64 @@ impl Runtime {
         let started = Instant::now();
         let publication = guest_addr.and_then(|ga| crate::guest::watch_publication(ga, size).ok());
         let commands = copies::table_size(groups);
-        let entry = Arc::new(TopologyCache::table(
-            &self.gpu, topology.meshlets, shift, commands, topology.source_size, publication, frame,
-        )?);
+        self.reclaim_for_allocation_pressure(frame);
+        let entry = match TopologyCache::table(
+            &self.gpu, topology.meshlets, shift, commands, topology.source_size, publication.clone(), frame,
+        ) {
+            Ok(entry) => Arc::new(entry),
+            Err(error)
+                if crate::image_memory::small_buffer_pool_on()
+                    && crate::copy_backing::allocation_error(&error)
+                    && self.evict_idle_now(frame) > 0 =>
+            {
+                Arc::new(TopologyCache::table(
+                    &self.gpu, topology.meshlets, shift, commands, topology.source_size, publication, frame,
+                )?)
+            }
+            Err(error) => return Err(error),
+        };
         self.keep(key, &entry, started, frame);
         Ok(entry)
+    }
+
+    /// Proactively evicts idle mesh topologies when `vkAllocateMemory` count
+    /// approaches the device limit, preventing freezes near 4096 allocations.
+    fn reclaim_for_allocation_pressure(&mut self, frame: u64) {
+        if !crate::image_memory::small_buffer_pool_on() {
+            return;
+        }
+        let limit = u64::from(self.gpu.properties.limits.max_memory_allocation_count);
+        if self.gpu.allocation_count() >= crate::gpu::allocation_high_water(limit) {
+            let _ = self.evict_idle_now(frame);
+        }
+    }
+
+    fn evict_idle_now(&mut self, frame: u64) -> usize {
+        let mut dropped = std::mem::take(&mut self.gone);
+        let keys: Vec<(CacheKey, u64)> = self
+            .cache
+            .iter()
+            .filter_map(|(&k, v)| {
+                let last = v.last_used_frame.load(Ordering::Relaxed);
+                (frame.saturating_sub(last) >= 2 && Arc::strong_count(v) == 1)
+                    .then_some((k, v.bytes))
+            })
+            .collect();
+        for (k, bytes) in keys {
+            if let Some(old) = self.cache.remove(&k) {
+                self.cached_bytes = self.cached_bytes.saturating_sub(bytes);
+                count(2, 1);
+                dropped.push(old);
+            }
+        }
+        let evicted = dropped.len();
+        CACHE_HELD[0].store(self.cached_bytes, Ordering::Relaxed);
+        CACHE_HELD[1].store(self.cache.len() as u64, Ordering::Relaxed);
+        drop(dropped);
+        if evicted > 0 {
+            self.gpu.trim_memory_blocks();
+        }
+        evicted
     }
 
     fn evict_if_needed(&mut self, frame: u64) {

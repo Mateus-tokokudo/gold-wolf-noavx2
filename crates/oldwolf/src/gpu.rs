@@ -6,6 +6,12 @@ use std::sync::{
 use anyhow::{Context, Result, bail, ensure};
 use ash::{Entry, Instance, vk};
 
+/// Allocation count where proactive non-blocking reclaim kicks in so live
+/// `vkAllocateMemory` objects stay well clear of the driver's limit (4096).
+pub(crate) fn allocation_high_water(limit: u64) -> u64 {
+    limit.saturating_mul(7) / 8
+}
+
 pub(crate) fn memory_log_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("OLDWOLF_GPU_MEMORY_LOG").is_none_or(|v| v != "0"))
@@ -860,10 +866,18 @@ impl Gpu {
         if pooled && self.allocation_count() >= limit.min(900) {
             self.trim_memory_blocks();
         }
+        let high_water = allocation_high_water(limit);
+        if crate::image_memory::small_buffer_pool_on() && self.allocation_count() >= high_water {
+            self.reclaim_idle_copies();
+            self.trim_memory_blocks();
+        }
         let mut allocated = allocate();
         if allocated.as_ref().is_err_and(|&err| crate::image_memory::allocation_pressure(err))
-            && crate::image_memory::shared_budget()
+            && (crate::image_memory::shared_budget() || crate::image_memory::small_buffer_pool_on())
         {
+            if crate::image_memory::small_buffer_pool_on() {
+                self.reclaim_idle_copies();
+            }
             self.trim_memory_blocks();
             allocated = allocate();
         }
@@ -924,6 +938,22 @@ impl Gpu {
         let stats = &self.allocations[kind as usize];
         stats.live.fetch_sub(1, Relaxed);
         stats.bytes.fetch_sub(bytes, Relaxed);
+    }
+
+    /// Whether nobody, this thread included, holds a memory pool right now.
+    pub(crate) fn pools_unlocked(&self) -> bool {
+        use std::sync::TryLockError::WouldBlock;
+        !matches!(self.local_buffer_pool.try_lock(), Err(WouldBlock))
+            && !matches!(self.image_pool.try_lock(), Err(WouldBlock))
+    }
+
+    /// Lets idle copy buffers go. A pool asks for its blocks with itself
+    /// locked, and a buffer that goes locks the pool to give its span back:
+    /// from in there it would wait for itself for ever, so nothing goes then.
+    fn reclaim_idle_copies(&self) {
+        if self.pools_unlocked() {
+            crate::copy_backing::try_reclaim_idle_buffers();
+        }
     }
 
     pub(crate) fn trim_memory_blocks(&self) {

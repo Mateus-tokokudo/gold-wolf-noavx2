@@ -232,6 +232,26 @@ fn packed(index: usize) -> Option<&'static [u8]> {
     }
 }
 
+// The filter center is floor((pixel + 0.5) * downscale), with a one-texel
+// border on each side. For eight lanes, 7 * 0.70 = 4.9. Even rounding both
+// f32 products at 16384 leaves their difference below 5. Thus the floors
+// span at most five steps and the border fits in eight slots. This includes
+// the padded lanes of the last workgroup. Jitter only reverses tap order.
+fn tile_fits(drawn: [u32; 2], shown: [u32; 2]) -> bool {
+    drawn.into_iter().zip(shown).all(|(d, s)| {
+        (1..=16384).contains(&s) && d > 0 && u64::from(d) * 10 <= u64::from(s) * 7
+    })
+}
+
+fn tile_code(index: usize, packed: bool) -> Option<&'static [u8]> {
+    match (index, packed) {
+        (PLAIN, true) => Some(include_bytes!("fsr3/accumulate_packed_tile.spv")),
+        (PLAIN, false) => Some(include_bytes!("fsr3/accumulate_tile.spv")),
+        (SHARP, _) => Some(include_bytes!("fsr3/accumulate_sharpen_tile.spv")),
+        _ => None,
+    }
+}
+
 struct Made {
     image: vk::Image,
     /// All its levels, then each of the first six.
@@ -243,6 +263,7 @@ struct Pipe {
     set: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
+    tiled: Option<vk::Pipeline>,
 }
 
 /// What it is made for. Smaller drawn sizes work too.
@@ -339,7 +360,7 @@ impl Fsr3 {
             new.linear = device.create_sampler(&linear, None)?;
             for (index, pass) in PASS.iter().enumerate() {
                 let code = if shape.packed { packed(index) } else { None };
-                new.make_pipe(pass, code.unwrap_or(pass.code), cache)?;
+                new.make_pipe(index, pass, code.unwrap_or(pass.code), cache)?;
             }
         }
         Ok(new)
@@ -418,7 +439,7 @@ impl Fsr3 {
         Ok(())
     }
 
-    unsafe fn make_pipe(&mut self, pass: &Pass, code: &[u8], cache: vk::PipelineCache) -> Result<()> {
+    unsafe fn make_pipe(&mut self, index: usize, pass: &Pass, code: &[u8], cache: vk::PipelineCache) -> Result<()> {
         let d = &self.device;
         let binds: Vec<_> = pass
             .binds
@@ -431,11 +452,11 @@ impl Fsr3 {
                     .stage_flags(vk::ShaderStageFlags::COMPUTE)
             })
             .collect();
-        let words: Vec<u32> = code.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
         self.pipes.push(Pipe {
             set: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
             pipeline: vk::Pipeline::null(),
+            tiled: None,
         });
         let pipe = self.pipes.last_mut().context("just pushed")?;
         unsafe {
@@ -445,17 +466,28 @@ impl Fsr3 {
             pipe.set = d.create_descriptor_set_layout(&set, None)?;
             pipe.layout =
                 d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[pipe.set]), None)?;
-            let module = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?;
-            let stage = vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::COMPUTE)
-                .module(module)
-                .name(c"main");
-            let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(pipe.layout);
-            // A driver that crashed on one is not asked for it again.
-            let key = crate::pipeline_journal::compute_key(&words, c"main");
-            let made = crate::pipeline_journal::compute(d, cache, key, "compute fsr", &info);
-            d.destroy_shader_module(module, None);
-            pipe.pipeline = crate::pipeline_journal::pipeline_result(d, made?)?;
+            let make = |code: &[u8]| -> Result<vk::Pipeline> {
+                let words: Vec<u32> = code.chunks_exact(4)
+                    .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+                    .collect();
+                let module = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?;
+                let stage = vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::COMPUTE)
+                    .module(module)
+                    .name(c"main");
+                let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(pipe.layout);
+                let key = crate::pipeline_journal::compute_key(&words, c"main");
+                let made = crate::pipeline_journal::compute(d, cache, key, "compute fsr", &info);
+                d.destroy_shader_module(module, None);
+                Ok(crate::pipeline_journal::pipeline_result(d, made?)?)
+            };
+            pipe.pipeline = make(code)?;
+            if let Some(tile) = tile_code(index, self.shape.packed) {
+                match make(tile) {
+                    Ok(pipeline) => pipe.tiled = Some(pipeline),
+                    Err(error) => eprintln!("oldwolf fsr | using original accumulation for pass {index}: {error:#}"),
+                }
+            }
         }
         Ok(())
     }
@@ -667,7 +699,10 @@ impl Fsr3 {
             })
             .collect();
         unsafe {
-            d.cmd_bind_pipeline(cmd, point, pipe.pipeline);
+            let pipeline = pipe.tiled.filter(|_| {
+                crate::live::on(crate::live::Id::FsrTile) && tile_fits(frame.drawn, frame.shown)
+            }).unwrap_or(pipe.pipeline);
+            d.cmd_bind_pipeline(cmd, point, pipeline);
             self.push.cmd_push_descriptor_set(cmd, point, pipe.layout, 0, &writes);
             d.cmd_dispatch(cmd, groups[0], groups[1], 1);
             self.barrier(cmd, Stage::COMPUTE_SHADER, Stage::COMPUTE_SHADER);
@@ -681,6 +716,9 @@ impl Drop for Fsr3 {
         // SAFETY: the owner waited for the frames that use them; null is fine.
         unsafe {
             for pipe in &self.pipes {
+                if let Some(tile) = pipe.tiled {
+                    d.destroy_pipeline(tile, None);
+                }
                 d.destroy_pipeline(pipe.pipeline, None);
                 d.destroy_pipeline_layout(pipe.layout, None);
                 d.destroy_descriptor_set_layout(pipe.set, None);
@@ -715,4 +753,58 @@ unsafe fn allocate(
     let info = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(index as u32);
     // SAFETY: a live device.
     Ok(unsafe { d.allocate_memory(&info, None)? })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fsr_tile_selection() {
+        assert!(tile_fits([1280, 720], [1920, 1080]));
+        assert!(tile_fits([7, 7], [10, 10]));
+        assert!(!tile_fits([8, 7], [10, 10]));
+        assert!(!tile_fits([7, 8], [10, 10]));
+        assert!(!tile_fits([0, 1], [2, 2]));
+        assert!(!tile_fits([1, 1], [16385, 2]));
+        assert!(!tile_fits([u32::MAX, 1], [16384, 2]));
+        for i in 0..PASSES {
+            for packed in [false, true] {
+                assert_eq!(tile_code(i, packed).is_some(), matches!(i, PLAIN | SHARP));
+            }
+        }
+        assert_ne!(tile_code(PLAIN, true), tile_code(PLAIN, false));
+        assert_eq!(tile_code(SHARP, true), tile_code(SHARP, false));
+    }
+
+    // The two axes are independent. Compare the original ordered taps with
+    // what the corresponding tile slots contain, including all padded lanes.
+    #[test]
+    fn fsr_tile_same_ordered_texels() {
+        let check = |drawn: i32, shown: i32| {
+            let factor = drawn as f32 / shown as f32;
+            let center = |pixel: i32| ((pixel as f32 + 0.5) * factor).floor() as i32;
+            for start in (0..shown).step_by(8) {
+                let origin = center(start) - 1;
+                let shared: [i32; 8] = std::array::from_fn(|i| (origin + i as i32).clamp(0, drawn - 1));
+                for pixel in start..start + 8 {
+                    for reverse in [false, true] {
+                        for tap in 0..3 {
+                            let original = center(pixel) + if reverse { -2 + (3 - tap) } else { -1 + tap };
+                            let slot = center(pixel) - origin + if reverse { 1 - tap } else { tap - 1 };
+                            assert_eq!(shared[slot as usize], original.clamp(0, drawn - 1));
+                        }
+                    }
+                }
+            }
+        };
+        for shown in 2..=192 {
+            for drawn in 1..=shown * 7 / 10 {
+                check(drawn, shown);
+            }
+        }
+        for (d, s) in [(1280, 1920), (720, 1080), (1, 16384), (11468, 16384), (11466, 16381)] {
+            check(d, s);
+        }
+    }
 }

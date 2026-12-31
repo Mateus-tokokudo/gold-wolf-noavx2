@@ -602,6 +602,18 @@ internal static class HeadlessRound5Tests
                     LowestCommitHeadroomGb: null,
                     HighestPrivateGb: null,
                     LogTail: ["oldwolf precompile stopped | these game files are another version (3022 of 6044 programs missing)"]));
+                ExitReport ChangedExe(TimeSpan ran) => ExitSummary.Build(new ExitSummary.Input(
+                    ExitCode: unchecked((int)0x80000003),
+                    RunTime: ran,
+                    StartedUtc: DateTime.UtcNow - ran,
+                    StoppedByUser: false,
+                    LastSample: null,
+                    LowestCommitHeadroomGb: null,
+                    HighestPrivateGb: null,
+                    LogTail: ["oldwolf mip events | off: unknown build hash f30608e9292dab6f191d4925a5ad2f90 (0 hooks installed)"],
+                    DriverResetCountOverride: 0));
+                bool changedExeOk = ChangedExe(TimeSpan.FromSeconds(3)).Headline == "The game's program file is not the original one."
+                    && ChangedExe(TimeSpan.FromMinutes(20)).Headline == "The engine stopped after an internal error.";
                 var internalErrExit = ExitSummary.Build(new ExitSummary.Input(
                     ExitCode: unchecked((int)0x80000003),
                     RunTime: TimeSpan.FromSeconds(45),
@@ -632,7 +644,26 @@ internal static class HeadlessRound5Tests
                     HighestPrivateGb: null,
                     LogTail: ["DXGI_ERROR_DEVICE_REMOVED (0x887A0005)"],
                     DriverResetCountOverride: 1));
-                bool exitStopSummaryOk = diskFullExit.Headline == "The disk ran out of free space."
+                ExitReport Frozen(int code, bool byUser, bool stood) => ExitSummary.Build(new ExitSummary.Input(
+                    ExitCode: code,
+                    RunTime: TimeSpan.FromSeconds(90),
+                    StartedUtc: DateTime.UtcNow.AddSeconds(-90),
+                    StoppedByUser: byUser,
+                    LastSample: null,
+                    LowestCommitHeadroomGb: null,
+                    HighestPrivateGb: null,
+                    LogTail: [],
+                    DriverResetCountOverride: 0,
+                    StoodStill: stood));
+                bool frozenExitOk = !Frozen(0, false, true).IsNormalExit
+                    && Frozen(0, false, true).Headline == "The game was frozen when it closed."
+                    && Frozen(0, false, true).LogBlock.Contains("(0x00000000) = closed while it was frozen")
+                    && Frozen(0, true, true).IsNormalExit
+                    && Frozen(0, true, true).LogBlock.Contains("picture: stood still")
+                    && Frozen(0, false, false).IsNormalExit
+                    && Frozen(0, false, false).Headline == "Game closed normally.";
+                bool exitStopSummaryOk = frozenExitOk && changedExeOk
+                    && diskFullExit.Headline == "The disk ran out of free space."
                     && versionMismatchExit.Headline == "These game files are a different version."
                     && internalErrExit.Headline == "The engine stopped after an internal error."
                     && internalErrExit.Detail.Contains("report zip", StringComparison.OrdinalIgnoreCase)
@@ -753,6 +784,23 @@ internal static class HeadlessRound5Tests
                 && GameFolderValidator.Validate(@"Q:\UnpluggedGame").Status == GameFolderStatus.DriveUnavailable;
             if (folderOk) Pass("R7 GameFolderValidator (4 cases)", "Valid, wrong folder, deleted folder, unplugged Q: drive verified");
             else Fail("R7 GameFolderValidator (4 cases)", "GameFolderValidator check failed");
+
+            // R11: The state report goes into the log once in 30 seconds, all of the last minute when the game ends
+            CleanDirFiles(paths.LogsDir);
+            RunFakeSession("reports", isPrepare: false, timeoutMs: 15000);
+            string[] thin = File.ReadAllLines(Directory.GetFiles(paths.LogsDir, "run-*.log").Single());
+            int cut = Array.IndexOf(thin, LogThinner.LastMinuteHeader);
+            int cutEnd = Array.IndexOf(thin, LogThinner.LastMinuteFooter);
+            int CountIn(int from, int to, string start) => thin[from..to].Count(l => l.StartsWith(start, StringComparison.Ordinal));
+            string thinDetail = cut < 0 || cutEnd < cut ? "no last minute" :
+                $"before: reports={CountIn(0, cut, "oldwolf core2 per frame")} hot={CountIn(0, cut, "oldwolf hot vram")} draws={CountIn(0, cut, "oldwolf native draw")} fps={CountIn(0, cut, "oldwolf title frame timing")} crash={CountIn(0, cut, "VIctory: unhandled")}"
+                + $" | last minute: reports={CountIn(cut, cutEnd, "oldwolf core2 per frame")} draws={CountIn(cut, cutEnd, "oldwolf native draw")} crash={CountIn(cut, cutEnd, "VIctory: unhandled")}"
+                + $" | summary after it={thin[cutEnd..].Any(l => l.Contains("EXIT SUMMARY", StringComparison.Ordinal))}";
+            // Two of the first kind: a second line within half a second belongs to the same report.
+            if (thinDetail == "before: reports=2 hot=2 draws=0 fps=6 crash=1 | last minute: reports=6 draws=6 crash=1 | summary after it=True")
+                Pass("R11 Log has the state report rarely and the last minute whole", thinDetail);
+            else
+                Fail("R11 Log has the state report rarely and the last minute whole", thinDetail);
 
             // R8: Loc OS culture selection + Turkish gamer wording (no gölgelendirici / boru hatları)
             Environment.SetEnvironmentVariable("GOLDWOLF_LANG", null);

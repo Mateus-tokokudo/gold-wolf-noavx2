@@ -74,6 +74,9 @@ pub trait MemoryServices: Send + Sync {
     /// Drain pending submissions that use these guest ranges. An empty slice
     /// represents an operation with no narrower range information.
     fn settle(&self, spans: &[(u64, u64)]);
+    /// A page that was read-only for nobody is opened for a store that is about
+    /// to be made again. Runs in the fault handler of the thread that stores.
+    fn opening(&self, _address: usize, _size: usize) {}
 }
 
 #[cfg(not(feature = "legacy-graphics"))]
@@ -171,6 +174,12 @@ pub fn begin_frame() {
 #[cfg(not(feature = "legacy-graphics"))]
 pub use memory::{title_memory_reading as lock_title_memory, title_memory_reading_in as lock_title_memory_in};
 
+/// Whether what title memory shows is being changed right now.
+#[cfg(not(feature = "legacy-graphics"))]
+pub fn title_memory_changing() -> bool {
+    memory::changing()
+}
+
 #[cfg(not(feature = "legacy-graphics"))]
 pub fn lock_title_memory_exclusive() -> memory::Remapping {
     memory::title_memory_remapping()
@@ -214,6 +223,10 @@ pub(crate) mod memory {
     /// one is under way.
     static CHANGES: AtomicU64 = AtomicU64::new(0);
 
+    pub(super) fn changing() -> bool {
+        !CHANGES.load(SeqCst).is_multiple_of(2)
+    }
+
     /// Held while what title memory shows changes.
     pub struct Remapping(#[allow(dead_code)] [RwLockWriteGuard<'static, ()>; LANES]);
 
@@ -248,6 +261,9 @@ pub(crate) mod memory {
         if times > 1000 {
             return false;
         }
+        if write && times >= UNCLAIMED_AFTER && open_unclaimed(at) {
+            return true;
+        }
         let started = Instant::now();
         loop {
             let now = CHANGES.load(SeqCst);
@@ -268,6 +284,53 @@ pub(crate) mod memory {
             }
             std::thread::yield_now();
         }
+    }
+
+    /// So often a store comes back to a read-only page before the page counts as
+    /// nobody's: who watches it opens it the first time.
+    const UNCLAIMED_AFTER: u32 = 64;
+
+    /// `OLDWOLF_OPEN_UNCLAIMED=0`: such a store ends the title, as before.
+    fn opens_unclaimed() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("OLDWOLF_OPEN_UNCLAIMED").is_none_or(|v| v != "0"))
+    }
+
+    /// Opens the page at `at`, if it is mapped title memory, there and
+    /// read-only. Whoever goes by its bytes hears of the store first.
+    fn open_unclaimed(at: usize) -> bool {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualProtect, VirtualQuery,
+        };
+        const PAGE: usize = 4096;
+        if !opens_unclaimed() {
+            return false;
+        }
+        let page = at & !(PAGE - 1);
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = unsafe { VirtualQuery(page as *const _, &mut info, size_of_val(&info)) };
+        if n == 0 || info.State != MEM_COMMIT || info.Type != MEM_MAPPED || info.Protect != PAGE_READONLY {
+            return false;
+        }
+        if let Some(services) = SERVICES.get() {
+            services.memory.opening(page, PAGE);
+        }
+        let mut old = 0;
+        // SAFETY: a page of a view that is there; a refused change leaves it as it is.
+        if unsafe { VirtualProtect(page as *const _, PAGE, PAGE_READWRITE, &mut old) } == 0 {
+            return false;
+        }
+        static OPENED: AtomicU64 = AtomicU64::new(0);
+        let opened = OPENED.fetch_add(1, Relaxed) + 1;
+        if opened.is_power_of_two() {
+            eprintln!(
+                "oldwolf page changes | read-only for nobody, opened for a store: {opened}, last {page:#x} in {:#x}+{:#x} of view {:#x}",
+                info.BaseAddress as usize, info.RegionSize, info.AllocationBase as usize
+            );
+        }
+        true
     }
 
     /// Whether `at` is in a committed page that can be read (or, for a write,
@@ -363,6 +426,42 @@ pub(crate) mod memory {
         fn drop(&mut self) {
             event(Event::HostWriteScoped { address: self.address, size: self.size, begin: false });
             title_memory_written(self.address, self.size, false);
+        }
+    }
+}
+
+#[cfg(all(test, not(feature = "legacy-graphics")))]
+mod tests {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READONLY, PAGE_READWRITE, UnmapViewOfFile, VirtualProtect,
+    };
+
+    /// A store into title memory that is read-only and nobody watches goes
+    /// through, and leaves the pages beside it as they are.
+    #[test]
+    fn a_page_read_only_for_nobody_opens_for_a_store() {
+        const SIZE: usize = 64 << 10;
+        victory_loader::report_crashes();
+        drop(super::memory::title_memory_remapping());
+        // SAFETY: a section and a view of the test's own.
+        unsafe {
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, SIZE as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE);
+            let base = view.Value.cast::<u8>();
+            assert!(!base.is_null());
+            let mut old = 0;
+            assert_ne!(VirtualProtect(base.cast(), SIZE, PAGE_READONLY, &mut old), 0);
+            base.add(0x5008).write_volatile(7);
+            base.add(0x5009).write_volatile(8);
+            assert_eq!((base.add(0x5008).read_volatile(), base.add(0x5009).read_volatile()), (7, 8));
+            assert_ne!(VirtualProtect(base.add(0x5000).cast(), 0x1000, PAGE_READWRITE, &mut old), 0);
+            assert_eq!(old, PAGE_READWRITE);
+            assert_ne!(VirtualProtect(base.add(0x6000).cast(), 0x1000, PAGE_READWRITE, &mut old), 0);
+            assert_eq!(old, PAGE_READONLY, "only the page of the store");
+            UnmapViewOfFile(view);
+            CloseHandle(section);
         }
     }
 }

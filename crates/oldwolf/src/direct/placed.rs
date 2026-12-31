@@ -263,6 +263,8 @@ pub(super) struct Texture {
     resident: Mutex<Option<Arc<Image>>>,
     is_resident: AtomicBool,
     last_used_frame: AtomicU64,
+    /// When [`Self::quiet_for`] was first asked. 0: never.
+    quiet_since: AtomicU64,
     last_refresh_frame: AtomicU64,
     queued: AtomicBool,
     publication: Mutex<Option<(Arc<AtomicU64>, u64)>>,
@@ -1346,6 +1348,7 @@ impl Texture {
             resident: Mutex::new(resident),
             is_resident: AtomicBool::new(is_resident),
             last_used_frame: AtomicU64::new(0),
+            quiet_since: AtomicU64::new(0),
             last_refresh_frame: AtomicU64::new(0),
             queued: AtomicBool::new(false),
             publication: Mutex::new(None),
@@ -2038,6 +2041,16 @@ impl Texture {
 
     pub(super) fn last_used(&self) -> u64 {
         self.last_used_frame.load(Ordering::Relaxed)
+    }
+
+    /// Frames since a shader last sampled it. One that is new and was not sampled
+    /// yet counts from the first time this is asked.
+    pub(super) fn quiet_for(&self, frame: u64) -> u64 {
+        let since = match self.quiet_since.compare_exchange(0, frame.max(1), Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => frame,
+            Err(since) => since,
+        };
+        frame.saturating_sub(since.max(self.last_used()))
     }
 
     pub(super) fn source_bytes(&self) -> u64 {

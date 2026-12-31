@@ -125,6 +125,11 @@ fn lock() -> std::sync::MutexGuard<'static, Option<Beside>> {
     BESIDE.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// Whether the beside-queue sparse-bind lock is held right now (non-blocking).
+pub(super) fn taken() -> bool {
+    matches!(BESIDE.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+}
+
 /// The value of the last bind that has a page of `touched`.
 fn needs(open: &[Open], touched: &[(Arc<Region>, usize, usize)]) -> Option<u64> {
     open.iter()
@@ -566,11 +571,15 @@ pub(super) fn send_new(gpu: &Arc<Gpu>, news: News) {
     let value = it.last + 1;
     let at = std::time::Instant::now();
     let made = bind_on(gpu, queue, &lists, &after, (it.semaphore, value));
-    NEW[2].fetch_add(at.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    let elapsed_ns = at.elapsed().as_nanos() as u64;
+    NEW[2].fetch_add(elapsed_ns, Ordering::Relaxed);
     if let Err(error) = made {
         it.can = false;
+        let sem = it.semaphore;
+        let region_count = regions.len();
         regions.iter().for_each(|(region, ..)| region.break_up());
-        eprintln!("oldwolf core memory sparse bind failed | new pages beside: {error:?}");
+        drop(beside);
+        let _ = super::report_sparse_bind_error(gpu, "new pages beside: ", error, Some(sem), region_count, pieces, after.len(), elapsed_ns);
         return;
     }
     (it.last, it.new) = (value, value);
@@ -739,12 +748,17 @@ pub(super) fn send(gpu: &Arc<Gpu>, mut unbinds: Vec<Bind>) {
     let after: Vec<_> = (it.last > done).then_some((it.semaphore, it.last)).into_iter().collect();
     let at = std::time::Instant::now();
     let made = bind_on(gpu, queue, &lists, &after, (it.semaphore, value));
-    WORK[2].fetch_add(at.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    let elapsed_ns = at.elapsed().as_nanos() as u64;
+    WORK[2].fetch_add(elapsed_ns, Ordering::Relaxed);
     if let Err(error) = made {
         it.can = false;
         it.open.clear();
+        let sem = it.semaphore;
+        let region_count = region_runs.len();
+        let pieces: usize = lists.iter().map(|(_, binds)| binds.len()).sum();
         region_runs.iter().for_each(|(region, _)| region.break_up());
-        eprintln!("oldwolf core memory sparse bind failed | beside: {error:?}");
+        drop(beside);
+        let _ = super::report_sparse_bind_error(gpu, "beside: ", error, Some(sem), region_count, pieces, after.len(), elapsed_ns);
         return;
     }
     (it.last, it.release) = (value, value);

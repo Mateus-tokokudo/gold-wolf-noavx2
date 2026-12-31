@@ -791,6 +791,8 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    // What the title saved while it suspended may still be on its way.
+    crate::modules::xgamesave::settle();
     crate::modules::xmem::census::report("exit");
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]

@@ -41,7 +41,7 @@ pub mod stream_pool;
 pub mod resolve;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod stacks;
 #[cfg(windows)]
 mod threads;
@@ -60,8 +60,9 @@ mod windows;
 pub use null_data::set_script_interpreter;
 #[cfg(windows)]
 pub use crash::{
-    locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled, set_crash_context,
-    set_unhandled_exception_hook, set_access_violation_cure, set_access_violation_observer, note_memory_event,
+    locate, log_crash, log_crashes_to, note_title_output, report_abort, report_crashes, report_invalid,
+    report_unhandled, set_crash_context, set_unhandled_exception_hook, set_access_violation_cure,
+    set_access_violation_observer, note_memory_event,
 };
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use crash::save_on_crash;
@@ -69,6 +70,8 @@ pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
+#[cfg(windows)]
+pub use stacks::{dump_busy, dump_waits, thread_name};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use profile::profile_on_schedule;
 #[cfg(windows)]

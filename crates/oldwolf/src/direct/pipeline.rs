@@ -1943,6 +1943,13 @@ impl NativeDispatch {
             }
             Err(error) => return Err(error),
         };
+        // Bounded writes use a different push ABI. Never substitute an
+        // ordinary pipeline there, or mix packed and unpacked launch sizes.
+        let pipeline = if self.bounded_writes {
+            pipeline
+        } else {
+            self.program.variant_pipeline(&self.device.compute_compiler, pipeline, pack64_active)
+        };
         let mut preguarded_staging = None;
         let indirect = match (&self.args, preguarded) {
             (DispatchArgs::Indirect(_), Some((inputs, staging, offset))) => {

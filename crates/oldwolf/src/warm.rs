@@ -20,14 +20,15 @@ fn first_load() -> HashSet<u64> {
     FIRST_LOAD.lines().map(|line| u64::from_str_radix(line, 16).expect("first_load.txt")).collect()
 }
 
-/// The programs of the pipelines that are built next (`world.z`), by hash. None
+/// The programs of the pipelines that are built next (`world.z` and the list of
+/// the launcher), by hash. None
 /// without late programs: then the first load needs all it asks for.
 fn drawn_programs() -> Option<HashSet<[u8; 32]>> {
     if !crate::direct::graphics::native::late::enabled() {
         return None;
     }
-    match crate::direct::graphics::precompile::read_embedded_world() {
-        Ok(recipes) => Some(recipes.iter().flat_map(|r| [Some(r.vs_hash), r.ps_hash]).flatten().collect()),
+    match crate::direct::graphics::precompile::listed_programs() {
+        Ok(programs) => Some(programs),
         Err(error) => {
             eprintln!("oldwolf precompile | every program of the first load is translated: {error:#}");
             None

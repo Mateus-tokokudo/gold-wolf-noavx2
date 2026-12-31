@@ -21,21 +21,32 @@ const CRASH_HEADER: &str = "oldwolf-pipeline-driver-crash-1";
 const QUARANTINED: &str = "quarantined pipeline ";
 static JOURNAL: OnceLock<Result<Journal, String>> = OnceLock::new();
 static ENABLED: OnceLock<bool> = OnceLock::new();
+static NOOPT_RETRY: OnceLock<bool> = OnceLock::new();
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 struct Journal {
     _owner: File,
     run: PathBuf,
+    /// Pipelines that crashed once on an optimized compile and are compiled
+    /// with `VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT` (both precompile
+    /// and runtime). A second crash promotes the key to `crashed`.
+    noopt: HashSet<Key>,
+    /// Pipelines that crashed once without optimization and were never tried
+    /// with it: a very large one is built that way first. They are compiled
+    /// with it; a second crash promotes the key to `crashed`.
+    opt: HashSet<Key>,
     crashed: HashSet<Key>,
     logged: Mutex<HashSet<Key>>,
 }
 
 // The pending marker identifies the work in progress. Only the unhandled
 // exception filter can leave a crash marker that a later process quarantines.
+#[derive(Debug)]
 struct Pending {
     path: PathBuf,
     crash: PathBuf,
     key: Key,
+    noopt: bool,
     crash_recorded: Cell<bool>,
 }
 
@@ -107,10 +118,15 @@ fn record_driver_exception(code: i32, address: usize) {
         if pending.crash_recorded.replace(true) {
             return;
         }
-        if let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(&pending.crash)
-            && writeln!(file, "{CRASH_HEADER} {}\n{location} {:#010x}", pending.key, code as u32).is_ok()
-        {
-            let _ = file.sync_all();
+        if let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(&pending.crash) {
+            let written = if pending.noopt {
+                writeln!(file, "{CRASH_HEADER} {} noopt\n{location} {:#010x}", pending.key, code as u32)
+            } else {
+                writeln!(file, "{CRASH_HEADER} {}\n{location} {:#010x}", pending.key, code as u32)
+            };
+            if written.is_ok() {
+                let _ = file.sync_all();
+            }
         }
     });
 }
@@ -132,6 +148,14 @@ impl Drop for Pending {
 fn enabled() -> bool {
     *ENABLED
         .get_or_init(|| std::env::var_os("OLDWOLF_PIPELINE_CRASH_GUARD").is_none_or(|v| v != "0"))
+}
+
+/// Retry a pipeline once with `VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT`
+/// after a driver crash before permanently quarantining it.
+/// Set `OLDWOLF_PIPELINE_NOOPT_RETRY=0` to quarantine on the first crash.
+pub(crate) fn noopt_retry_enabled() -> bool {
+    *NOOPT_RETRY
+        .get_or_init(|| std::env::var_os("OLDWOLF_PIPELINE_NOOPT_RETRY").is_none_or(|v| v != "0"))
 }
 
 fn journal() -> Result<&'static Journal> {
@@ -176,27 +200,25 @@ pub(crate) fn quarantined(key: Key) -> Result<bool> {
     if !enabled() {
         return Ok(false);
     }
-    let journal = journal()?;
-    if journal.crashed.contains(&key) {
-        if journal
-            .logged
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key)
-        {
-            eprintln!(
-                "oldwolf pipeline skipped | key={key} unhandled driver exception | {}",
-                journal
-                    .run
-                    .parent()
-                    .unwrap_or(&journal.run)
-                    .join("crashed")
-                    .display()
-            );
-        }
-        return Ok(true);
+    Ok(journal()?.is_quarantined(key))
+}
+
+/// Whether `key` crashed once on an optimized compile and should be built/probed
+/// with `VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT`.
+pub(crate) fn needs_noopt(key: Key) -> Result<bool> {
+    if !enabled() || !noopt_retry_enabled() {
+        return Ok(false);
     }
-    Ok(false)
+    Ok(journal()?.needs_noopt(key))
+}
+
+/// Whether `key` crashed on its first build, which was one without optimization,
+/// and has to be built with it.
+pub(crate) fn needs_opt(key: Key) -> Result<bool> {
+    if !enabled() || !noopt_retry_enabled() {
+        return Ok(false);
+    }
+    Ok(journal()?.needs_opt(key))
 }
 
 pub(crate) fn is_quarantined_error(error: &anyhow::Error) -> bool {
@@ -205,24 +227,16 @@ pub(crate) fn is_quarantined_error(error: &anyhow::Error) -> bool {
         .any(|cause| cause.to_string().starts_with(QUARANTINED))
 }
 
-fn begin(key: Key, label: &str, flags: vk::PipelineCreateFlags) -> Result<Option<Pending>> {
+fn begin_with_flags(
+    key: Key,
+    label: &str,
+    flags: vk::PipelineCreateFlags,
+) -> Result<(Option<Pending>, vk::PipelineCreateFlags)> {
     if !enabled() {
-        return Ok(None);
+        return Ok((None, flags));
     }
-    if quarantined(key)? {
-        bail!("{QUARANTINED}{key}");
-    }
-    let path = journal()?.run.join(format!(
-        "{}.pending",
-        SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    ));
-    write_marker(&path, key, label, flags)?;
-    Ok(Some(Pending {
-        crash: path.with_extension("crash"),
-        path,
-        key,
-        crash_recorded: Cell::new(false),
-    }))
+    let (pending, effective) = journal()?.prepare_attempt(key, label, flags)?;
+    Ok((Some(pending), effective))
 }
 
 fn write_marker(path: &Path, key: Key, label: &str, flags: vk::PipelineCreateFlags) -> Result<()> {
@@ -241,10 +255,10 @@ pub(crate) fn has_new_fault(root: &Path) -> bool {
         .filter(|d| d.file_name().to_string_lossy().starts_with("run-"))
         .flat_map(|d| fs::read_dir(d.path()).into_iter().flatten().flatten())
         .any(|f| f.path().extension().is_some_and(|e| e == "crash")
-            && crash_key(&f.path()).is_some_and(|k| !root.join("crashed").join(format!("{k}.txt")).exists()))
+            && crash_record(&f.path()).is_some_and(|(k, _)| !root.join("crashed").join(format!("{k}.txt")).exists()))
 }
 
-fn crash_key(path: &Path) -> Option<Key> {
+fn crash_record(path: &Path) -> Option<(Key, bool)> {
     let contents = fs::read_to_string(path).ok()?;
     let mut lines = contents.lines();
     let mut header = lines.next()?.split_ascii_whitespace();
@@ -252,20 +266,63 @@ fn crash_key(path: &Path) -> Option<Key> {
         return None;
     }
     let key = Key::from_hex(header.next()?).ok()?;
+    let noopt = match header.next() {
+        None => false,
+        Some("noopt") if header.next().is_none() => true,
+        _ => return None,
+    };
     let (location, code) = lines.next()?.split_once(' ')?;
     let (module, offset) = location.split_once('+')?;
     usize::from_str_radix(offset.strip_prefix("0x")?, 16).ok()?;
     let code = u32::from_str_radix(code.strip_prefix("0x")?, 16).ok()?;
-    (header.next().is_none() && lines.next().is_none() && is_driver(module) && is_hardware_fault(code))
-        .then_some(key)
+    (lines.next().is_none() && is_driver(module) && is_hardware_fault(code))
+        .then_some((key, noopt))
 }
 
 impl Journal {
     fn open(root: &Path) -> Result<Self> {
+        Self::open_with_retry(root, noopt_retry_enabled())
+    }
+
+    fn open_with_retry(root: &Path, retry_noopt: bool) -> Result<Self> {
         let quarantine = root.join("crashed");
+        let noopt_dir = root.join("noopt");
+        let opt_dir = root.join("opt");
+        fs::create_dir_all(&opt_dir).with_context(|| format!("create {}", opt_dir.display()))?;
         fs::create_dir_all(&quarantine)
             .with_context(|| format!("create {}", quarantine.display()))?;
+        fs::create_dir_all(&noopt_dir)
+            .with_context(|| format!("create {}", noopt_dir.display()))?;
         let mut crashed = HashSet::new();
+        for entry in fs::read_dir(&quarantine)? {
+            let path = entry?.path();
+            let Some((key, without_optimization)) = crash_record(&path) else { continue };
+            // Set aside by an older version, which never tried it without
+            // optimization: it gets that one try now.
+            if retry_noopt && !without_optimization
+                && fs::rename(&path, noopt_dir.join(format!("{key}.txt"))).is_ok()
+            {
+                eprintln!("oldwolf earlier driver crash | key={key} stage=retry_noopt");
+                continue;
+            }
+            crashed.insert(key);
+        }
+        let mut noopt = HashSet::new();
+        for entry in fs::read_dir(&noopt_dir)? {
+            if let Some((key, _)) = crash_record(&entry?.path())
+                && !crashed.contains(&key)
+            {
+                noopt.insert(key);
+            }
+        }
+        let mut opt = HashSet::new();
+        for entry in fs::read_dir(&opt_dir)? {
+            if let Some((key, _)) = crash_record(&entry?.path())
+                && !crashed.contains(&key)
+            {
+                opt.insert(key);
+            }
+        }
         for entry in fs::read_dir(root)? {
             let entry = entry?;
             if !entry.file_type()?.is_dir()
@@ -293,29 +350,68 @@ impl Journal {
                 if marker.extension().is_none_or(|ext| ext != "crash") {
                     continue;
                 }
-                if let Some(key) = crash_key(&marker) {
-                    let saved = quarantine.join(format!("{key}.txt"));
-                    if !saved.exists() {
-                        // Rename within the journal volume: a second process
-                        // always sees either the original or the quarantine.
-                        fs::rename(&marker, &saved)
+                if let Some((key, crashed_with_noopt)) = crash_record(&marker) {
+                    let opt_file = opt_dir.join(format!("{key}.txt"));
+                    if crashed.contains(&key) || opt.contains(&key) && crashed_with_noopt {
+                        fs::remove_file(&marker)?;
+                    } else if opt.contains(&key) {
+                        // With optimization too. The first record is the one that
+                        // is kept: it says that nothing is left to try.
+                        let saved = quarantine.join(format!("{key}.txt"));
+                        fs::rename(&opt_file, &saved)
                             .with_context(|| format!("quarantine crashed pipeline {key}"))?;
+                        fs::remove_file(&marker)?;
                         eprintln!(
-                            "oldwolf recovered driver crash | key={key} | {}",
+                            "oldwolf recovered driver crash | key={key} stage=quarantined | {}",
                             saved.display()
                         );
+                        opt.remove(&key);
+                        crashed.insert(key);
+                    } else if retry_noopt && crashed_with_noopt && !noopt.contains(&key) {
+                        fs::rename(&marker, &opt_file)
+                            .with_context(|| format!("stage optimized retry for pipeline {key}"))?;
+                        eprintln!(
+                            "oldwolf recovered driver crash | key={key} stage=retry_opt | {}",
+                            opt_file.display()
+                        );
+                        opt.insert(key);
+                    } else if !retry_noopt || crashed_with_noopt || noopt.contains(&key) {
+                        let saved = quarantine.join(format!("{key}.txt"));
+                        if !saved.exists() {
+                            // Rename within the journal volume: a second process
+                            // always sees either the original or the quarantine.
+                            fs::rename(&marker, &saved)
+                                .with_context(|| format!("quarantine crashed pipeline {key}"))?;
+                            eprintln!(
+                                "oldwolf recovered driver crash | key={key} stage=quarantined | {}",
+                                saved.display()
+                            );
+                        } else {
+                            fs::remove_file(&marker)?;
+                        }
+                        let stale_noopt = noopt_dir.join(format!("{key}.txt"));
+                        if stale_noopt.exists() {
+                            let _ = fs::remove_file(&stale_noopt);
+                        }
+                        noopt.remove(&key);
+                        crashed.insert(key);
                     } else {
-                        fs::remove_file(&marker)?;
+                        let retry_file = noopt_dir.join(format!("{key}.txt"));
+                        if !retry_file.exists() {
+                            fs::rename(&marker, &retry_file)
+                                .with_context(|| format!("stage noopt retry for pipeline {key}"))?;
+                            eprintln!(
+                                "oldwolf recovered driver crash | key={key} stage=retry_noopt | {}",
+                                retry_file.display()
+                            );
+                        } else {
+                            fs::remove_file(&marker)?;
+                        }
+                        noopt.insert(key);
                     }
-                    crashed.insert(key);
                 } else {
                     fs::remove_file(&marker)?;
                 }
-            }
-        }
-        for entry in fs::read_dir(&quarantine)? {
-            if let Some(key) = crash_key(&entry?.path()) {
-                crashed.insert(key);
             }
         }
         let run = tempfile::Builder::new()
@@ -331,9 +427,74 @@ impl Journal {
         Ok(Self {
             _owner: owner,
             run,
+            noopt,
+            opt,
             crashed,
             logged: Mutex::default(),
         })
+    }
+
+    fn is_quarantined(&self, key: Key) -> bool {
+        if self.crashed.contains(&key) {
+            if self
+                .logged
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key)
+            {
+                eprintln!(
+                    "oldwolf pipeline skipped | key={key} unhandled driver exception | {}",
+                    self.run
+                        .parent()
+                        .unwrap_or(&self.run)
+                        .join("crashed")
+                        .display()
+                );
+            }
+            return true;
+        }
+        false
+    }
+
+    fn needs_noopt(&self, key: Key) -> bool {
+        !self.crashed.contains(&key) && self.noopt.contains(&key)
+    }
+
+    fn needs_opt(&self, key: Key) -> bool {
+        !self.crashed.contains(&key) && self.opt.contains(&key)
+    }
+
+    fn prepare_attempt(
+        &self,
+        key: Key,
+        label: &str,
+        flags: vk::PipelineCreateFlags,
+    ) -> Result<(Pending, vk::PipelineCreateFlags)> {
+        if self.is_quarantined(key) {
+            bail!("{QUARANTINED}{key}");
+        }
+        let effective = if self.needs_noopt(key) {
+            flags | vk::PipelineCreateFlags::DISABLE_OPTIMIZATION
+        } else if self.needs_opt(key) {
+            flags & !vk::PipelineCreateFlags::DISABLE_OPTIMIZATION
+        } else {
+            flags
+        };
+        let path = self.run.join(format!(
+            "{}.pending",
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        write_marker(&path, key, label, effective)?;
+        Ok((
+            Pending {
+                crash: path.with_extension("crash"),
+                path,
+                key,
+                noopt: effective.contains(vk::PipelineCreateFlags::DISABLE_OPTIMIZATION),
+                crash_recorded: Cell::new(false),
+            },
+            effective,
+        ))
     }
 }
 
@@ -345,8 +506,18 @@ pub(crate) unsafe fn graphics(
     label: &str,
     info: &vk::GraphicsPipelineCreateInfo<'_>,
 ) -> Result<(vk::Result, vk::Pipeline)> {
-    let pending = begin(key, label, info.flags)?;
-    let _making = crate::status::Making::pipeline(info.flags);
+    let (pending, effective_flags) = begin_with_flags(key, label, info.flags)?;
+    let adjusted;
+    let info = if effective_flags != info.flags {
+        adjusted = vk::GraphicsPipelineCreateInfo {
+            flags: effective_flags,
+            ..*info
+        };
+        &adjusted
+    } else {
+        info
+    };
+    let _making = crate::status::Making::pipeline(effective_flags);
     let call = DriverCall::enter(pending.as_ref());
     let mut pipeline = vk::Pipeline::null();
     let result = unsafe {
@@ -371,8 +542,18 @@ pub(crate) unsafe fn compute(
     label: &str,
     info: &vk::ComputePipelineCreateInfo<'_>,
 ) -> Result<(vk::Result, vk::Pipeline)> {
-    let pending = begin(key, label, info.flags)?;
-    let _making = crate::status::Making::pipeline(info.flags);
+    let (pending, effective_flags) = begin_with_flags(key, label, info.flags)?;
+    let adjusted;
+    let info = if effective_flags != info.flags {
+        adjusted = vk::ComputePipelineCreateInfo {
+            flags: effective_flags,
+            ..*info
+        };
+        &adjusted
+    } else {
+        info
+    };
+    let _making = crate::status::Making::pipeline(effective_flags);
     let call = DriverCall::enter(pending.as_ref());
     let mut pipeline = vk::Pipeline::null();
     let result = unsafe {
@@ -441,10 +622,151 @@ mod tests {
         fs::write(run.join("0.crash"), format!("{CRASH_HEADER} {driver}\namdvlk64.dll+0x321 0xc0000005\n"))?;
         fs::write(run.join("1.crash"), format!("{CRASH_HEADER} {loader}\nvulkan-1.dll+0x123 0xc0000005\n"))?;
 
-        let journal = Journal::open(temp.path())?;
+        // With retry disabled (OLDWOLF_PIPELINE_NOOPT_RETRY=0), first driver fault quarantines at once.
+        let journal = Journal::open_with_retry(temp.path(), false)?;
         assert_eq!(journal.crashed, HashSet::from([driver]));
         drop(journal);
-        assert_eq!(Journal::open(temp.path())?.crashed, HashSet::from([driver]));
+        assert_eq!(Journal::open_with_retry(temp.path(), false)?.crashed, HashSet::from([driver]));
+        Ok(())
+    }
+
+    #[test]
+    fn first_crash_retries_once_without_optimization_then_skips_without_loop() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let key = blake3::hash(b"rx5700xt-ground-shader");
+
+        // Attempt 1: normal (optimized) compile crashes inside the AMD driver.
+        let j1 = Journal::open_with_retry(temp.path(), true)?;
+        assert!(!j1.is_quarantined(key));
+        assert!(!j1.needs_noopt(key));
+        let (p1, flags1) = j1.prepare_attempt(key, "graphics", vk::PipelineCreateFlags::empty())?;
+        assert!(!flags1.contains(vk::PipelineCreateFlags::DISABLE_OPTIMIZATION));
+        assert!(!p1.noopt);
+        // Simulate abrupt driver crash: crash file left behind, Pending never dropped cleanly.
+        fs::write(&p1.crash, format!("{CRASH_HEADER} {key}\namdvlk64.dll+0x321 0xc0000005\n"))?;
+        std::mem::forget(p1);
+        drop(j1);
+        assert!(has_new_fault(temp.path()), "first crash must signal worker restart");
+
+        // Attempt 2: journal stages key for ONE unoptimized retry (not quarantined yet).
+        let j2 = Journal::open_with_retry(temp.path(), true)?;
+        assert!(!j2.is_quarantined(key), "must not skip before trying DISABLE_OPTIMIZATION");
+        assert!(j2.needs_noopt(key), "must request DISABLE_OPTIMIZATION on second attempt");
+        let (p2, flags2) = j2.prepare_attempt(key, "graphics", vk::PipelineCreateFlags::empty())?;
+        assert!(flags2.contains(vk::PipelineCreateFlags::DISABLE_OPTIMIZATION));
+        assert!(p2.noopt);
+        // Cache probes also inherit DISABLE_OPTIMIZATION so runtime hits the unoptimized entry.
+        let (p2_probe, probe_flags) = j2.prepare_attempt(
+            key,
+            "graphics",
+            vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED,
+        )?;
+        assert!(probe_flags.contains(vk::PipelineCreateFlags::DISABLE_OPTIMIZATION));
+        assert!(probe_flags.contains(vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED));
+        drop(p2_probe);
+        // Simulate second crash even with DISABLE_OPTIMIZATION.
+        fs::write(&p2.crash, format!("{CRASH_HEADER} {key} noopt\namdvlk64.dll+0x654 0xc0000005\n"))?;
+        std::mem::forget(p2);
+        drop(j2);
+        assert!(has_new_fault(temp.path()), "second crash must signal final quarantine recovery");
+
+        // Attempt 3: permanently quarantined, skipped, and no infinite loop.
+        let j3 = Journal::open_with_retry(temp.path(), true)?;
+        assert!(j3.is_quarantined(key));
+        assert!(!j3.needs_noopt(key));
+        assert!(!temp.path().join("noopt").join(format!("{key}.txt")).exists());
+        assert!(temp.path().join("crashed").join(format!("{key}.txt")).exists());
+        let err = j3.prepare_attempt(key, "graphics", vk::PipelineCreateFlags::empty()).unwrap_err();
+        assert!(is_quarantined_error(&err), "quarantined pipeline must be skipped: {err:#}");
+        drop(j3);
+        assert!(!has_new_fault(temp.path()), "no further fault -> no infinite restart loop");
+        Ok(())
+    }
+
+    #[test]
+    fn a_first_crash_without_optimization_gets_one_try_with_it() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let key = blake3::hash(b"a-very-large-one");
+        let fast = vk::PipelineCreateFlags::DISABLE_OPTIMIZATION;
+        let crash = |journal: Journal, how: &str| -> Result<()> {
+            let (tried, flags) = journal.prepare_attempt(key, "graphics", fast)?;
+            assert_eq!((flags.contains(fast), tried.noopt), (!how.is_empty(), !how.is_empty()));
+            fs::write(&tried.crash, format!("{CRASH_HEADER} {key}{how}\namdvlk64.dll+0x24c1948 0xc0000005\n"))?;
+            std::mem::forget(tried);
+            Ok(())
+        };
+        crash(Journal::open_with_retry(temp.path(), true)?, " noopt")?;
+        assert!(has_new_fault(temp.path()));
+
+        // One that works stays with the build that works.
+        for _ in 0..2 {
+            let second = Journal::open_with_retry(temp.path(), true)?;
+            assert!(!second.is_quarantined(key) && second.needs_opt(key) && !second.needs_noopt(key));
+            let (_, flags) = second.prepare_attempt(key, "graphics", fast)?;
+            assert!(!flags.contains(fast));
+        }
+        assert!(!has_new_fault(temp.path()));
+
+        // One that crashes again is left out, at every later start too.
+        crash(Journal::open_with_retry(temp.path(), true)?, "")?;
+        for _ in 0..3 {
+            let later = Journal::open_with_retry(temp.path(), true)?;
+            assert!(later.is_quarantined(key) && !later.needs_opt(key) && !later.needs_noopt(key));
+        }
+        assert!(!has_new_fault(temp.path()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_pipeline_an_older_version_set_aside_gets_its_one_try() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let key = blake3::hash(b"set-aside-by-0.1.4");
+        let saved = temp.path().join("crashed").join(format!("{key}.txt"));
+        fs::create_dir_all(temp.path().join("crashed"))?;
+        fs::write(&saved, format!("{CRASH_HEADER} {key}\namdvlk64.dll+0x321 0xc0000005\n"))?;
+
+        assert!(Journal::open_with_retry(temp.path(), false)?.is_quarantined(key), "switch off: as before");
+        let second = Journal::open_with_retry(temp.path(), true)?;
+        assert!(!second.is_quarantined(key) && second.needs_noopt(key));
+        let (tried, _) = second.prepare_attempt(key, "graphics", vk::PipelineCreateFlags::empty())?;
+        fs::write(&tried.crash, format!("{CRASH_HEADER} {key} noopt\namdvlk64.dll+0x321 0xc0000005\n"))?;
+        std::mem::forget(tried);
+        drop(second);
+        for _ in 0..2 {
+            let later = Journal::open_with_retry(temp.path(), true)?;
+            assert!(later.is_quarantined(key) && !later.needs_noopt(key), "one try, not one each start");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn successful_noopt_retry_persists_for_in_game_runtime() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let key = blake3::hash(b"rx5700xt-ground-fixed-by-noopt");
+
+        // Precompile run 1 crashes on optimized build.
+        let j1 = Journal::open_with_retry(temp.path(), true)?;
+        let (p1, _) = j1.prepare_attempt(key, "graphics", vk::PipelineCreateFlags::empty())?;
+        fs::write(&p1.crash, format!("{CRASH_HEADER} {key}\namdvlk64.dll+0x111 0xc0000005\n"))?;
+        std::mem::forget(p1);
+        drop(j1);
+
+        // Precompile run 2 retries with DISABLE_OPTIMIZATION and succeeds (Pending dropped cleanly).
+        let j2 = Journal::open_with_retry(temp.path(), true)?;
+        assert!(j2.needs_noopt(key));
+        let (p2, flags2) = j2.prepare_attempt(key, "graphics", vk::PipelineCreateFlags::empty())?;
+        assert!(flags2.contains(vk::PipelineCreateFlags::DISABLE_OPTIMIZATION));
+        drop(p2);
+        drop(j2);
+        assert!(!has_new_fault(temp.path()));
+
+        // In-game runtime run 3 opens the same journal and still uses DISABLE_OPTIMIZATION.
+        let runtime = Journal::open_with_retry(temp.path(), true)?;
+        assert!(!runtime.is_quarantined(key));
+        assert!(runtime.needs_noopt(key));
+        let (p3, flags3) = runtime.prepare_attempt(key, "graphics", vk::PipelineCreateFlags::empty())?;
+        assert!(flags3.contains(vk::PipelineCreateFlags::DISABLE_OPTIMIZATION));
+        drop(p3);
         Ok(())
     }
 }

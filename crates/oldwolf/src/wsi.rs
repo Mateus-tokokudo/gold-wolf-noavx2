@@ -1,4 +1,6 @@
 pub(crate) mod frame_capture;
+#[cfg(test)]
+mod window_binds;
 
 use std::{
     sync::{Arc, OnceLock},
@@ -447,6 +449,21 @@ fn async_present() -> bool {
     *ON.get_or_init(|| std::env::var_os("OLDWOLF_ASYNC_PRESENT").is_none_or(|v| v != "0"))
 }
 
+/// How the last swapchain was made: 0 none yet, 1 in a window, 2 over the whole
+/// monitor and shared, 3 over the whole monitor and the driver may have it alone.
+static SCREEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub(crate) fn screen_now() -> &'static str {
+    ["none", "window", "shared", "alone"][usize::from(SCREEN.load(std::sync::atomic::Ordering::Relaxed)).min(3)]
+}
+
+/// `WINDOW_AT_ONCE`: a picture for a window goes to the desktop when it is ready, and the
+/// desktop shows it with its own next one, whole. The driver has nothing to wait for.
+/// Over the whole monitor the pictures could be torn, so there it stays as it is.
+fn at_once(covers: bool) -> bool {
+    !covers && crate::live::on(crate::live::Id::WindowAtOnce)
+}
+
 fn images_wanted() -> u32 {
     crate::live::int(crate::live::Id::SwapchainImages) as u32
 }
@@ -513,6 +530,8 @@ pub(crate) struct Presenter {
     images_wanted: u32,
     /// [`Presenter::shares_screen`] as it was when the swapchain was made.
     screen_shared: bool,
+    /// [`at_once`] as it was then.
+    at_once: bool,
     sample: Option<crate::memory::Buffer>,
     swapchain_transfer_src: bool,
     present_frame: u64,
@@ -563,6 +582,7 @@ impl Presenter {
             client_extent: None,
             images_wanted: 0,
             screen_shared: false,
+            at_once: false,
             sample: None,
             swapchain_transfer_src: false,
             present_frame: 1,
@@ -625,14 +645,36 @@ impl Presenter {
         (ok && width > 0 && height > 0).then_some(vk::Extent2D { width: width as u32, height: height as u32 })
     }
 
+    /// The window covers its monitor.
+    fn covers_monitor(&self) -> bool {
+        use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+        // SAFETY: plain questions about our window and its monitor.
+        let monitor = unsafe {
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(MonitorFromWindow(self.hwnd as HWND, MONITOR_DEFAULTTONEAREST), &mut info) == 0 {
+                return false;
+            }
+            info.rcMonitor
+        };
+        self.window_extent().is_some_and(|window| {
+            window.width as i32 >= monitor.right - monitor.left && window.height as i32 >= monitor.bottom - monitor.top
+        })
+    }
+
+    /// `SCREEN_SHARED`: the driver may not take the screen for itself. Where it did in the
+    /// runs of 2026-12-31 (F11, RX 580, 25.8.1) it mostly held some 850 MiB more of the card,
+    /// until the window was small again or was made with this choice.
+    ///
     /// The frame generation shows its pictures in a window above the title's. Once the
     /// title covers its monitor (F11) the driver shows the title's pictures alone, without
     /// that window, unless it is told not to. `OLDWOLF_FRAME_GEN_FULL=0`: it is not told.
     fn shares_screen(&self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         self.gpu.full_screen_choice
-            && crate::live::int(crate::live::Id::FrameGen) >= 2
-            && *ON.get_or_init(|| std::env::var_os("OLDWOLF_FRAME_GEN_FULL").is_none_or(|v| v != "0"))
+            && (crate::live::on(crate::live::Id::ScreenShared)
+                || crate::live::int(crate::live::Id::FrameGen) >= 2
+                    && *ON.get_or_init(|| std::env::var_os("OLDWOLF_FRAME_GEN_FULL").is_none_or(|v| v != "0")))
     }
 
     unsafe fn refresh_extent(&mut self) -> Result<()> {
@@ -643,7 +685,11 @@ impl Presenter {
         let Some(extent) = self.window_extent() else { return Ok(()) };
         let same_size = (self.client_extent.replace(extent) == Some(extent) || extent == self.extent)
             && self.swapchain != vk::SwapchainKHR::null();
-        if same_size && self.images_wanted == images_wanted() && self.screen_shared == self.shares_screen() {
+        if same_size
+            && self.images_wanted == images_wanted()
+            && self.screen_shared == self.shares_screen()
+            && self.at_once == at_once(self.covers_monitor())
+        {
             return Ok(());
         }
         let previous = self.extent;
@@ -749,11 +795,20 @@ impl Presenter {
             self.surface_api
                 .get_physical_device_surface_present_modes(physical, self.surface)?
         };
-        let present_mode = [vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::FIFO]
+        let covers = self.covers_monitor();
+        self.at_once = at_once(covers);
+        let first = if self.at_once { vk::PresentModeKHR::IMMEDIATE } else { vk::PresentModeKHR::MAILBOX };
+        let present_mode = [first, vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::FIFO]
             .into_iter()
             .find(|m| modes.contains(m))
             .context("surface present mode")?;
         self.screen_shared = self.shares_screen();
+        let screen_is = match (covers, self.screen_shared) {
+            (false, _) => 1,
+            (true, true) => 2,
+            (true, false) => 3,
+        };
+        SCREEN.store(screen_is, std::sync::atomic::Ordering::Relaxed);
         let mut screen = vk::SurfaceFullScreenExclusiveInfoEXT::default()
             .full_screen_exclusive(vk::FullScreenExclusiveEXT::DISALLOWED);
         let mut info = vk::SwapchainCreateInfoKHR::default()
@@ -1093,6 +1148,9 @@ impl Presenter {
                     .image_indices(&[index]),
             );
             self.present_wall += presenting.elapsed();
+            if result.is_ok() {
+                crate::copy_backing::presented(&self.gpu);
+            }
             if result == Err(vk::Result::ERROR_DEVICE_LOST) {
                 self.gpu.faults.report("vkQueuePresentKHR", |out| {
                     let _ = writeln!(out, "present image={index} fence={:?}", frame_fence);
@@ -1562,7 +1620,10 @@ impl Drop for Presenter {
         // Retire presentation engine access before destroying WSI objects.
         let _watchdog = crate::title::watchdog::Wait::fence();
         unsafe {
-            let _ = self.gpu.device.queue_wait_idle(self.gpu.queue);
+            {
+                let _submit = crate::guest::core_memory::queue_idle_lock();
+                let _ = self.gpu.device.queue_wait_idle(self.gpu.queue);
+            }
             self.capture.release_buffers();
             self.present_draw = None;
             self.overs = [None, None];
@@ -1612,10 +1673,10 @@ mod tests {
         assert_eq!(parse_present_filter(Some(" LINEAR ")), PresentFilter::Linear);
     }
 
-    /// The driver takes "do not have the screen alone" while the frame generation is on,
-    /// and the swapchain is made anew when that changes. A hidden window.
+    /// The driver takes "do not have the screen alone" with `SCREEN_SHARED` or while the
+    /// frame generation is on, and the swapchain is made anew when that changes. A hidden window.
     #[test]
-    fn gpu_the_screen_is_shared_while_frames_are_made() {
+    fn gpu_the_screen_is_shared_when_asked_and_while_frames_are_made() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
         let gpu = Gpu::open().expect("Vulkan device");
         if !gpu.full_screen_choice {
@@ -1627,15 +1688,19 @@ mod tests {
         // SAFETY: a hidden window of our own that outlives the presenter.
         unsafe {
             let hwnd = CreateWindowExW(0, class.as_ptr(), class.as_ptr(), WS_POPUP, 0, 0, 320, 180, nobody, nobody, nobody, std::ptr::null());
-            let before = crate::live::int(crate::live::Id::FrameGen);
+            let before = [crate::live::Id::FrameGen, crate::live::Id::ScreenShared].map(|id| (id, crate::live::int(id)));
             crate::live::set_for_test(crate::live::Id::FrameGen, 0);
+            crate::live::set_for_test(crate::live::Id::ScreenShared, 0);
             let mut presenter = Presenter::new(gpu, hwnd).unwrap();
-            for (value, shared) in [(0, false), (2, true), (2, true), (0, false)] {
+            for (value, asked, shared) in [(0, 0, false), (2, 0, true), (2, 1, true), (0, 1, true), (0, 0, false)] {
                 crate::live::set_for_test(crate::live::Id::FrameGen, value);
+                crate::live::set_for_test(crate::live::Id::ScreenShared, asked);
                 presenter.refresh_extent().unwrap();
-                assert_eq!((presenter.screen_shared, presenter.images.is_empty()), (shared, false), "FRAME_GEN={value}");
+                assert_eq!((presenter.screen_shared, presenter.images.is_empty()), (shared, false), "FRAME_GEN={value} SCREEN_SHARED={asked}");
             }
-            crate::live::set_for_test(crate::live::Id::FrameGen, before);
+            for (id, value) in before {
+                crate::live::set_for_test(id, value);
+            }
             drop(presenter);
             DestroyWindow(hwnd);
         }

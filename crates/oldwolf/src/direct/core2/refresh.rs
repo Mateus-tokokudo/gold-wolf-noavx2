@@ -9,6 +9,7 @@
 
 use std::{
     cell::RefCell,
+    collections::VecDeque,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -388,6 +389,25 @@ pub(super) fn did(what: Does, from: &mut Instant) {
     *from = now;
 }
 
+/// Does `one` with the first of `from`, and with those behind it until `held`
+/// is over or one is not `ready`. They go to `done` in their order.
+fn one_lot<T, R>(
+    from: &mut VecDeque<T>,
+    done: &mut VecDeque<(T, R)>,
+    held: Duration,
+    ready: impl Fn(&T) -> bool,
+    mut one: impl FnMut(&T) -> R,
+) {
+    let started = Instant::now();
+    while let Some(item) = from.pop_front() {
+        let result = one(&item);
+        done.push_back((item, result));
+        if held.is_zero() || started.elapsed() >= held || !from.front().is_some_and(&ready) {
+            break;
+        }
+    }
+}
+
 /// Images given at a time with `ORDER_LIGHT`.
 const AT_A_TIME: usize = 24;
 
@@ -656,21 +676,33 @@ impl<'a> Refresher<'a> {
         }
         let mut rebinds = Rebinds::new(self.owner);
         let frame = shared.frame.load(Ordering::Acquire);
-        for wanted in wanted {
-            if wanted.texture.is_frozen() {
-                HELD_BACK.fetch_add(1, Ordering::Relaxed);
-                descriptors::hold::put_off(&wanted.texture);
+        let held = Duration::from_micros(crate::live::int(crate::live::Id::OrderLockLot).max(0) as u64);
+        let mut wanted = VecDeque::from(wanted);
+        let mut lot = VecDeque::new();
+        loop {
+            // Only the copies are made with the lock, not what is noted of them:
+            // that takes locks of its own.
+            let Some((wanted, outcome)) = lot.pop_front() else {
+                while let Some(frozen) = wanted.pop_front_if(|wanted| wanted.texture.is_frozen()) {
+                    HELD_BACK.fetch_add(1, Ordering::Relaxed);
+                    descriptors::hold::put_off(&frozen.texture);
+                }
+                if wanted.is_empty() {
+                    break;
+                }
+                let mut lap = Instant::now();
+                let _mappings = lock_short.then(|| {
+                    let mappings = victory_hle::oldwolf_graphics::lock_title_memory();
+                    did(Does::TitleLock, &mut lap);
+                    mappings
+                });
+                let held = if lock_short { held } else { Duration::ZERO };
+                let ready = |wanted: &Refresh| !wanted.texture.is_frozen();
+                one_lot(&mut wanted, &mut lot, held, ready, |wanted| self.one(cmd, wanted, &mut kept, frame));
+                did(Does::Copies, &mut lap);
                 continue;
-            }
-            let mut lap = Instant::now();
-            let outcome = if lock_short {
-                let _mappings = victory_hle::oldwolf_graphics::lock_title_memory();
-                did(Does::TitleLock, &mut lap);
-                self.one(cmd, &wanted, &mut kept, frame)
-            } else {
-                self.one(cmd, &wanted, &mut kept, frame)
             };
-            did(Does::Copies, &mut lap);
+            let mut lap = Instant::now();
             if placed::heal()
                 && !matches!(outcome, Outcome::Recorded | Outcome::Later)
                 && let Some(view) = wanted.view.as_ref().filter(|view| view.is_resident() && wanted.texture.never_filled())
@@ -882,6 +914,33 @@ mod tests {
         assert_eq!((none.unwrap().len(), tries), (3, 5), "it comes to an end");
         assert!(in_parts(&items, 64, |_| anyhow::bail!("no command buffer")).is_err());
         assert!(in_parts(&items[..0], 64, |_| panic!("nothing to do")).unwrap().is_empty());
+    }
+
+    /// `ORDER_LOCK_LOT`: each once and in order, one at a time without it, no
+    /// more behind one that has to wait, and none begun when the time is up.
+    #[test]
+    fn copies_under_one_lock_keep_their_order() {
+        let lots = |held: Duration, waits: Option<u32>, takes: Duration| {
+            let mut from: VecDeque<u32> = (0..10).collect();
+            let (mut seen, mut sizes) = (Vec::new(), Vec::new());
+            while !from.is_empty() {
+                let mut done = VecDeque::new();
+                one_lot(&mut from, &mut done, held, |&n| Some(n) != waits, |&n| {
+                    std::thread::sleep(takes);
+                    n * 2
+                });
+                sizes.push(done.len());
+                assert!(done.iter().all(|&(n, twice)| twice == n * 2));
+                seen.extend(done.into_iter().map(|(n, _)| n));
+            }
+            assert!(seen.into_iter().eq(0..10));
+            sizes
+        };
+        let long = Duration::from_secs(60);
+        assert_eq!(lots(Duration::ZERO, None, Duration::ZERO), [1; 10]);
+        assert_eq!(lots(long, None, Duration::ZERO), [10]);
+        assert_eq!(lots(long, Some(4), Duration::ZERO), [4, 6]);
+        assert_eq!(lots(Duration::from_millis(1), None, Duration::from_millis(3)), [1; 10]);
     }
 
     /// `TEXTURE_HEAL`: an image whose copy failed is not made again before its

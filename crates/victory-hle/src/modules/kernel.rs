@@ -241,9 +241,16 @@ pub extern "C" fn exit(code: i32) -> ! {
     host::exit(code)
 }
 
+fn crt_abort_hook_enabled() -> bool {
+    std::env::var_os("OLDWOLF_CRT_ABORT_HOOK").is_none_or(|v| v != "0")
+}
+
 /// The CRT's `abort` (also reached from `terminate`): logged like [`exit`].
 pub extern "C" fn abort() -> ! {
     tracing::error!(from = %host::callers(), "title aborts");
+    if crt_abort_hook_enabled() {
+        host::log_abort("title calls abort");
+    }
     host::abort()
 }
 
@@ -251,13 +258,112 @@ pub extern "C" fn abort() -> ! {
 /// the host's `abort`.
 pub extern "C" fn terminate() -> ! {
     tracing::error!(from = %host::callers(), "title calls terminate");
+    if crt_abort_hook_enabled() {
+        host::log_abort("title calls terminate");
+    }
     host::abort()
 }
 
 /// See [`terminate`].
 pub extern "C" fn _invalid_parameter_noinfo_noreturn() -> ! {
     tracing::error!(from = %host::callers(), "title passed an invalid parameter");
+    if crt_abort_hook_enabled() {
+        host::log_abort("title calls _invalid_parameter_noinfo_noreturn");
+    }
     host::abort()
+}
+
+pub extern "C" fn _invalid_parameter(
+    expr: *const u16,
+    func: *const u16,
+    file: *const u16,
+    line: u32,
+    reserved: usize,
+) {
+    if crt_abort_hook_enabled() {
+        let detail = format!(
+            "title calls _invalid_parameter (func={:?} file={:?}:{line} expr={:?})",
+            if func.is_null() { String::new() } else { wide(func) },
+            if file.is_null() { String::new() } else { wide(file) },
+            if expr.is_null() { String::new() } else { wide(expr) },
+        );
+        host::log_invalid(&detail);
+    }
+    host::invalid_parameter(expr, func, file, line, reserved);
+}
+
+pub extern "C" fn _invalid_parameter_noinfo() {
+    if crt_abort_hook_enabled() {
+        host::log_invalid("title calls _invalid_parameter_noinfo");
+    }
+    host::invalid_parameter_noinfo();
+}
+
+pub extern "C" fn _invoke_watson(
+    expr: *const u16,
+    func: *const u16,
+    file: *const u16,
+    line: u32,
+    reserved: usize,
+) -> ! {
+    if crt_abort_hook_enabled() {
+        let detail = format!(
+            "title calls _invoke_watson (func={:?} file={:?}:{line} expr={:?})",
+            if func.is_null() { String::new() } else { wide(func) },
+            if file.is_null() { String::new() } else { wide(file) },
+            if expr.is_null() { String::new() } else { wide(expr) },
+        );
+        tracing::error!(from = %host::callers(), "{detail}");
+        host::log_abort(&detail);
+    }
+    host::invoke_watson(expr, func, file, line, reserved)
+}
+
+pub extern "C" fn _purecall() -> i32 {
+    if crt_abort_hook_enabled() {
+        tracing::error!(from = %host::callers(), "title calls _purecall");
+        host::log_abort("title calls _purecall");
+    }
+    host::abort()
+}
+
+pub extern "C" fn _wassert(message: *const u16, file: *const u16, line: u32) {
+    if crt_abort_hook_enabled() {
+        let detail = format!(
+            "title calls _wassert (file={:?}:{line} message={:?})",
+            if file.is_null() { String::new() } else { wide(file) },
+            if message.is_null() { String::new() } else { wide(message) },
+        );
+        tracing::error!(from = %host::callers(), "{detail}");
+        host::log_abort(&detail);
+    }
+    host::wassert(message, file, line);
+}
+
+pub extern "C" fn _assert(message: *const u8, file: *const u8, line: u32) {
+    if crt_abort_hook_enabled() {
+        let detail = format!(
+            "title calls _assert (file={:?}:{line} message={:?})",
+            if file.is_null() { String::new() } else { narrow(file) },
+            if message.is_null() { String::new() } else { narrow(message) },
+        );
+        tracing::error!(from = %host::callers(), "{detail}");
+        host::log_abort(&detail);
+    }
+    host::assert_a(message, file, line);
+}
+
+pub extern "system" fn RaiseFailFastException(
+    record: *const c_void,
+    context: *const c_void,
+    flags: u32,
+) {
+    if crt_abort_hook_enabled() {
+        let detail = host::describe_fail_fast(record, flags);
+        tracing::error!(from = %host::callers(), "{detail}");
+        host::log_abort(&detail);
+    }
+    host::raise_fail_fast(record, context, flags);
 }
 
 /// The title's unhandled-exception filter. Ours stands in front of it and
@@ -286,6 +392,7 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
     if process as isize == -1 {
         tracing::warn!(code, from = %host::callers(), "title terminates the process");
+        crate::modules::xgamesave::settle();
     }
     host::terminate_process(process, code)
 }
@@ -940,6 +1047,8 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
+            "ucrtbase.dll",
+            "vcruntime140*",
         ],
         exports: vec![
             hle_export!(__p___argc),
@@ -961,6 +1070,13 @@ pub(crate) fn module() -> HleModule {
             hle_export!(abort),
             hle_export!(terminate),
             hle_export!(_invalid_parameter_noinfo_noreturn),
+            hle_export!(_invalid_parameter),
+            hle_export!(_invalid_parameter_noinfo),
+            hle_export!(_invoke_watson),
+            hle_export!(_purecall),
+            hle_export!(_wassert),
+            hle_export!(_assert),
+            hle_export!(RaiseFailFastException),
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
@@ -1066,6 +1182,134 @@ mod host {
     pub(super) fn abort() -> ! {
         // SAFETY: see above.
         unsafe { crt_abort() }
+    }
+
+    pub(super) fn log_abort(reason: &str) {
+        victory_loader::report_abort(reason);
+    }
+
+    pub(super) fn log_invalid(reason: &str) {
+        victory_loader::report_invalid(reason);
+    }
+
+    pub(super) fn invalid_parameter(
+        expr: *const u16,
+        func: *const u16,
+        file: *const u16,
+        line: u32,
+        reserved: usize,
+    ) {
+        let dll: Vec<u16> = "ucrtbase.dll\0".encode_utf16().collect();
+        // SAFETY: forwarding to host ucrtbase `_invalid_parameter` when loaded.
+        unsafe {
+            let m = GetModuleHandleW(dll.as_ptr());
+            if !m.is_null()
+                && let Some(f) = GetProcAddress(m, c"_invalid_parameter".as_ptr().cast())
+            {
+                let f: extern "C" fn(*const u16, *const u16, *const u16, u32, usize) =
+                    std::mem::transmute(f);
+                f(expr, func, file, line, reserved);
+            }
+        }
+    }
+
+    pub(super) fn invalid_parameter_noinfo() {
+        let dll: Vec<u16> = "ucrtbase.dll\0".encode_utf16().collect();
+        // SAFETY: forwarding to host ucrtbase `_invalid_parameter_noinfo` when loaded.
+        unsafe {
+            let m = GetModuleHandleW(dll.as_ptr());
+            if !m.is_null()
+                && let Some(f) = GetProcAddress(m, c"_invalid_parameter_noinfo".as_ptr().cast())
+            {
+                let f: extern "C" fn() = std::mem::transmute(f);
+                f();
+            }
+        }
+    }
+
+    pub(super) fn invoke_watson(
+        expr: *const u16,
+        func: *const u16,
+        file: *const u16,
+        line: u32,
+        reserved: usize,
+    ) -> ! {
+        let dll: Vec<u16> = "ucrtbase.dll\0".encode_utf16().collect();
+        // SAFETY: forwarding to host ucrtbase `_invoke_watson` when loaded.
+        unsafe {
+            let m = GetModuleHandleW(dll.as_ptr());
+            if !m.is_null()
+                && let Some(f) = GetProcAddress(m, c"_invoke_watson".as_ptr().cast())
+            {
+                let f: extern "C" fn(*const u16, *const u16, *const u16, u32, usize) -> ! =
+                    std::mem::transmute(f);
+                f(expr, func, file, line, reserved);
+            }
+            crt_abort()
+        }
+    }
+
+    pub(super) fn wassert(message: *const u16, file: *const u16, line: u32) {
+        let dll: Vec<u16> = "ucrtbase.dll\0".encode_utf16().collect();
+        // SAFETY: forwarding to host ucrtbase `_wassert` when loaded.
+        unsafe {
+            let m = GetModuleHandleW(dll.as_ptr());
+            if !m.is_null()
+                && let Some(f) = GetProcAddress(m, c"_wassert".as_ptr().cast())
+            {
+                let f: extern "C" fn(*const u16, *const u16, u32) = std::mem::transmute(f);
+                f(message, file, line);
+                return;
+            }
+            crt_abort()
+        }
+    }
+
+    pub(super) fn assert_a(message: *const u8, file: *const u8, line: u32) {
+        let dll: Vec<u16> = "ucrtbase.dll\0".encode_utf16().collect();
+        // SAFETY: forwarding to host ucrtbase `_assert` when loaded.
+        unsafe {
+            let m = GetModuleHandleW(dll.as_ptr());
+            if !m.is_null()
+                && let Some(f) = GetProcAddress(m, c"_assert".as_ptr().cast())
+            {
+                let f: extern "C" fn(*const u8, *const u8, u32) = std::mem::transmute(f);
+                f(message, file, line);
+                return;
+            }
+            crt_abort()
+        }
+    }
+
+    pub(super) fn describe_fail_fast(record: *const c_void, flags: u32) -> String {
+        use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD;
+        if record.is_null() {
+            return format!("title calls RaiseFailFastException (record=null flags={flags:#x})");
+        }
+        // SAFETY: title passed an EXCEPTION_RECORD pointer to RaiseFailFastException.
+        let rec = unsafe { &*record.cast::<EXCEPTION_RECORD>() };
+        format!(
+            "title calls RaiseFailFastException (code={:#010x} at={} flags={flags:#x})",
+            rec.ExceptionCode as u32,
+            victory_loader::locate(rec.ExceptionAddress as usize),
+        )
+    }
+
+    pub(super) fn raise_fail_fast(record: *const c_void, context: *const c_void, flags: u32) {
+        let dll: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
+        // SAFETY: forwarding to host kernel32 `RaiseFailFastException`.
+        unsafe {
+            let m = GetModuleHandleW(dll.as_ptr());
+            if !m.is_null()
+                && let Some(f) = GetProcAddress(m, c"RaiseFailFastException".as_ptr().cast())
+            {
+                let f: extern "system" fn(*const c_void, *const c_void, u32) =
+                    std::mem::transmute(f);
+                f(record, context, flags);
+                return;
+            }
+            crt_abort()
+        }
     }
 
     pub(super) fn terminate_process(process: *mut c_void, code: u32) -> i32 {
@@ -1176,6 +1420,30 @@ mod host {
     }
 
     pub(super) fn abort() -> ! {
+        std::process::abort()
+    }
+
+    pub(super) fn log_abort(reason: &str) {
+        eprintln!("VIctory: fatal abort ({reason})");
+    }
+
+    pub(super) use log_abort as log_invalid;
+
+    pub(super) fn invalid_parameter(_: *const u16, _: *const u16, _: *const u16, _: u32, _: usize) {}
+    pub(super) fn invalid_parameter_noinfo() {}
+    pub(super) fn invoke_watson(_: *const u16, _: *const u16, _: *const u16, _: u32, _: usize) -> ! {
+        std::process::abort()
+    }
+    pub(super) fn wassert(_: *const u16, _: *const u16, _: u32) {
+        std::process::abort()
+    }
+    pub(super) fn assert_a(_: *const u8, _: *const u8, _: u32) {
+        std::process::abort()
+    }
+    pub(super) fn describe_fail_fast(_: *const c_void, flags: u32) -> String {
+        format!("title calls RaiseFailFastException (flags={flags:#x})")
+    }
+    pub(super) fn raise_fail_fast(_: *const c_void, _: *const c_void, _: u32) {
         std::process::abort()
     }
 
@@ -1504,5 +1772,31 @@ mod tests {
         // Live-toggled OFF (`max_ms == 0.0`): 1:1 continuous without jumping.
         let v_off = q.advance(real + ms(50), FREQ, 3, 0.0);
         assert_eq!(v_off - prev, ms(50));
+    }
+
+    #[test]
+    fn crt_and_failfast_aborts_resolve_to_hle() {
+        let resolver = crate::HleResolver::new(HostPolicy::none());
+        let sym = |name: &str| victory_pe::ImportSymbol::Name { hint: 0, name: name.into() };
+        for (dll, name) in [
+            ("ucrtbase.dll", "abort"),
+            ("ucrtbase.dll", "terminate"),
+            ("ucrtbase.dll", "_invalid_parameter"),
+            ("ucrtbase.dll", "_invalid_parameter_noinfo"),
+            ("ucrtbase.dll", "_invalid_parameter_noinfo_noreturn"),
+            ("ucrtbase.dll", "_invoke_watson"),
+            ("ucrtbase.dll", "_wassert"),
+            ("ucrtbase.dll", "_assert"),
+            ("vcruntime140.dll", "_purecall"),
+            ("kernel32.dll", "RaiseFailFastException"),
+            ("kernelbase.dll", "RaiseFailFastException"),
+            ("api-ms-win-core-errorhandling-l1-1-0.dll", "RaiseFailFastException"),
+        ] {
+            assert_eq!(
+                resolver.classify(dll, &sym(name)),
+                Some(victory_loader::Provenance::Hle),
+                "{dll}!{name} should resolve to HLE"
+            );
+        }
     }
 }

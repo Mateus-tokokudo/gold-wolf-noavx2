@@ -221,7 +221,7 @@ impl Heard {
                 2
             } else if !texture.has_old_bytes() {
                 3
-            } else if limited && !tails::drawn_by_title(&texture) && !texture.takes_a_piece(frame) {
+            } else if limited && !tails::at_once(&texture, frame) && !texture.takes_a_piece(frame) {
                 // Not of a picture the title draws: its last piece, a frame late,
                 // hides the trees of before the camera moved.
                 self.later.push(Arc::downgrade(&texture));

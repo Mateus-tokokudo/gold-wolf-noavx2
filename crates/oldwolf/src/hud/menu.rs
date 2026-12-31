@@ -768,6 +768,16 @@ pub(crate) static META: [Meta; live::COUNT] = [
         "What the processor keeps fetching back stays out longer.", "Off: tried again after 2,048 frames each time."),
     m(Id::SwapchainImages, "Pictures of the window", G_BATCH,
         "3: the next picture need not wait for the one on the screen.", "0: two."),
+    m(Id::HotRoomRest, "Pages come back after", G_BATCH,
+        "Frames until a page may return that left card memory because it was full.", "256: soon after there is room. 2048: as before."),
+    m(Id::OrderLockLot, "Copies under one lock", G_BATCH,
+        "Microseconds the title memory lock is kept for one texture copy after another.", "200: thousands of copies in one frame wait less for the game. 0: one lock for each."),
+    m(Id::WindowAtOnce, "Window: pictures at once", G_BATCH,
+        "Even frames in a window.", "Off: they wait in line."),
+    m(Id::BatchAfterPresent, "Window: empty batch after", G_BATCH,
+        "Trial against uneven frames in a window or a shared screen.", "Off: none."),
+    m(Id::ScreenShared, "Share the full screen", G_BATCH,
+        "May keep card memory free in full screen, but brings the small hitches of a window with it.", "The driver takes the screen: the picture runs evenly."),
     m(Id::ReadPagesBeside, "Pages in use go beside", G_BATCH,
         "Other memory for a page comes as soon as nobody reads it.", "The card stands for every such bind."),
     m(Id::DepthScratch, "Reuse depth copy buffer", G_BATCH,
@@ -816,6 +826,14 @@ pub(crate) static META: [Meta; live::COUNT] = [
         "Walk forward from the first view in a memory snapshot.", "Off searches twice for the same view."),
     m(Id::UnmapsLater, "Unmaps go later", G_BATCH,
         "Pages the game gives back are taken off the card a few frames later, without holding it.", "Off: at once, the card finishes everything first."),
+    m(Id::TurnSleeps, "Job threads sleep", G_BATCH,
+        "The game's job threads sleep until it is their turn to hand work over.", "Off: they spin and burn the core of the one they wait for."),
+    m(Id::SaveBehind, "Save in the background", G_BATCH,
+        "Saves go to disk while the game goes on, in order.", "Off: the game stands still until the disk is done."),
+    m(Id::ShortPixelPrograms, "Short glass program", G_BATCH,
+        "Broken glass is drawn by a shorter program that does the same.", "Off: the older, longer one."),
+    m(Id::QuadCorners, "Native draws: quads", G_BATCH,
+        "Lamp glows and other quads go the fast way too.", "Off: the game's own code draws them, with the same picture."),
     m(Id::LoadsKept, "Loads: kept unpacked", G_BATCH,
         "MiB of loaded data that stay in memory at most, for when the title asks again. Takes only what is free.", "0: read and unpacked every time."),
     m(Id::LoadsAdaptiveReserve, "Loads: adaptive reserve", G_BATCH,
@@ -847,6 +865,15 @@ pub(crate) static META: [Meta; live::COUNT] = [
     m(Id::Core2LightSlots, "Light buffer slots", G_BATCH,
         "Recorders keep plain buffer views as two words, not as a counted object.",
         "2 also compares every slot, slow. Off: every slot is a full entry."),
+    m(Id::UniformTables, "Uniform descriptor indices", G_BATCH,
+        "Avoid broadcasting indices that are identical in every lane. Pipelines are prepared in the background.",
+        "Off: use the original pipelines immediately."),
+    m(Id::PackedFields, "Packed half forwarding", G_BATCH,
+        "Forward proven 16-bit packed-register halves directly while keeping all float conversions. Pipelines are prepared in the background.",
+        "Off: use pipelines without packed-field forwarding."),
+    m(Id::FsrTile, "FSR color tile", G_BATCH,
+        "Share source colors in FSR accumulation up to 70 percent render scale.",
+        "Off: each output pixel reads its own nine colors."),
     m(Id::Upscaler, "Upscaler", G_LOOK, "1: FSR 3.1. 0: the title's own.", "Row of the QUALITY page."),
     m(Id::ShaderNotice, "Shader notice", G_LOOK, "A line at the top while shaders or pipelines are made.", "None."),
     m(Id::FrameGen, "Frame generation", G_LOOK, "2: a made picture between each two. 0: off.", "Row of the QUALITY page."),
@@ -873,6 +900,10 @@ pub(crate) static META: [Meta; live::COUNT] = [
         "Indoors a lost reflection gets the light of the room.", "Off: it gets the sky, and shop floors shine white."),
     m(Id::SmallAtOnce, "Small pictures at once", G_BATCH,
         "What is hidden is judged by the newest picture.", "Off: after a pause it comes 2 or 3 frames late."),
+    m(Id::SmallLeftOver, "Small pictures left over", G_BATCH,
+        "Frames without use until such a picture is no longer copied at each change.", "120: no freezes from thousands of copies. 0: always copied, as before."),
+    m(Id::SecondMipBias, "Sharp surfaces", G_LOOK,
+        "Surfaces as sharp as the title asks for at this render scale.", "Off: blurrier, as before. Counts from the next start."),
     m(Id::SkyRaysStop, "Leaves keep out the sky", G_LOOK,
         "Less sky light inside trees, under cars and roofs.",
         "Percent. 0: every light ray gets the whole sky."),
@@ -2305,7 +2336,7 @@ mod tests {
             assert_eq!(live::int(d.id), before, "{}", d.name);
             flipped += 1;
         }
-        assert_eq!(flipped, live::COUNT - 5);
+        assert_eq!(flipped, live::COUNT - 6);
     }
 
     #[test]

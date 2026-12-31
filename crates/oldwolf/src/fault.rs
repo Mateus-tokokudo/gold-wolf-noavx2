@@ -324,6 +324,12 @@ fn write_head(file: &mut dyn Write, operation: &str, frame: u64, batch: u64) {
     crate::live::write_trail(file);
 }
 
+/// The one line for the log: the call that was told first, and what the card
+/// had not finished then.
+fn first_line(operation: &str, at: Stamp, unfinished: &str) -> String {
+    format!("oldwolf device lost first | call={operation} frame={} submission={} | {unfinished}", at.frame, at.batch)
+}
+
 fn path() -> PathBuf {
     std::env::var_os("OLDWOLF_DEVICE_FAULT_PATH")
         .map(PathBuf::from)
@@ -333,6 +339,11 @@ fn path() -> PathBuf {
 impl Reporter {
     /// Query immediately on loss, before the submission and descriptor owners unwind.
     pub(crate) fn report(&self, operation: &str, context: impl FnOnce(&mut dyn Write)) {
+        // Whoever hears of the loss first says so, before anything here can take long.
+        static FIRST: AtomicBool = AtomicBool::new(true);
+        if FIRST.swap(false, Relaxed) {
+            eprintln!("{}", first_line(operation, now(), &crate::direct::unfinished_batch()));
+        }
         crate::hud::note_alert("DEVICE_LOST", crate::copy_backing::frame_number(), operation);
         eprint!("oldwolf device lost {}", crate::live::trail_text());
         // Every device-lost path comes here: name the draw the GPU stopped in.
@@ -610,6 +621,13 @@ mod bound_tests {
 #[cfg(test)]
 mod live_trail_tests {
     use crate::live::{self, Id, Source};
+
+    #[test]
+    fn the_first_loss_is_one_line_with_the_call_and_the_batch() {
+        let line = super::first_line("vkQueuePresentKHR", super::Stamp { frame: 9, batch: 4 }, &crate::direct::unfinished_batch());
+        assert!(line.starts_with("oldwolf device lost first | call=vkQueuePresentKHR frame=9 submission=4 | "), "{line}");
+        assert!(!line.contains('\n'));
+    }
 
     #[test]
     fn live_trail_in_forced_fault_report() {

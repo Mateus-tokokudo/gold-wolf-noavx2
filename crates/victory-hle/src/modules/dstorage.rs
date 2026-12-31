@@ -2120,7 +2120,21 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         }
         std::thread::sleep(std::time::Duration::from_millis(1 << tries));
         tries += 1;
-        crate::graphics::kernel_will_write(out.as_ptr() as usize + done, out.len() - done);
+        let (at, left) = (out.as_ptr() as usize + done, out.len() - done);
+        // Before anything is opened: at the first failure and at the last.
+        #[cfg(windows)]
+        if tries == 1 || tries == READ_RETRIES {
+            tracing::warn!(tries, pages = %super::files::pages_say(at, left), "dstorage: the destination of the failed read");
+        }
+        crate::graphics::kernel_will_write(at, left);
+        // That was not enough for a page still guarded: a write of our own
+        // opens it. False: one of the pages is not mapped at all.
+        #[cfg(windows)]
+        if error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_NOACCESS as i32)
+            && !super::files::open_pages(at, left)
+        {
+            tracing::warn!(at = format_args!("{at:#x}"), left, tries, "dstorage: the destination is not all mapped title memory");
+        }
     };
     READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     result

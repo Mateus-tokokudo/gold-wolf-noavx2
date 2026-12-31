@@ -665,10 +665,31 @@ pub(super) fn drawn_by_title(texture: &Texture) -> bool {
     small_and_plain(texture.desc.format, texture.source_bytes()) && crate::live::on(crate::live::Id::SmallAtOnce)
 }
 
+/// Whether one that no shader sampled for `quiet` frames is left over
+/// (`SMALL_LEFT_OVER`, 0: none is). The title gives its memory to other things
+/// again and again, and with [`drawn_by_title`] each change was copied: 71,000
+/// copies in a frame of 2.5 s, 69,500 of them of what that frame had copied.
+fn left_over(quiet: u64, after: u64) -> bool {
+    after != 0 && quiet >= after.max(OTHER)
+}
+
+#[test]
+fn only_what_was_long_unused_is_left_over() {
+    assert!(!left_over(u64::MAX, 0), "off: as before");
+    assert!(!left_over(119, 120) && left_over(120, 120));
+    assert!(!left_over(OTHER - 1, 1), "never sooner than any other texture");
+}
+
+/// Such a picture ([`drawn_by_title`]) that is still in use, or was not long ago.
+pub(super) fn at_once(texture: &Texture, frame: u64) -> bool {
+    drawn_by_title(texture)
+        && !left_over(texture.quiet_for(frame), crate::live::int(crate::live::Id::SmallLeftOver).max(0) as u64)
+}
+
 /// Whether new bytes in the memory of `texture` are another texture, and not
 /// the next picture of one in use.
 pub(super) fn another(texture: &Texture, frame: u64) -> bool {
-    if drawn_by_title(texture) {
+    if at_once(texture, frame) {
         return false;
     }
     texture.ahead.unused() || frame.saturating_sub(texture.last_used()) >= OTHER

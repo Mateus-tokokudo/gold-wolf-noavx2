@@ -21,6 +21,9 @@ use windows_sys::Win32::{
 };
 use windows_sys::core::BOOL;
 
+#[path = "whom.rs"]
+mod whom;
+
 const SLICE_MS: u32 = 16;
 
 pub(crate) fn enabled() -> bool {
@@ -277,6 +280,7 @@ fn wait(timeout: u32, operation: &'static str, object: Option<(HANDLE, BOOL)>, h
     }
     let start = Instant::now();
     let mut trace = Trace::new(operation);
+    let mut whom: Option<whom::Waiting> = None;
     let (result, error) = loop {
         let remaining = if timeout == INFINITE {
             INFINITE
@@ -295,9 +299,15 @@ fn wait(timeout: u32, operation: &'static str, object: Option<(HANDLE, BOOL)>, h
         {
             describe_wait_object(handle, timeout, alertable);
         }
+        if let Some((handle, _)) = object && whom::enabled() {
+            whom.get_or_insert_with(|| whom::Waiting::on(handle)).lasts(start);
+        }
         trace.pending();
         trace.pump();
     };
+    if let Some(whom) = whom {
+        whom.over(start);
+    }
     if trace.announced && trace_wait_objects() && let Some((handle, _)) = object {
         let thread = unsafe { GetCurrentThreadId() };
         log_line(thread, owner(), format!("oldwolf title wait returned | thread={thread} handle={handle:p} result={result:#x} last_error={error} elapsed_ms={}", trace.when.elapsed().as_millis()));
@@ -652,6 +662,8 @@ impl<R: ImportResolver> ImportResolver for Resolver<R> {
             "WaitForSingleObjectEx" => single_ex as *const (),
             "WaitForMultipleObjects" => multiple as *const (),
             "WaitForMultipleObjectsEx" => multiple_ex as *const (),
+            "SetEvent" if whom::enabled() => whom::set_event as *const (),
+            "ReleaseSemaphore" if whom::enabled() => whom::release_semaphore as *const (),
             _ => return host,
         };
         Resolution::Found {

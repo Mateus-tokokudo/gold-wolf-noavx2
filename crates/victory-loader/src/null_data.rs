@@ -3,9 +3,12 @@
 //! not look, ends the process there. Such a read gives zeros here instead, a
 //! write goes nowhere, and the log says which script instruction it was.
 
+use std::fmt::Write as _;
 use std::ops::Range;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use windows_sys::Win32::Storage::FileSystem::WriteFile;
+use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE};
 use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, ReadProcessMemory};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -71,6 +74,98 @@ fn read<const N: usize>(at: usize) -> Option<[u8; N]> {
     (ok != 0 && got == N).then_some(bytes)
 }
 
+fn word(at: usize) -> Option<usize> {
+    read(at).map(usize::from_le_bytes)
+}
+
+/// A line of the log without memory of the heap; what does not fit is left out.
+struct Line {
+    text: [u8; 2048],
+    len: usize,
+}
+
+impl std::fmt::Write for Line {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        // One byte stays free for the end of the line.
+        let n = s.len().min(self.text.len() - 1 - self.len);
+        self.text[self.len..][..n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
+/// Bytes from one frame of the interpreter to that of the function it called.
+const FRAME: usize = 0x38;
+/// Fields of an object the log shows, 8 bytes each.
+const FIELDS: usize = 24;
+
+/// The 32-bit name (joaat, lower case) of the class of the object at `at`, and
+/// how many bytes of fields follow its first 8.
+fn class(at: usize) -> Option<(u32, usize)> {
+    if at < NOTHING || at % 8 != 0 {
+        return None;
+    }
+    let class = word(at)?;
+    if class < NOTHING || class % 8 != 0 {
+        return None;
+    }
+    let name = u32::from_le_bytes(read(class + 0x18)?);
+    let size = u16::from_le_bytes(read(class + 0x70)?) as usize;
+    (name != 0 && word(class + 0x10)? != 0 && size <= 0x1ff9).then_some((name, size))
+}
+
+/// Which script functions were running, innermost first: the script's name and
+/// the place in it. Of the innermost, what its first argument holds (`this`,
+/// where the function has one): the offset in the object, then `0`, the class
+/// of the object there, or the bare value.
+fn whose(context: &CONTEXT) -> Line {
+    let mut line = Line { text: [0; 2048], len: 0 };
+    let Some(mut frame) = word((context.Rbp as usize).wrapping_add(0x48)) else { return line };
+    let mut at = context.Rsi as usize;
+    for depth in 0..6 {
+        let Some(script) = word(frame.wrapping_add(8)).filter(|s| *s >= NOTHING) else { break };
+        let (Some(name), Some(code)) = (read(script.wrapping_add(0x10)), word(script.wrapping_add(0xe8))) else { break };
+        let Some(place) = at.checked_sub(code).filter(|place| *place < 1 << 28) else { break };
+        let _ = write!(line, "{} {:08x}+{place:x}", if depth == 0 { "in" } else { " <-" }, u32::from_le_bytes(name));
+        let this = word(frame.wrapping_add(0x10)).and_then(word).unwrap_or(0);
+        if let Some((name, size)) = class(this) {
+            let _ = write!(line, " of a {name:08x}");
+            if depth == 0 {
+                let _ = write!(line, " ({size:x} bytes:");
+                for offset in (8..8 + size).step_by(8).take(FIELDS) {
+                    let Some(value) = word(this + offset) else { break };
+                    let _ = match class(value) {
+                        Some((name, _)) => write!(line, " {offset:x}=a {name:08x}"),
+                        None => write!(line, " {offset:x}={value:x}"),
+                    };
+                }
+                let _ = write!(line, ")");
+            }
+        }
+        frame = frame.wrapping_sub(FRAME);
+        // Where the caller goes on.
+        let Some(back) = word(frame) else { break };
+        at = back;
+    }
+    line
+}
+
+/// Writes `line` to the log as it is: no lock and no memory of ours.
+fn say(line: &mut Line) {
+    line.text[line.len] = b'\n';
+    let mut written = 0;
+    // SAFETY: the bytes are ours; a missing handle is refused.
+    unsafe {
+        WriteFile(
+            GetStdHandle(STD_ERROR_HANDLE),
+            line.text.as_ptr(),
+            line.len as u32 + 1,
+            &mut written,
+            std::ptr::null_mut(),
+        );
+    }
+}
+
 /// True if the access of `address` at `context.Rip` can be made again.
 pub(crate) fn cure(context: &mut CONTEXT, address: usize, write: bool) -> bool {
     let rip = context.Rip as usize;
@@ -96,6 +191,14 @@ pub(crate) fn cure(context: &mut CONTEXT, address: usize, write: bool) -> bool {
             crate::crash::locate(rip),
             context.Rbp,
         );
+    }
+    if n <= 8 {
+        let found = whose(context);
+        let mut line = Line { text: [0; 2048], len: 0 };
+        let _ = write!(line, "oldwolf script whose | n={n} ");
+        // The bytes are of `write!` alone; a cut in the middle of a character cannot be.
+        let _ = line.write_str(std::str::from_utf8(&found.text[..found.len]).unwrap_or(""));
+        say(&mut line);
     }
     let pages = if write { (&raw const NOWHERE) as u64 } else { (&raw const ZEROS) as u64 };
     let register = crate::crash::gpr(context, base);
@@ -123,6 +226,55 @@ mod tests {
         ] {
             assert_eq!(base_register(code), base, "{code:02x?}");
         }
+    }
+
+    #[test]
+    fn the_log_names_the_script_and_what_its_object_holds() {
+        // A thread of the interpreter with two frames, as the title lays them out.
+        let mut memory = Box::new([0u64; 0x200]);
+        let base = memory.as_ptr() as usize;
+        let at = |i: usize| (base + i * 8) as u64;
+        let (thread, frames, script, outer, args, this, class_a, class_b, other) =
+            (0, 0x10, 0x20, 0x40, 0x60, 0x70, 0x80, 0xa0, 0xc0);
+        memory[thread + 0x48 / 8] = at(frames + FRAME / 8);
+        // The caller: its place, its script, no arguments.
+        memory[frames] = 0x50_0000 + 0x123;
+        memory[frames + 1] = at(outer);
+        let inner = frames + FRAME / 8;
+        (memory[inner + 1], memory[inner + 2]) = (at(script), at(args));
+        (memory[script + 2], memory[script + 0xe8 / 8]) = (0x1111_2222, 0x40_0000);
+        (memory[outer + 2], memory[outer + 0xe8 / 8]) = (0x3333_4444, 0x50_0000);
+        memory[args] = at(this);
+        for (class, name, size) in [(class_a, 0xaaaa_0001u64, 0x20), (class_b, 0xbbbb_0002, 8)] {
+            (memory[class + 2], memory[class + 3], memory[class + 0x70 / 8]) = (9, name, size);
+        }
+        memory[other] = at(class_b);
+        // The object: another one, a number, nothing, a number that looks like an address.
+        memory[this..this + 5].copy_from_slice(&[at(class_a), at(other), 5, 0, 0x7000_0000_0000]);
+        // SAFETY: a zeroed context is valid.
+        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
+        (context.Rbp, context.Rsi) = (at(thread), 0x40_0000 + 0xb3615);
+        let text = |line: Line| String::from_utf8(line.text[..line.len].to_vec()).unwrap();
+        assert_eq!(
+            text(whose(&context)),
+            "in 11112222+b3615 of a aaaa0001 (20 bytes: 8=a bbbb0002 10=5 18=0 20=700000000000) <- 33334444+123"
+        );
+        // What is not there is left out, and what cannot be read is not read.
+        for (rbp, rsi) in [(0, 0), (1, 1), (u64::MAX - 7, 0), (0x7000_0000_0000, u64::MAX), (at(thread), 0)] {
+            (context.Rbp, context.Rsi) = (rbp, rsi);
+            assert_eq!(text(whose(&context)), "", "{rbp:#x}");
+        }
+        std::hint::black_box(&memory);
+    }
+
+    #[test]
+    fn a_line_too_long_is_cut() {
+        let mut line = Line { text: [0; 2048], len: 0 };
+        for _ in 0..500 {
+            write!(line, "{:08x}", 7).unwrap();
+        }
+        assert_eq!(line.len, 2047);
+        say(&mut line);
     }
 
     #[test]

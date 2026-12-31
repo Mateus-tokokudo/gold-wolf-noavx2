@@ -144,6 +144,14 @@ impl<T: Object> Drop for Ref<T> {
 fn increment(header: &Header) -> u32 {
     let previous = header.references.fetch_add(1, Ordering::Relaxed);
     if previous == 0 || previous == u32::MAX {
+        let msg = format!(
+            "COM refcount invalid (previous={previous}, header={:#x})",
+            std::ptr::from_ref(header).addr()
+        );
+        #[cfg(windows)]
+        victory_loader::report_abort(&msg);
+        #[cfg(not(windows))]
+        eprintln!("VIctory: fatal abort ({msg})");
         std::process::abort();
     }
     previous + 1

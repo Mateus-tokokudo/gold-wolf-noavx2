@@ -281,6 +281,49 @@ pub(crate) fn used_by(words: &[u32]) -> bool {
 /// shader is a vector register again.)
 /// The last descriptor of set 1 is never a window's.
 pub(crate) fn bound_tables(words: &mut Vec<u32>, slots: u32, samplers: u32) -> usize {
+    bound_impl(words, slots, samplers, false).0
+}
+
+// Only a uint at a constant path into the push block, constants and pure
+// 32-bit arithmetic on those values. In particular no inferred uniformity
+// from descriptor decorations, storage loads, subgroup ops or control flow.
+#[derive(Default)]
+struct UniformIndices {
+    push: std::collections::HashSet<u32>,
+    pointers: std::collections::HashSet<u32>,
+    values: std::collections::HashSet<u32>,
+    shifts: std::collections::HashSet<u32>,
+}
+
+impl UniformIndices {
+    fn observe(&mut self, inst: &[u32], uint: u32, fixed: &std::collections::HashSet<u32>) {
+        let binary = |op| matches!(op, op::I_ADD | op::I_SUB | op::I_MUL |
+            op::BITWISE_OR | op::BITWISE_XOR | op::BITWISE_AND);
+        match (inst[0] as u16, &inst[1..]) {
+            (op::VARIABLE, [_, id, 9]) => { self.push.insert(*id); }
+            (op::CONSTANT, [ty, id, value]) if *ty == uint => {
+                self.values.insert(*id);
+                if *value < 32 { self.shifts.insert(*id); }
+            }
+            (op::ACCESS_CHAIN | 66, [_, id, base, path @ ..])
+                if self.push.contains(base) && path.iter().all(|i| fixed.contains(i)) => {
+                self.pointers.insert(*id);
+            }
+            (op::LOAD, [ty, id, ptr]) if *ty == uint && self.pointers.contains(ptr) => {
+                self.values.insert(*id);
+            }
+            (code, [ty, id, a, b]) if *ty == uint && self.values.contains(a)
+                && ((binary(code) && self.values.contains(b))
+                    || (matches!(code, op::SHIFT_RIGHT_LOGICAL | op::SHIFT_LEFT_LOGICAL)
+                        && self.shifts.contains(b))) => {
+                self.values.insert(*id);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn bound_impl(words: &mut Vec<u32>, slots: u32, samplers: u32, prove: bool) -> (usize, usize) {
     const EXT_INST_IMPORT: u16 = 11;
     const BROADCAST: u32 = 337;
     const BALLOT: u32 = 339;
@@ -288,7 +331,7 @@ pub(crate) fn bound_tables(words: &mut Vec<u32>, slots: u32, samplers: u32) -> u
     const UMIN: u32 = 38;
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("OLDWOLF_V4_BOUND").is_none_or(|v| v != "0")) || !used_by(words) {
-        return 0;
+        return (0, 0);
     }
     let all: Vec<&[u32]> = {
         let mut rest = &words[5..];
@@ -321,7 +364,7 @@ pub(crate) fn bound_tables(words: &mut Vec<u32>, slots: u32, samplers: u32) -> u
             _ => {}
         }
     }
-    let (Some(uint), Some(glsl)) = (uint, glsl) else { return 0 };
+    let (Some(uint), Some(glsl)) = (uint, glsl) else { return (0, 0) };
     let last = |variable: &u32| match (set.get(variable)?, binding.get(variable)?) {
         (1, 0) => Some(slots + WINDOWS - 1),
         (0, 3) => Some(samplers - 1),
@@ -345,7 +388,12 @@ pub(crate) fn bound_tables(words: &mut Vec<u32>, slots: u32, samplers: u32) -> u
     // The first lane and the bounded indices by index and limit, for the rest of the block.
     let mut lane = None;
     let mut known: HashMap<(u32, u32, bool), u32> = HashMap::new();
+    let mut uniform = UniformIndices::default();
+    let mut saved = 0;
     for one in &all {
+        if prove {
+            uniform.observe(one, uint, &fixed);
+        }
         in_body |= code(one) == op::FUNCTION;
         if !in_body {
             continue;
@@ -363,7 +411,11 @@ pub(crate) fn bound_tables(words: &mut Vec<u32>, slots: u32, samplers: u32) -> u
             let lanes = apart.contains(index) || apart.contains(chain);
             let bounded = *known.entry((*index, last, lanes)).or_insert_with(|| {
                 let mut from = *index;
-                if !lanes {
+                // Same uint for any possible first active lane. The UMin
+                // below remains mandatory even for a push-constant index.
+                if !lanes && uniform.values.contains(index) {
+                    saved += 1;
+                } else if !lanes {
                     let lane = *lane.get_or_insert_with(|| {
                         let (running, lane) = (id(), id());
                         body.extend([5 << 16 | BALLOT, mask, running, scope, yes]);
@@ -388,7 +440,7 @@ pub(crate) fn bound_tables(words: &mut Vec<u32>, slots: u32, samplers: u32) -> u
         }
     }
     if sites == 0 {
-        return 0;
+        return (0, 0);
     }
     let mut out = words[..5].to_vec();
     out.extend([2 << 16 | 17, 61]);
@@ -412,10 +464,15 @@ pub(crate) fn bound_tables(words: &mut Vec<u32>, slots: u32, samplers: u32) -> u
     out.append(&mut body);
     out[3] = next;
     *words = out;
-    sites
+    (sites, saved)
 }
 
 impl BufferViews {
+    /// Same tables and clamps, returning the number of broadcasts removed.
+    pub(crate) fn bound_uniform(&self, words: &mut Vec<u32>) -> usize {
+        bound_impl(words, self.slots(), crate::direct::bindless::SAMPLER_SLOTS, true).1
+    }
+
     /// [`bound_tables`] for the sets of this device.
     pub(crate) fn bound(&self, words: &mut Vec<u32>) {
         bound_tables(words, self.slots(), crate::direct::bindless::SAMPLER_SLOTS);
@@ -664,6 +721,106 @@ mod tests {
 
     fn words(path: &std::path::Path) -> Vec<u32> {
         std::fs::read(path).unwrap().chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+    }
+
+    #[test]
+    fn uniform_tables_only_trust_constant_push_paths() {
+        let mut proof = UniformIndices::default();
+        let fixed = [3, 4].into_iter().collect();
+        let mut observe = |code: u16, args: &[u32]| {
+            let mut inst = vec![u32::from(code) | ((args.len() as u32 + 1) << 16)];
+            inst.extend(args);
+            proof.observe(&inst, 1, &fixed);
+        };
+        observe(op::CONSTANT, &[1, 3, 0]);
+        observe(op::CONSTANT, &[1, 4, 32]);
+        observe(op::VARIABLE, &[2, 5, 9]);
+        observe(op::ACCESS_CHAIN, &[2, 6, 5, 3, 4]);
+        observe(op::LOAD, &[1, 7, 6]);
+        observe(op::I_ADD, &[1, 8, 7, 4]);
+        observe(op::SHIFT_RIGHT_LOGICAL, &[1, 9, 8, 3]);
+        observe(op::SHIFT_RIGHT_LOGICAL, &[1, 10, 8, 4]); // undefined shift
+        observe(op::VARIABLE, &[2, 11, 12]); // storage buffer
+        observe(op::ACCESS_CHAIN, &[2, 12, 11, 3, 4]);
+        observe(op::LOAD, &[1, 13, 12]);
+        observe(op::ACCESS_CHAIN, &[2, 14, 5, 3, 13]); // unknown path
+        observe(op::LOAD, &[1, 15, 14]);
+        observe(op::I_ADD, &[1, 16, 8, 13]);
+        observe(op::LOAD, &[1, 17, 6, 1]); // volatile
+        assert_eq!(proof.values, [3, 4, 7, 8, 9].into_iter().collect());
+    }
+
+    fn count_op(words: &[u32], code: u16) -> usize {
+        let mut rest = &words[5..];
+        let mut n = 0;
+        while let Some(&header) = rest.first() {
+            n += usize::from(header as u16 == code);
+            rest = &rest[(header >> 16) as usize..];
+        }
+        n
+    }
+
+    #[test]
+    fn uniform_tables_preserve_clamps_and_varying_indices() {
+        // Minimal instruction stream with one repeated uniform index, one
+        // unproven index and an explicitly NonUniform chain.
+        let mut module = vec![0x0723_0203, 0x10500, 0, 40, 0];
+        let mut emit = |code: u16, args: &[u32]| {
+            module.push((((args.len() + 1) as u32) << 16) | u32::from(code));
+            module.extend(args);
+        };
+        emit(11, &[2, u32::from_le_bytes(*b"GLSL")]);
+        emit(71, &[10, 34, 1]);
+        emit(71, &[10, 33, 0]);
+        emit(71, &[25, 5300]);
+        emit(21, &[1, 32, 0]);
+        emit(43, &[1, 3, 0]);
+        emit(59, &[4, 5, 9]);
+        emit(54, &[1, 6, 0, 7]);
+        emit(248, &[8]);
+        emit(65, &[4, 11, 5, 3, 3]);
+        emit(61, &[1, 12, 11]);
+        for (chain, index) in [(20, 12), (21, 12), (22, 13), (25, 12)] {
+            emit(65, &[4, chain, 10, index, 3, 3]);
+        }
+        let mut original = module.clone();
+        assert_eq!(bound_impl(&mut original, 1024, 64, false), (4, 0));
+        assert_eq!(bound_impl(&mut module, 1024, 64, true), (4, 1));
+        assert_eq!(count_op(&original, 337), 2);
+        assert_eq!(count_op(&module, 337), 1);
+        for words in [&module, &original] {
+            assert_eq!(count_op(words, 12), 3); // UMin
+            assert_eq!(count_op(words, 71), 4); // NonUniform propagated
+            assert_eq!(count_op(words, 339), 1); // ballot for unknown index
+        }
+    }
+
+    /// CPU only. Compare both driver inputs and export for spirv-val.
+    #[test]
+    #[ignore]
+    fn uniform_tables_of_files() {
+        let dir = |name| std::path::PathBuf::from(std::env::var_os(name).expect(name));
+        for path in std::fs::read_dir(dir("OW_BOUND_IN")).unwrap().map(|entry| entry.unwrap().path()) {
+            if path.extension().is_none_or(|kind| kind != "spv") { continue }
+            let mut module = words(&path);
+            let mut old = module.clone();
+            let samplers = crate::direct::bindless::SAMPLER_SLOTS;
+            let sites = bound_tables(&mut old, CANONICAL_VIEWS, samplers);
+            let (after, saved) = bound_impl(&mut module, CANONICAL_VIEWS, samplers, true);
+            assert_eq!(sites, after);
+            assert_eq!(count_op(&old, 337), count_op(&module, 337) + saved);
+            for code in [12, 65, 66, 71] {
+                assert_eq!(count_op(&old, code), count_op(&module, code));
+            }
+            let ballots = count_op(&old, 339) - count_op(&module, 339);
+            assert_eq!(old.len() - module.len(), 6 * saved + 10 * ballots);
+            let name = path.file_name().unwrap();
+            println!("{} {sites} {saved} {ballots}", name.to_string_lossy());
+            for (mode, words) in [("old", old), ("new", module)] {
+                let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+                std::fs::write(dir("OW_BOUND_OUT").join(mode).join(name), bytes).unwrap();
+            }
+        }
     }
 
     /// Every `*.spv` in `OW_BOUND_IN` once more in `OW_BOUND_OUT`, for spirv-val and the driver's own code.

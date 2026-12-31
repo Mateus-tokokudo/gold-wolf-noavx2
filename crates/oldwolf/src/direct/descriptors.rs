@@ -3955,6 +3955,25 @@ fn note_sampler(words: [u32; 5]) {
     }
 }
 
+/// Both level biases of a console sampler as the one Vulkan has (bits of f32).
+fn level_bias(first: u32, second: u32, both: bool) -> u32 {
+    let sum = f32::from_bits(first) + f32::from_bits(second);
+    if both && sum.is_finite() { sum.to_bits() } else { first }
+}
+
+#[test]
+fn both_level_biases_of_a_console_sampler_count() {
+    let bias = |first: f32, second: f32, both| f32::from_bits(level_bias(first.to_bits(), second.to_bits(), both));
+    // What the title gives at two thirds of the size.
+    assert_eq!(bias(0.0, -1.5849624, true), -1.5849624);
+    assert_eq!(bias(0.5, -1.5, true), -1.0);
+    assert_eq!(bias(0.5, -1.5, false), 0.5);
+    assert_eq!(bias(0.5, 0.0, true), 0.5);
+    // Rubbish in the second does not take the sampler away.
+    assert_eq!(bias(0.5, f32::NAN, true), 0.5);
+    assert_eq!(bias(0.5, f32::INFINITY, true), 0.5);
+}
+
 pub(super) unsafe extern "system" fn create_sampler_x(this: This, desc: *const u32, at: u64) {
     let result = (|| -> Result<[u32; 13]> {
         ensure!(!desc.is_null(), "null console sampler");
@@ -3979,7 +3998,7 @@ pub(super) unsafe extern "system" fn create_sampler_x(this: This, desc: *const u
             word(6),
             word(7),
             word(8),
-            word(11),
+            level_bias(word(11), word(12), crate::live::on(crate::live::Id::SecondMipBias)),
             if aniso { word(13).clamp(1, 16) } else { 1 },
             compare,
             word(17),

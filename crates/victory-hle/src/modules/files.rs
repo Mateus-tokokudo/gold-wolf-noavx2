@@ -528,6 +528,62 @@ pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> Fi
 // destinations and retry a failed `ReadFile` forever. So the destination
 // is opened first, and not guarded again before the call is done.
 
+/// Writes to every page of title memory in the range the way the title does,
+/// without changing it: a page still guarded faults into its guard and is
+/// opened, which the kernel's write does not do. False if one is not there.
+pub(super) fn open_pages(buffer: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
+    };
+    let Some(last) = len.checked_sub(1).and_then(|last| buffer.checked_add(last)) else {
+        return false;
+    };
+    for page in (buffer & !0xfff..=last).step_by(0x1000) {
+        let at = page.max(buffer);
+        // SAFETY: plain data, filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        if n == 0
+            || info.State != MEM_COMMIT
+            || info.Type != MEM_MAPPED
+            || !matches!(info.Protect, PAGE_READONLY | PAGE_READWRITE)
+        {
+            return false;
+        }
+        if info.Protect == PAGE_READONLY {
+            // An exchange of 0 for 0: always a write, and never another byte.
+            // SAFETY: mapped memory the title gave to be written.
+            let byte = unsafe { std::sync::atomic::AtomicU8::from_ptr(at as *mut u8) };
+            let _ = byte.compare_exchange(0, 0, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    true
+}
+
+/// What the system says of the range, run by run, for the log.
+pub(super) fn pages_say(buffer: usize, len: usize) -> String {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let (mut at, end) = (buffer, buffer.saturating_add(len));
+    let mut said = Vec::new();
+    while at < end && said.len() < 8 {
+        // SAFETY: plain data, filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        if unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) } == 0 {
+            said.push(format!("{at:#x} unknown"));
+            break;
+        }
+        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize).max(at + 1);
+        said.push(format!(
+            "{at:#x}+{:#x} state={:#x} type={:#x} protect={:#x}",
+            next.min(end) - at, info.State, info.Type, info.Protect
+        ));
+        at = next;
+    }
+    said.join("; ")
+}
+
 pub extern "system" fn ReadFile(
     file: *mut c_void,
     buffer: *mut u8,
@@ -536,12 +592,25 @@ pub extern "system" fn ReadFile(
     overlapped: *mut c_void,
 ) -> i32 {
     let writing = crate::graphics::kernel_writing(buffer as usize, len as usize);
-    let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
-        file, buffer, len, read, overlapped,
-    );
-    // The call's error is the title's to ask for.
-    // SAFETY: plain calls.
-    let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    let call = || {
+        let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
+            file, buffer, len, read, overlapped,
+        );
+        // The call's error is the title's to ask for.
+        // SAFETY: plain calls.
+        (done, unsafe { windows_sys::Win32::Foundation::GetLastError() })
+    };
+    let (mut done, mut error) = call();
+    // A page was still guarded, or was again: the title would ask forever.
+    for _ in 0..3 {
+        if done != 0
+            || error != windows_sys::Win32::Foundation::ERROR_NOACCESS
+            || !open_pages(buffer as usize, len as usize)
+        {
+            break;
+        }
+        (done, error) = call();
+    }
     // shortcut: a read that goes on after the call (overlapped) is written
     // into pages the kernel has locked by now: it lands all the same, but a
     // refresh that guards its blocks before it does will not see it.
@@ -783,6 +852,55 @@ mod tests {
         let handle = file.as_raw_handle().cast();
         assert_ne!(ReadFile(handle, out.as_mut_ptr(), 10, &mut n, std::ptr::null_mut()), 0);
         assert_eq!((&out, n), (b"0123456789", 10));
+    }
+
+    /// A page the kernel may not write, but whose guard a write of our own opens.
+    #[test]
+    fn a_read_into_a_guarded_page_is_made_again() {
+        use std::os::windows::io::AsRawHandle;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            AddVectoredExceptionHandler, EXCEPTION_POINTERS, RemoveVectoredExceptionHandler,
+        };
+        use windows_sys::Win32::System::Memory::*;
+        static GUARDED: AtomicUsize = AtomicUsize::new(0);
+        static OPENED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn guard(e: *mut EXCEPTION_POINTERS) -> i32 {
+            // SAFETY: the system passes a valid record.
+            let record = unsafe { &*(*e).ExceptionRecord };
+            let (page, at) = (GUARDED.load(Ordering::SeqCst), record.ExceptionInformation[1]);
+            if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || page == 0 || at & !0xfff != page {
+                return 0;
+            }
+            OPENED.fetch_add(1, Ordering::SeqCst);
+            let mut old = 0;
+            // SAFETY: our own page.
+            unsafe { VirtualProtect(page as *const _, 0x1000, PAGE_READWRITE, &mut old) };
+            -1
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.bin");
+        let bytes: Vec<u8> = (0..0x3000).map(|i| (i % 251) as u8 + 1).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        // SAFETY: a view of our own, with one page guarded by the handler above.
+        unsafe {
+            let section = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, 0x3000, std::ptr::null());
+            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 0x3000).Value.cast::<u8>();
+            assert!(!view.is_null());
+            let handler = AddVectoredExceptionHandler(1, Some(guard));
+            GUARDED.store(view as usize + 0x1000, Ordering::SeqCst);
+            let (mut old, mut n) = (0, 0);
+            assert_ne!(VirtualProtect(view.add(0x1000).cast(), 0x1000, PAGE_READONLY, &mut old), 0);
+            assert_ne!(ReadFile(file.as_raw_handle().cast(), view, 0x3000, &mut n, std::ptr::null_mut()), 0);
+            assert_eq!((OPENED.load(Ordering::SeqCst), n), (1, 0x3000));
+            assert!(std::slice::from_raw_parts(view, 0x3000) == &bytes[..], "all bytes, from the start of the file");
+            RemoveVectoredExceptionHandler(handler);
+        }
+        // Memory that is not there: the error goes to the title, as before.
+        let mut n = 0;
+        assert_eq!(ReadFile(file.as_raw_handle().cast(), 0x10 as *mut u8, 16, &mut n, std::ptr::null_mut()), 0);
     }
 
     #[test]

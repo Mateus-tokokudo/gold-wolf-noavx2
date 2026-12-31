@@ -20,6 +20,8 @@ const LOCAL_BLOCK_BYTES: u64 = 32 << 20;
 const HOST_BLOCK_BYTES: u64 = 64 << 20;
 const STAGING_BLOCK_BYTES: u64 = 32 << 20;
 const MIN_BLOCK_BYTES: u64 = 4 << 20;
+const OVER_FLOOR_BUFFER_BLOCK_BYTES: u64 = 8 << 20;
+const OVER_FLOOR_MIN_BLOCK_BYTES: u64 = 1 << 20;
 pub(crate) const HOST_FLOOR: u64 = 512 << 20;
 
 /// What stays free of the system memory the card may use. Windows gives it half
@@ -126,6 +128,41 @@ pub(crate) fn budgeted() -> bool {
 fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("OLDWOLF_IMAGE_POOL").is_none_or(|value| value != "0"))
+}
+
+/// Keep small buffers (and small device-local images) suballocated from compact
+/// pooled blocks even when VRAM room dips below `vram_floor()`, instead of
+/// falling back to one dedicated `vkAllocateMemory` per small buffer and
+/// exhausting the 4096 allocation limit. Set `OLDWOLF_SMALL_BUFFER_POOL=0` to
+/// revert to the previous behavior.
+pub(crate) fn small_buffer_pool_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("OLDWOLF_SMALL_BUFFER_POOL").is_none_or(|v| v != "0"))
+}
+
+/// Block size sequence (`initial`, `minimum`) when `heap_room` is below
+/// `vram_floor()` and the caller would otherwise fall through to a dedicated
+/// `vkAllocateMemory` for a small buffer.
+pub(crate) fn over_floor_block_bounds(
+    bytes: u64,
+    preferred: u64,
+    cap_left: u64,
+) -> Option<(u64, u64)> {
+    if bytes == 0 || bytes > preferred || bytes > cap_left {
+        return None;
+    }
+    let min_cap = bytes
+        .max(OVER_FLOOR_MIN_BLOCK_BYTES)
+        .next_power_of_two()
+        .min(preferred)
+        .min(cap_left);
+    let initial = bytes
+        .max(OVER_FLOOR_BUFFER_BLOCK_BYTES)
+        .next_power_of_two()
+        .min(preferred)
+        .min(cap_left)
+        .max(min_cap);
+    (initial >= bytes).then_some((initial, min_cap))
 }
 
 pub(crate) struct ImageMemory {
@@ -532,6 +569,37 @@ impl ImagePool {
                 }
             }
             if !shared_budget() || capacity <= minimum {
+                if shared_budget() && small_buffer_pool_on() && local
+                    && !crate::copy_backing::vram_headroom_active()
+                    && bytes <= HOST_IMAGE_BLOCK_BYTES
+                    && let Some((mut fallback_cap, fallback_min)) =
+                        over_floor_block_bounds(bytes, HOST_IMAGE_BLOCK_BYTES, u64::MAX)
+                {
+                    loop {
+                        let mut flags = vk::MemoryAllocateFlagsInfo::default()
+                            .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+                        let info = allocate.allocation_size(fallback_cap).push_next(&mut flags);
+                        match unsafe { gpu.allocate_memory(&info, AllocationKind::Image) } {
+                            Ok(memory) => {
+                                let mut block = Block {
+                                    memory, memory_type, bytes: fallback_cap,
+                                    free: BTreeMap::from([(0, fallback_cap)]),
+                                    sizes: BTreeSet::from([(fallback_cap, 0)]),
+                                    left: fallback_cap, mapping: None, kind: AllocationKind::Image,
+                                };
+                                let offset = block.take(bytes, alignment).expect("new image block has room");
+                                self.0.push(block);
+                                holes(gpu, memory_type, fallback_cap, bytes);
+                                return Ok(Some(ImageMemory {
+                                    memory, offset, bytes, memory_type, pooled: true,
+                                }));
+                            }
+                            Err(error) if !crate::copy_backing::allocation_error(&error) => return Err(error),
+                            Err(_) if fallback_cap > fallback_min => fallback_cap /= 2,
+                            Err(_) => break,
+                        }
+                    }
+                }
                 if shared_budget() {
                     self.trim(gpu);
                 }
@@ -575,16 +643,45 @@ impl LocalBufferPool {
         requirements: vk::MemoryRequirements,
         mapped: bool,
         kind: AllocationKind,
+        allow_over_floor: bool,
+    ) -> Result<Option<LocalBufferMemory>> {
+        let heap = gpu.memory.memory_types[memory_type as usize].heap_index;
+        let raw_room = gpu.heap_room(heap).unwrap_or(u64::MAX);
+        self.take_with_room(
+            gpu,
+            memory_type,
+            requirements,
+            mapped,
+            kind,
+            raw_room,
+            shared_budget(),
+            allow_over_floor,
+            small_buffer_pool_on(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn take_with_room(
+        &mut self,
+        gpu: &Gpu,
+        memory_type: u32,
+        requirements: vk::MemoryRequirements,
+        mapped: bool,
+        kind: AllocationKind,
+        raw_room: u64,
+        shared: bool,
+        allow_over_floor: bool,
+        small_pool: bool,
     ) -> Result<Option<LocalBufferMemory>> {
         let bytes = requirements.size;
         let device_local = gpu.memory.memory_types[memory_type as usize]
             .property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL);
-        let preferred = if !shared_budget() || kind == AllocationKind::Guard { 8 << 20 }
+        let preferred = if !shared || kind == AllocationKind::Guard { 8 << 20 }
             else if matches!(kind, AllocationKind::MappedBuffer) { STAGING_BLOCK_BYTES }
             else if scratch_budget() && kind == AllocationKind::ScratchHost { 16 << 20 }
             else if device_local { LOCAL_BLOCK_BYTES }
             else { HOST_BLOCK_BYTES };
-        if bytes > if shared_budget() { preferred } else { preferred / 2 } {
+        if bytes > if shared { preferred } else { preferred / 2 } {
             return Ok(None);
         }
         for block in self.0.iter_mut().filter(|b| b.memory_type == memory_type
@@ -595,9 +692,14 @@ impl LocalBufferPool {
                     mapping: block.mapping.map(|base| base + offset as usize), bytes }));
             }
         }
-        let heap = gpu.memory.memory_types[memory_type as usize].heap_index;
-        let room = gpu.heap_room(heap).unwrap_or(u64::MAX);
-        let room = if shared_budget() {
+        let scratch_cap_left = if shared && kind == AllocationKind::Scratch && device_local {
+            super::copy_backing::SCRATCH_BUDGET.saturating_sub(gpu.allocation_bytes(kind))
+        } else if scratch_budget() && kind == AllocationKind::ScratchHost {
+            HOST_SCRATCH_LIMIT.saturating_sub(gpu.allocation_bytes(kind))
+        } else {
+            u64::MAX
+        };
+        let room = if shared {
             let floor = if device_local {
                 super::copy_backing::vram_floor()
             } else if may_use_reserve(kind) {
@@ -605,54 +707,64 @@ impl LocalBufferPool {
             } else {
                 host_floor()
             };
-            let mut room = room.saturating_sub(floor);
-            if kind == AllocationKind::Scratch && device_local {
-                room = room.min(super::copy_backing::SCRATCH_BUDGET.saturating_sub(gpu.allocation_bytes(kind)));
-            }
-            if scratch_budget() && kind == AllocationKind::ScratchHost {
-                room = room.min(HOST_SCRATCH_LIMIT.saturating_sub(gpu.allocation_bytes(kind)));
-            }
-            room
-        } else { room };
+            raw_room.saturating_sub(floor).min(scratch_cap_left)
+        } else { raw_room };
         let minimum = bytes.max(MIN_BLOCK_BYTES).next_power_of_two();
         let mut capacity = preferred;
-        loop {
-            if capacity <= room || (!shared_budget() && !device_local) {
-                let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-                let info = vk::MemoryAllocateInfo::default()
-                    .allocation_size(capacity).memory_type_index(memory_type).push_next(&mut flags);
-                match unsafe { gpu.allocate_memory(&info, kind) } {
-                    Ok(memory) => {
-                        let mapping = if mapped {
-                            match unsafe { gpu.device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) } {
-                                Ok(pointer) => {
-                                    crate::memory_census::record(pointer.addr(), crate::memory_census::Owner::Vulkan);
-                                    Some(pointer.addr())
-                                }
-                                Err(error) => {
-                                    unsafe { gpu.free_memory(memory, kind, capacity) };
-                                    if shared_budget() && allocation_pressure(error) && capacity > minimum {
-                                        capacity /= 2;
-                                        continue;
-                                    }
-                                    return Err(error).context("map coherent buffer block");
-                                }
-                            }
-                        } else { None };
-                        let mut block = Block { memory, memory_type, bytes: capacity,
-                            free: BTreeMap::from([(0, capacity)]), sizes: BTreeSet::from([(capacity, 0)]), left: capacity, mapping, kind };
-                        let offset = block.take(bytes, requirements.alignment).expect("new buffer block has room");
-                        self.0.push(block);
-                        return Ok(Some(LocalBufferMemory { memory, offset,
-                            mapping: mapping.map(|base| base + offset as usize), bytes }));
+        let mut alloc_block = |cap: u64| -> std::result::Result<LocalBufferMemory, anyhow::Error> {
+            let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            let info = vk::MemoryAllocateInfo::default()
+                .allocation_size(cap).memory_type_index(memory_type).push_next(&mut flags);
+            let memory = unsafe { gpu.allocate_memory(&info, kind) }?;
+            let mapping = if mapped {
+                match unsafe { gpu.device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) } {
+                    Ok(pointer) => {
+                        crate::memory_census::record(pointer.addr(), crate::memory_census::Owner::Vulkan);
+                        Some(pointer.addr())
                     }
+                    Err(error) => {
+                        unsafe { gpu.free_memory(memory, kind, cap) };
+                        return Err(anyhow::Error::from(error).context("map coherent buffer block"));
+                    }
+                }
+            } else { None };
+            let mut block = Block {
+                memory, memory_type, bytes: cap,
+                free: BTreeMap::from([(0, cap)]), sizes: BTreeSet::from([(cap, 0)]), left: cap, mapping, kind,
+            };
+            let offset = block.take(bytes, requirements.alignment).expect("new buffer block has room");
+            self.0.push(block);
+            Ok(LocalBufferMemory {
+                memory, offset, mapping: mapping.map(|base| base + offset as usize), bytes,
+            })
+        };
+        loop {
+            if capacity <= room || (!shared && !device_local) {
+                match alloc_block(capacity) {
+                    Ok(span) => return Ok(Some(span)),
                     Err(error) if crate::guest::is_device_lost(&error)
-                        || (shared_budget() && !crate::copy_backing::allocation_error(&error)) => return Err(error),
+                        || (shared && !crate::copy_backing::allocation_error(&error)) => return Err(error),
                     Err(_) => {}
                 }
             }
-            if !shared_budget() || capacity <= minimum {
-                if shared_budget() { self.trim(gpu); }
+            if !shared || capacity <= minimum {
+                if shared
+                    && allow_over_floor
+                    && small_pool
+                    && let Some((mut fallback_cap, fallback_min)) =
+                        over_floor_block_bounds(bytes, preferred, scratch_cap_left)
+                {
+                    loop {
+                        match alloc_block(fallback_cap) {
+                            Ok(span) => return Ok(Some(span)),
+                            Err(error) if crate::guest::is_device_lost(&error)
+                                || !crate::copy_backing::allocation_error(&error) => return Err(error),
+                            Err(_) if fallback_cap > fallback_min => fallback_cap /= 2,
+                            Err(_) => break,
+                        }
+                    }
+                }
+                if shared { self.trim(gpu); }
                 return Ok(None);
             }
             capacity /= 2;
@@ -670,7 +782,7 @@ impl LocalBufferPool {
             return None;
         }
         let info = gpu.memory.memory_types[self.0[index].memory_type as usize];
-        let under_vram_floor = crate::copy_backing::vram_headroom_active()
+        let under_vram_floor = (crate::copy_backing::vram_headroom_active() || small_buffer_pool_on())
             && info.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
             && gpu.heap_room(info.heap_index)
                 .is_some_and(|room| room < crate::copy_backing::vram_floor());
@@ -921,6 +1033,142 @@ mod tests {
             before,
             "host-memory image must release 100% of memory immediately (no 64 MiB spare)"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn over_floor_small_buffers_suballocate_into_few_blocks_instead_of_4096_allocs() {
+        use ash::vk::Handle;
+
+        // Simulate a 4 GB card with zero room above vram_floor (like in-gh1) receiving
+        // 3,660 small mesh TopologyCache buffers (40 bytes to 128 KiB, ~200 MiB total).
+        let simulate = |small_pool_enabled: bool| -> u64 {
+            let mut blocks: Vec<Block> = Vec::new();
+            let mut vk_allocs = 0u64;
+            let sizes: Vec<u64> = (0..1220u64)
+                .flat_map(|i| {
+                    let meshlets = 1 + (i % 64);
+                    let idx_bytes = meshlets * 384;
+                    let cnt_bytes = meshlets * 4;
+                    let draw_bytes = (1 + (i % 24)) * 20;
+                    [idx_bytes, cnt_bytes, draw_bytes]
+                })
+                .collect();
+            for bytes in sizes {
+                let aligned = bytes.next_multiple_of(256);
+                if let Some(block) = blocks.iter_mut().find(|b| b.left >= aligned)
+                    && block.take(aligned, 256).is_some()
+                {
+                    continue;
+                }
+                if small_pool_enabled
+                    && let Some((cap, _)) = over_floor_block_bounds(aligned, LOCAL_BLOCK_BYTES, u64::MAX)
+                {
+                    vk_allocs += 1;
+                    let mut block = Block {
+                        memory: vk::DeviceMemory::from_raw(vk_allocs),
+                        memory_type: 0,
+                        bytes: cap,
+                        free: BTreeMap::from([(0, cap)]),
+                        sizes: BTreeSet::from([(cap, 0)]),
+                        left: cap,
+                        mapping: None,
+                        kind: AllocationKind::LocalBuffer,
+                    };
+                    block.take(aligned, 256).expect("fresh over-floor block fits");
+                    blocks.push(block);
+                } else {
+                    // Legacy fallback: every small buffer took its own vkAllocateMemory.
+                    vk_allocs += 1;
+                }
+            }
+            vk_allocs
+        };
+
+        let legacy = simulate(false);
+        let pooled = simulate(true);
+        assert_eq!(legacy, 3660, "legacy path spent one vkAllocateMemory per small buffer");
+        assert!(
+            pooled <= 8,
+            "3,660 small mesh buffers should pack into a handful of 8 MiB blocks, got {pooled}"
+        );
+        // Bounds respect scratch caps and oversized requests.
+        assert_eq!(over_floor_block_bounds(40, LOCAL_BLOCK_BYTES, u64::MAX), Some((OVER_FLOOR_BUFFER_BLOCK_BYTES, OVER_FLOOR_MIN_BLOCK_BYTES)));
+        assert_eq!(over_floor_block_bounds(40, LOCAL_BLOCK_BYTES, 2 << 20), Some((2 << 20, 1 << 20)));
+        assert_eq!(over_floor_block_bounds(LOCAL_BLOCK_BYTES + 1, LOCAL_BLOCK_BYTES, u64::MAX), None);
+        assert_eq!(over_floor_block_bounds(4 << 20, LOCAL_BLOCK_BYTES, 2 << 20), None);
+    }
+
+    /// A pool that asks for a block is locked: buffers must not go from there.
+    #[test]
+    fn a_locked_pool_is_seen_by_the_thread_that_holds_it() -> Result<()> {
+        let gpu = Gpu::open()?;
+        assert!(gpu.pools_unlocked());
+        let buffers = gpu.local_buffer_pool.lock().unwrap();
+        assert!(!gpu.pools_unlocked());
+        drop(buffers);
+        let images = gpu.image_pool.lock().unwrap();
+        assert!(!gpu.pools_unlocked());
+        drop(images);
+        assert!(gpu.pools_unlocked());
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_many_small_local_buffers_use_few_vk_allocations() -> Result<()> {
+        let gpu = Gpu::open()?;
+        let (_, local_type) = gpu.primary_vram().expect("device-local memory type");
+        let mut pool = LocalBufferPool::default();
+
+        // With raw_room = 0 (simulating a full 4 GB card under vram_floor) and
+        // small_pool = false, the pool returns None (causing dedicated allocs).
+        let tiny_req = vk::MemoryRequirements {
+            size: 256,
+            alignment: 256,
+            memory_type_bits: 1 << local_type,
+        };
+        assert!(
+            pool.take_with_room(&gpu, local_type, tiny_req, false, AllocationKind::LocalBuffer, 0, true, true, false)?
+                .is_none(),
+            "old behavior refused to pool when VRAM room was below vram_floor"
+        );
+        // With allow_over_floor = false (explicit headroom spill mode), still returns None.
+        assert!(
+            pool.take_with_room(&gpu, local_type, tiny_req, false, AllocationKind::LocalBuffer, 0, true, false, true)?
+                .is_none(),
+            "explicit headroom mode must still allow caller to spill to host"
+        );
+
+        // With small_pool = true and allow_over_floor = true, 600 small mesh-sized
+        // buffers (40 B..6 KiB) with raw_room = 0 pack into a single 8 MiB block.
+        let before_allocs = gpu.allocation_count();
+        let mut spans = Vec::with_capacity(600);
+        for i in 0..200u64 {
+            let meshlets = 1 + (i % 16);
+            for raw_bytes in [meshlets * 384, meshlets * 4, (1 + (i % 20)) * 20] {
+                let req = vk::MemoryRequirements {
+                    size: raw_bytes.next_multiple_of(256),
+                    alignment: 256,
+                    memory_type_bits: 1 << local_type,
+                };
+                let span = pool
+                    .take_with_room(&gpu, local_type, req, false, AllocationKind::LocalBuffer, 0, true, true, true)?
+                    .expect("small buffer must suballocate from compact over-floor block");
+                spans.push(span);
+            }
+        }
+        let added_allocs = gpu.allocation_count().saturating_sub(before_allocs);
+        assert_eq!(
+            added_allocs, 1,
+            "600 small buffers under VRAM pressure should share 1 vkAllocateMemory block, used {added_allocs}"
+        );
+        for span in spans {
+            if let Some(emptied) = pool.release(&gpu, span) {
+                emptied.free(&gpu);
+            }
+        }
+        pool.trim(&gpu);
+        assert_eq!(gpu.allocation_count(), before_allocs);
         Ok(())
     }
 }

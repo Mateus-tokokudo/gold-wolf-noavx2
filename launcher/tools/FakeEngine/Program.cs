@@ -135,6 +135,24 @@ static int RunTitle(string[] args, string mode)
         return unchecked((int)0x887A0005);
     }
 
+    if (mode == "reports")
+    {
+        // The engine's state report, faster than in the game: 6 reports of two kinds, a line for each draw, then a crash.
+        for (int i = 1; i <= 6; i++)
+        {
+            Console.WriteLine($"oldwolf core2 per frame | frame={i * 30} wall_ms=80");
+            Console.WriteLine($"oldwolf hot vram | card_mib={i}");
+            Console.WriteLine($"oldwolf native draw resolve | draw{i}");
+            Console.WriteLine($"oldwolf title frame timing | frames=120 fps={i}");
+            Console.Out.Flush();
+            Thread.Sleep(350);
+        }
+
+        Console.WriteLine("VIctory: unhandled exception 0xc0000005 at oldwolf.exe+0x104379c");
+        Console.Out.Flush();
+        return unchecked((int)0xC0000005);
+    }
+
     if (mode == "big-crash")
     {
         Console.WriteLine("FIRST_LINE_MARKER_CARD_DRIVER_SWITCHES gpu=Radeon_RX_580 driver=31.0.21921.1000 switches=fsr,hud");

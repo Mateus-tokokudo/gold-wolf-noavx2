@@ -51,6 +51,7 @@ mod world_profile;
 pub(crate) mod draw_markers;
 pub(crate) mod early_z;
 mod halves;
+mod packed_fields;
 mod descriptors;
 mod native_tables;
 pub(crate) mod graphics;
@@ -82,6 +83,12 @@ pub(crate) mod sync_scope;
 mod tails;
 pub(crate) mod compute_files;
 mod core2;
+
+/// What the card has not finished, for the log, without waiting for anything.
+pub(crate) fn unfinished_batch() -> String {
+    core2::unfinished_batch()
+}
+
 
 /// For a command that only a queue with graphics knows. `true`: the segment
 /// was for the one beside it, and is recorded again for the main one.

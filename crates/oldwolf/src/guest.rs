@@ -2021,6 +2021,12 @@ impl MemoryServices for Bridge {
     fn settle(&self, _: &[(u64, u64)]) {
         // The current Oldwolf submit path waits for completion before returning.
     }
+
+    fn opening(&self, address: usize, size: usize) {
+        // Watches of textures heard of the store in their own fault handler. The
+        // one over copied bytes takes the page for the title's read-only one.
+        crate::copy_backing::write_watch::open_range(address, size, false);
+    }
 }
 
 #[repr(C)]

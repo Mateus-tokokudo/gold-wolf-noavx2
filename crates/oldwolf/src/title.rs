@@ -107,6 +107,8 @@ pub(crate) fn run(input: &Path, execute: bool) -> Result<()> {
     std::fs::create_dir_all(&title.storage)?;
     runtime::set_title(title);
     runtime::use_console_timers();
+    // A save on its way to disk gets there before the game ends.
+    victory_loader::set_before_thread_shutdown(victory_hle::modules::xgamesave::settle);
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(state.join("crashes.log"));
     let late = LateDlls {

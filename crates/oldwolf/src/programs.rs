@@ -21,6 +21,8 @@ type Step = (&'static str, fn(&mut Vec<u32>));
 /// `e5` is none of them: it marks the program that the title also draws into
 /// R9G9B9E5. Its colour becomes those bits when a pipeline for such a target is
 /// made (`GraphicsRecipe`), so its pipeline for RGBA16F writes a colour.
+/// `again` is none either: older packages left another translation of the
+/// program under the usual name, so its file has another one.
 const STEPS: [Step; 7] = [
     ("quad", crate::picture::quad),
     ("cap", crate::picture::cascade),
@@ -108,10 +110,13 @@ impl Program {
     }
 
     pub fn filename(hash: &str) -> String {
+        if SHORT.get() && short(hash).is_some() {
+            return format!("{}.short1-{}.owc", &hash[..32], env!("OLDWOLF_SPIRV_V2_STAMP"));
+        }
         let form = match rays(hash) {
             Some(_) => "rays1",
             // The files named clean4 hold it packed for every target.
-            None if get(hash).has("e5") => "clean5",
+            None if get(hash).has("e5") || get(hash).has("again") => "clean5",
             None => "clean4",
         };
         format!("{}.{form}-{}.owc", &hash[..32], env!("OLDWOLF_SPIRV_V2_STAMP"))
@@ -132,6 +137,11 @@ pub fn table() -> &'static HashMap<u64, Program> {
 pub fn get(hash: &str) -> Program {
     let program = hash.get(..16).and_then(|s| u64::from_str_radix(s, 16).ok())
         .and_then(|id| table().get(&id)).copied().unwrap_or_default();
+    #[cfg(test)]
+    let program = tests::other_options(program);
+    if SHORT.get() && let Some(options) = short(hash) {
+        return Program { options, words: 0, ..program };
+    }
     match rays(hash) {
         Some(options) => Program { options, ..program },
         None => program,
@@ -141,6 +151,15 @@ pub fn get(hash: &str) -> Program {
 #[cfg(test)]
 thread_local! {
     static CLEAN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `run` with these options for every program, for a test.
+#[cfg(test)]
+pub fn with_options<T>(options: Option<String>, run: impl FnOnce() -> T) -> T {
+    tests::OPTIONS.set(options.map(|o| &*o.leak()));
+    let made = run();
+    tests::OPTIONS.set(None);
+    made
 }
 
 /// `run` as the package does it, for a test: [`enabled`] on this thread.
@@ -154,7 +173,30 @@ pub fn with_clean<T>(run: impl FnOnce() -> T) -> T {
     run()
 }
 
+/// Pixel programs that run a second translation of theirs behind the switch
+/// `SHORT_PIXEL_PROGRAMS`, and its options. Broken glass goes over every light
+/// near a pixel, for each pane on top of the other; the first translation of
+/// that loop, which its line in programs.txt gives, is twice as long as this one.
+/// The other puts a whole picture together, once in every frame.
+const SHORT_PROGRAMS: [(&str, &str); 2] = [("624563dd4b610b6c", "v4,wave,cap"), ("6318f669e4f17d65", "v4")];
+
+/// The options of the second translation of this program, if it has one.
+pub fn short(hash: &str) -> Option<&'static str> {
+    SHORT_PROGRAMS.iter().find(|(program, _)| hash.starts_with(program)).map(|(_, options)| *options)
+}
+
+/// `run` with the second translation of the programs that have one.
+pub fn with_short<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) { SHORT.set(self.0); }
+    }
+    let _restore = Restore(SHORT.replace(true));
+    run()
+}
+
 thread_local! {
+    static SHORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static RAYS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static V4: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -185,6 +227,24 @@ pub fn with_v4<T>(on: bool, run: impl FnOnce() -> T) -> T {
     }
     let _restore = Restore(V4.replace(on));
     run()
+}
+
+/// The second translation has a file of its own beside the first, and none but
+/// the programs of the list have one.
+#[test]
+fn a_second_translation_has_its_own_file_and_options() {
+    let glass = format!("{:0<64}", "624563dd4b610b6c");
+    let other = format!("{:0<64}", "054f52d0479cb276");
+    let first = Program::filename(&glass);
+    with_short(|| {
+        assert_ne!(Program::filename(&glass), first);
+        assert!(get(&glass).has("v4") && get(&glass).has("wave") && get(&glass).has("cap"));
+        assert!(!get(&glass).has("plain"));
+        assert_eq!(get(&other).options, table()[&0x054f52d0479cb276].options);
+        assert!(Program::filename(&other).contains(".clean4-"));
+    });
+    assert_eq!(Program::filename(&glass), first);
+    assert!(get(&glass).has("plain"));
 }
 
 #[test]
@@ -309,6 +369,29 @@ fn a_program_of_the_package_is_the_tested_one_made_shorter() {
     assert!(same.load(Relaxed) > 0 && wrong.is_empty());
 }
 
+/// Broken glass (`624563dd`) goes over the lights near a wave. Which ones it
+/// asks the wave: the smallest and the largest number, and the bits of all.
+/// Step by step over the lanes, as on the console, that reads lanes that do not
+/// run, as most do not in a wave of shards: lights that are not there, or
+/// none. `wave` asks the lanes that run.
+#[test]
+fn broken_glass_asks_the_lanes_that_run() {
+    let hash = format!("{:0<64}", "624563dd4b610b6c");
+    assert!(get(&hash).has("wave") && get(&hash).has("cap"));
+    assert!(Program::filename(&hash).contains(".clean5-"), "not the file of an older package");
+}
+
+/// AMD's driver (25.8.1) breaks off on the older translation of this one, with
+/// optimization and without: 229444 words, for a surface that nobody had met
+/// before. The newer one has 131766 and is built in two seconds
+/// (`gpu_states_of_the_list_are_built`).
+#[test]
+fn the_program_that_broke_the_driver_has_the_newer_translation() {
+    let hash = format!("{:0<64}", "ba11f32157382c02");
+    assert!(get(&hash).has("v2") && get(&hash).has("cap"));
+    assert!(Program::filename(&hash).contains(".clean5-"), "players have the older one on their disk");
+}
+
 /// The hair copy (`f79e8a2e`) has a pipeline for R9G9B9E5, which FSR's picture
 /// is, and one for RGBA16F, the title's own upscaler's. Packed for both, the
 /// bits went into the red of RGBA16F: people glowed red.
@@ -378,4 +461,106 @@ fn rays_that_hit_are_a_form_of_their_own() {
     });
     assert_eq!(Program::filename(&probe), clean);
     assert_eq!(get(&probe).options, before.options);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    thread_local! {
+        pub(super) static OPTIONS: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn other_options(program: Program) -> Program {
+        OPTIONS.get().map_or(program, |options| Program { options, ..program })
+    }
+
+    /// `OLDWOLF_CONTAINERS=<folder>`: what one more option does to the programs
+    /// there that do not have it. `OLDWOLF_ADD=<option>` (`wave`), to those that
+    /// have one of `OLDWOLF_WITH=<option>,...` (`plain,v2`); `OLDWOLF_ONLY=<prefix>,...`:
+    /// to these alone. A line for each that it changes: loops, reads of other
+    /// lanes and words, before and with it. `OLDWOLF_OUT=<folder>`: both forms of
+    /// each go there, for `spirv-val` and `spirv-dis`.
+    #[test]
+    #[ignore = "needs programs of the title"]
+    fn what_one_more_option_changes() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let var = |name: &str, or: &str| std::env::var(name).unwrap_or_else(|_| or.into());
+        let folder = std::path::PathBuf::from(std::env::var_os("OLDWOLF_CONTAINERS").expect("OLDWOLF_CONTAINERS"));
+        let (add, with) = (var("OLDWOLF_ADD", "wave"), var("OLDWOLF_WITH", "plain,v2"));
+        let only: Option<Vec<String>> = std::env::var("OLDWOLF_ONLY").ok().map(|v| v.split(',').map(str::to_owned).collect());
+        let out = std::env::var_os("OLDWOLF_OUT").map(std::path::PathBuf::from);
+        let mut files: Vec<_> = std::fs::read_dir(folder).unwrap().map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "xbox-dxbc")).collect();
+        files.sort();
+        let (next, looked, refused) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+        println!("program options stage loops loops_with lanes lanes_with words words_with");
+        std::thread::scope(|scope| for _ in 0..3 {
+            scope.spawn(|| while let Some(path) = files.get(next.fetch_add(1, Relaxed)) {
+                let container = std::fs::read(path).unwrap();
+                let hash = blake3::hash(&container).to_hex();
+                let listed = get(&hash);
+                let wanted = match &only {
+                    Some(only) => only.iter().any(|o| hash.starts_with(o)),
+                    None => with.split(',').any(|o| listed.has(o)) && !listed.has(&add) && !listed.has("off"),
+                };
+                if !wanted {
+                    continue;
+                }
+                looked.fetch_add(1, Relaxed);
+                let bare = listed.options.split(',').filter(|&o| o != add).collect::<Vec<_>>().join(",");
+                let made = [bare.clone(), format!("{bare},{add}")].map(|options| {
+                    let dir = tempfile::tempdir().unwrap();
+                    let made = with_options(Some(options), || with_clean(|| crate::direct::bindless::Prepared::load_unthrottled(dir.path(), &container)));
+                    made.ok().and_then(|made| module(made.cached_path().unwrap()))
+                });
+                let [Some(old), Some(new)] = made else {
+                    refused.fetch_add(1, Relaxed);
+                    println!("{} {} cannot be made both ways", &hash[..16], listed.options);
+                    continue;
+                };
+                if old == new && only.is_none() {
+                    continue;
+                }
+                let count = |w: &[u32], of: u16| operations(w).filter(|o| o[0] as u16 == of).count();
+                println!(
+                    "{} {} {} {} {} {} {} {} {}", &hash[..16], listed.options, if is_pixel(&old) { "ps" } else { "other" },
+                    count(&old, 246), count(&new, 246), count(&old, 345), count(&new, 345), old.len(), new.len()
+                );
+                if let Some(out) = &out {
+                    for (words, name) in [(&old, "old"), (&new, "new")] {
+                        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                        std::fs::write(out.join(format!("{}.{name}.spv", &hash[..16])), bytes).unwrap();
+                    }
+                }
+            });
+        });
+        println!("looked at {} refused {}", looked.load(Relaxed), refused.load(Relaxed));
+    }
+
+    /// `OLDWOLF_ISA=<program>` to `OLDWOLF_OUT=<file>`: the console's code by blocks,
+    /// `*` in front of what the translation takes for a first-lane loop's own.
+    #[test]
+    #[ignore = "needs a program of the title"]
+    fn the_consoles_code_by_blocks() {
+        use std::fmt::Write;
+        let bytes = std::fs::read(std::env::var_os("OLDWOLF_ISA").unwrap()).unwrap();
+        let c = victory_shader::Container::parse(&bytes).unwrap();
+        let part = c.part(victory_shader::FourCC::DXIL).or(c.part(victory_shader::FourCC::ACCC)).unwrap();
+        let mut text = String::new();
+        for native in victory_shader::native_programs(part.data).unwrap() {
+            let p = victory_shader::spill::build(&native).unwrap();
+            let st = victory_shader::structure::structure(&p).unwrap();
+            let res = victory_shader::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            writeln!(text, "== {:?} wave64={} blocks={} proven compares={:?} loads={:?}", native.stage, p.wave64, p.blocks.len(), res.waterfall.compares, res.waterfall.loads).unwrap();
+            for (b, block) in p.blocks.iter().enumerate() {
+                writeln!(text, "B{b} @{:#x} preds={:?} exit={:?}", block.offset, block.preds, block.exit).unwrap();
+                for (i, inst) in block.insts.iter().enumerate() {
+                    let own = res.waterfall.compares.contains(&(b, i)) || inst.writes.iter().any(|w| res.waterfall.reads.contains(&w.1));
+                    writeln!(text, "{} {}", if own { '*' } else { ' ' }, inst.machine.text(p.wave64)).unwrap();
+                }
+            }
+        }
+        std::fs::write(std::env::var_os("OLDWOLF_OUT").unwrap(), text).unwrap();
+    }
 }

@@ -243,6 +243,7 @@ unsafe extern "C" fn look_entered(regs: *mut Regs) {
 
 unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     let Some((ret, block)) = LOOK_CALLS.with(|c| c.borrow_mut().pop()) else {
+        victory_loader::report_abort("mousehook: look_returned with empty call stack");
         std::process::abort();
     };
     // SAFETY: `after_code`'s return-address slot on the stack.
@@ -374,6 +375,7 @@ unsafe extern "C" fn auto_center_before(regs: *mut Regs) {
 
 unsafe extern "C" fn auto_center_after(_rax: u64, slot: *mut u64) {
     let Some((ret, ac, cur_h, cur_p)) = AUTO_CENTER_CALLS.with(|c| c.borrow_mut().pop()) else {
+        victory_loader::report_abort("mousehook: auto_center_after with empty call stack");
         std::process::abort();
     };
     // SAFETY: `after_code`'s return-address slot on the stack.
@@ -689,6 +691,7 @@ unsafe extern "C" fn map_get_cam_before(regs: *mut Regs) {
 
 unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
     let Some(ret) = MAP_CAM_CALLS.with(|c| c.borrow_mut().pop()) else {
+        victory_loader::report_abort("mousehook: map_cam_returned with empty call stack");
         std::process::abort();
     };
     // SAFETY: `after_code`'s return-address slot on the stack.

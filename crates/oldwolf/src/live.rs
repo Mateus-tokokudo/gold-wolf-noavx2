@@ -289,9 +289,23 @@ pub(crate) enum Id {
     WhiteBalance,
     MemoryByRoom,
     LookAmbientOwn,
+    FsrTile,
+    UniformTables,
+    ScreenShared,
+    HotRoomRest,
+    OrderLockLot,
+    SmallLeftOver,
+    TurnSleeps,
+    SaveBehind,
+    ShortPixelPrograms,
+    QuadCorners,
+    SecondMipBias,
+    PackedFields,
+    WindowAtOnce,
+    BatchAfterPresent,
 }
 
-pub(crate) const COUNT: usize = 254;
+pub(crate) const COUNT: usize = 268;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Kind {
@@ -1095,6 +1109,54 @@ pub(crate) static DEFS: [Def; COUNT] = [
         "What AMBIENT_MEMORY has seen out of doors does not count in a room, nor the other way round. Off: a dark room is taken for as bright as the street before it until the camera has looked everywhere, and dust and floors in it may be that bright."),
     Def { id: Id::LookAmbientOwn, name: "LOOK_AMBIENT_OWN", kind: Kind::Int { default: 0, min: 0, max: 400, step: 20, trim: true, clamp: true }, startup_only: false,
         desc: "How much of its own light in shadows the title keeps indoors: up to this much of the light seen in the room, in percent, however low LOOK_AMBIENT is. 0: up to four times LOOK_AMBIENT, so 5 leaves it a fifth. 400: as with LOOK_AMBIENT=100." },
+    b(Id::FsrTile, "FSR_TILE", true,
+        "Share converted source colors across each 8 by 8 FSR accumulation group up to 70 percent render scale. Off: fetch each neighborhood separately."),
+    b(Id::UniformTables, "UNIFORM_TABLES", true,
+        "Keep descriptor bounds but omit lane broadcasts for proven push-constant indices in selected compute and graphics programs. Off: use the original pipelines."),
+    b(Id::ScreenShared, "SCREEN_SHARED", false,
+        "The driver is told not to take the whole screen for itself when the window covers it (F11). When it does, AMD's driver for the RX 580 takes some 850 MiB of card memory with it: HOT_VRAM's blocks have to go, and the card reads the title's memory over PCIe from then on. Off: the driver may, unless frame generation is on. It then holds up no submit: in a window, and in a shared full screen, one in 10 to 40 frames stands for some 40 ms there, alone on the screen next to none (RX 580, 25.8.1). A change makes the window's pictures anew."),
+    Def {
+        id: Id::HotRoomRest,
+        name: "HOT_ROOM_REST",
+        kind: Kind::Int { default: 256, min: 128, max: 2048, step: 128, trim: true, clamp: true },
+        startup_only: false,
+        desc: "With HOT_VRAM_OWN and HOT_VRAM_REST: frames until a page may come back that left card memory, or got no place there, only because it was full. 2048 as before: up to three minutes at 12 frames a second, also when there is room again at once.",
+    },
+    Def {
+        id: Id::OrderLockLot,
+        name: "ORDER_LOCK_LOT",
+        kind: Kind::Int { default: 200, min: 0, max: 1000, step: 100, trim: true, clamp: true },
+        startup_only: false,
+        desc: "With ORDER_LOCK_SHORT: the title memory read lock is kept for as many texture copies as fit into so many microseconds. 0 as before: it is taken for each copy. While the title maps pages without a pause each taking waits for one change to be over, and frames with thousands of copies took seconds.",
+    },
+    Def {
+        id: Id::SmallLeftOver,
+        name: "SMALL_LEFT_OVER",
+        kind: Kind::Int { default: 120, min: 0, max: 960, step: 30, trim: true, clamp: true },
+        startup_only: false,
+        desc: "With SMALL_AT_ONCE: a small picture that no shader has used for so many frames is treated as any other unused texture, and no longer copied at each change of its memory. The title moves its memory about while it streams, and what is left over there was copied up to 71,000 times in a frame of seconds. 0: copied each time, as before.",
+    },
+    b(Id::TurnSleeps, "TURN_SLEEPS", true,
+        "The title's job threads publish work in the order of their tickets, and wait for their turn in a loop without a pause. With fewer cores than on the console the one whose turn it is loses its core, and all others burn theirs waiting for it: the picture stood for 0.66 s. On: after a short spin they sleep until it is their turn. Off: they spin, as before. The log line 'oldwolf turn wait' names waits from 20 ms on."),
+    b(Id::SaveBehind, "SAVE_BEHIND", true,
+        "The title submits a save as an asynchronous call and holds a lock while it does. On: the call returns at once and the save goes to disk on a thread of ours, in the order of submission; the title hears when it is on disk, and a later read, delete or the end of the game waits for it. Off: the title waits inside the call for the disk, as before, which stopped the picture for 0.6 s. The log line 'oldwolf save written' says how long each took."),
+    b(Id::ShortPixelPrograms, "SHORT_PIXEL_PROGRAMS", true,
+        "Broken glass runs a second translation of its program, half as long, once that is built beside the game: it goes over every light near a pixel, for each pane behind the other. Nothing is left out of the picture. Off: the first translation, which also draws until the second is there. The log line 'oldwolf short program' says when it is ready."),
+    b(Id::QuadCorners, "QUAD_CORNERS", true,
+        "Quads and fans without indices, like the glow of the lamps, are drawn by the native draws with the engine's own corner indices. Off: the engine's own code draws them, slower and with the same picture."),
+    Def {
+        id: Id::SecondMipBias,
+        name: "SECOND_MIP_BIAS",
+        kind: Kind::Bool { default_on: true },
+        startup_only: true,
+        desc: "The console's samplers have two level biases that add up. The title puts the one for its render scale into the second. Off, as before: only the first counts, and surfaces are blurrier than on the console.",
+    },
+    b(Id::PackedFields, "PACKED_FIELDS", true,
+        "Forward proven 16-bit packed-register halves directly to extracts and low-half UnpackHalf2x16 in selected compute and graphics programs, keeping all float conversions. Off: use pipelines without packed-field forwarding."),
+    b(Id::WindowAtOnce, "WINDOW_AT_ONCE", true,
+        "A window that does not cover its monitor gives its pictures to the desktop as soon as they are ready, and the desktop shows each whole with its own next one. Meant for the frame of 74 ms and the one of 21 ms behind it, about each 9th in a window (2026-12-31): there the driver holds a submit behind a page bind until the card is empty, with the screen alone it does not. Played in a window for 45,765 frames: 16 long submits, all in the one span that had frame generation on, where it was one in 9 to 22 frames before ('long=' in the log line 'oldwolf binds and the window'). A change makes the window's pictures anew. Off: they wait in line."),
+    b(Id::BatchAfterPresent, "BATCH_AFTER_PRESENT", false,
+        "A batch of no work goes to the card right behind each picture for the window, so that no page bind is the first thing after it. For the same uneven frames as WINDOW_AT_ONCE. In a test on the card it did not help. Off: none."),
 ];
 
 pub(crate) const fn def(id: Id) -> &'static Def {
@@ -1406,6 +1468,8 @@ fn tell() {
         Relaxed,
     );
     victory_hle::modules::apu::PRIORITY.store(int(Id::OpusPriority).clamp(0, 3) as u8, Relaxed);
+    victory_hle::modules::xgamesave::BEHIND.store(on(Id::SaveBehind), Relaxed);
+    victory_loader::recomp::turn::SLEEPS.store(u8::from(on(Id::TurnSleeps)), Relaxed);
     crate::title_look::tell();
     // The preparation before the first start runs beside what the player does.
     let preparing = std::env::args_os().nth(1).is_some_and(|a| a == "precompile");
