@@ -476,6 +476,14 @@ public partial class MainWindow : Window
                 [(false, Loc.T("Off")), (true, Loc.T("On"))],
                 trainerOn);
 
+            PopulateCombo(GameHddCombo,
+                [
+                    ("auto", Loc.T(_hardware?.GameOnHdd == true ? "Auto (on)" : "Auto (off)")),
+                    ("on", Loc.T("On")),
+                    ("off", Loc.T("Off")),
+                ],
+                LauncherSettings.NormalizeHddMode(_settings.HddMode));
+
             SettingsGameRunningNotice.Visibility = gameRunning ? Visibility.Visible : Visibility.Collapsed;
         }
         finally
@@ -899,7 +907,7 @@ public partial class MainWindow : Window
         UpdatePrepareButtons(running: true);
 
         var args = profile.ExpandArguments(profile.Prepare[stepIndex], _paths, _settings.GameFolder);
-        var env = profile.BuildEnvironment(_paths, _settings.GameFolder, _hardware.Under24GbRam, _hardware.GameOnHdd == true);
+        var env = profile.BuildEnvironment(_paths, _settings.GameFolder, _hardware.Under24GbRam, _settings.UseHddMode(_hardware.GameOnHdd));
         var startErr = _session.Start(_paths.EngineExePath, _paths.EngineDir, args, env, _paths.LogsDir, isPrepare: true);
         if (startErr is not null)
         {
@@ -1056,7 +1064,7 @@ public partial class MainWindow : Window
 
             var profile = _profileResult.Profile!;
             var args = profile.ExpandArguments(profile.Play, _paths, _settings.GameFolder);
-            var env = profile.BuildEnvironment(_paths, _settings.GameFolder, _hardware.Under24GbRam, _hardware.GameOnHdd == true);
+            var env = profile.BuildEnvironment(_paths, _settings.GameFolder, _hardware.Under24GbRam, _settings.UseHddMode(_hardware.GameOnHdd));
             var live = LiveSettingsService.Read(_paths.LiveFilePath) with { Upscaler = _settings.TitleUpscaler ? 0 : 1 };
             if (LiveSettingsService.NeedsRenderRoom(live.RenderScale))
             {
@@ -1495,11 +1503,23 @@ public partial class MainWindow : Window
         _settings.Save(_paths.SettingsPath);
     }
 
+    private void GameHddCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_initializing || _loadingGameSettings || GameHddCombo.SelectedItem is not ComboBoxItem { Tag: string mode })
+        {
+            return;
+        }
+
+        _settings.HddMode = LauncherSettings.NormalizeHddMode(mode);
+        _settings.Save(_paths.SettingsPath);
+    }
+
     private void GameSettingsDefault_Click(object sender, RoutedEventArgs e)
     {
         LiveSettingsService.WriteAllDefaults(_paths.LiveFilePath);
         _settings.HudMode = "off";
         _settings.TrainerEnabled = false;
+        _settings.HddMode = "auto";
         _settings.TitleUpscaler = false;
         _settings.Save(_paths.SettingsPath);
         LoadGameSettingsIntoUi();

@@ -528,7 +528,7 @@ internal static class HeadlessRound5Tests
                     && !got66.ContainsKey("VICTORY_RENDER_ROOM");
 
                 // No on/off or numeric switch in profile.json may hold a file/folder path:
-                // only keys explicitly ending in _FILE, _DIR, or _PATH may contain path tokens or separators.
+                // only keys explicitly ending in _FILE, _DIR, _CATALOG or _PATH may contain path tokens or separators.
                 var pathOnSwitchKeys = sp.Env
                     .Where(kv =>
                         (kv.Value.Contains('\\') || kv.Value.Contains('/')
@@ -537,6 +537,7 @@ internal static class HeadlessRound5Tests
                          || kv.Value.Contains("{game}", StringComparison.OrdinalIgnoreCase))
                         && !(kv.Key.EndsWith("_FILE", StringComparison.OrdinalIgnoreCase)
                           || kv.Key.EndsWith("_DIR", StringComparison.OrdinalIgnoreCase)
+                          || kv.Key.EndsWith("_CATALOG", StringComparison.OrdinalIgnoreCase)
                           || kv.Key.EndsWith("_PATH", StringComparison.OrdinalIgnoreCase)))
                     .Select(kv => $"{kv.Key}={kv.Value}")
                     .ToList();
@@ -771,7 +772,10 @@ internal static class HeadlessRound5Tests
             bool profOk = profValid.IsOk
                 && envRam16 is not null && envRam16.ContainsKey("OLDWOLF_LOW_RAM")
                 && envRam32 is not null && !envRam32.ContainsKey("OLDWOLF_LOW_RAM")
-                && envHdd is not null && envHdd.Count >= envRam32.Count
+                && envHdd is not null && envHdd.GetValueOrDefault("VICTORY_DSTORAGE_FILE_READS") == "1"
+                && !envRam32.ContainsKey("VICTORY_DSTORAGE_FILE_READS")
+                && new LauncherSettings().UseHddMode(true) && !new LauncherSettings().UseHddMode(null)
+                && !new LauncherSettings { HddMode = "off" }.UseHddMode(true) && new LauncherSettings { HddMode = "on" }.UseHddMode(false)
                 && !profBroken.IsOk && (profBroken.ErrorDetail?.Contains("not valid JSON", StringComparison.OrdinalIgnoreCase) ?? false)
                 && !profMissing.IsOk && (profMissing.ErrorDetail?.Contains("not found", StringComparison.OrdinalIgnoreCase) ?? false);
             if (profOk) Pass("R6 EngineProfileLoader + env_ram16", "Valid profile, OLDWOLF_LOW_RAM gating, broken JSON & missing file errors verified");

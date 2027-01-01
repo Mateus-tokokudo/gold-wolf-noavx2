@@ -20,6 +20,24 @@ public sealed class LauncherSettings
     public string HudMode { get; set; } = "off"; // "off", "compact", "full"
     public bool TrainerEnabled { get; set; }
 
+    // Hard drive mode: "auto" follows the drive the game is on, "on" and "off" are the player's word.
+    public string HddMode { get; set; } = "auto";
+
+    public static string NormalizeHddMode(string? raw) => (raw ?? string.Empty).Trim().ToLowerInvariant() switch
+    {
+        "on" => "on",
+        "off" => "off",
+        _ => "auto",
+    };
+
+    /// A drive Windows does not know the kind of (null) counts as no hard drive.
+    public bool UseHddMode(bool? gameOnHdd) => NormalizeHddMode(HddMode) switch
+    {
+        "on" => true,
+        "off" => false,
+        _ => gameOnHdd == true,
+    };
+
     // The title's own upscaler instead of FSR (red glow over people), picked here by the player for
     // a PC where the game does not start with FSR. live.txt alone does not say who picked it: the
     // presets of the in-game menu write UPSCALER=0 too.
