@@ -896,7 +896,7 @@
                                     <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
                                         <TextBlock Text="HDD mode" FontSize="13" FontWeight="SemiBold"
                                                    Foreground="{StaticResource TextPrimaryBrush}"/>
-                                        <TextBlock Text="For a game on a hard drive: reads one file at a time. Leave it off on an SSD."
+                                        <TextBlock Text="For a game on a hard drive: loads files in the order they lie on the disk. Leave it off on an SSD."
                                                    FontSize="12" Foreground="{StaticResource TextSecondaryBrush}"
                                                    TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
                                     </StackPanel>

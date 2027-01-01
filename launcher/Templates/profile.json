@@ -406,6 +406,6 @@
     "OLDWOLF_LOADS_KEPT": "0"
   },
   "env_hdd": {
-    "VICTORY_DSTORAGE_FILE_READS": "1"
+    "VICTORY_HDD_MODE": "1"
   }
 }

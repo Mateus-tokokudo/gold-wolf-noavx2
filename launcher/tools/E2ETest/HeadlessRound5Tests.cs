@@ -772,8 +772,8 @@ internal static class HeadlessRound5Tests
             bool profOk = profValid.IsOk
                 && envRam16 is not null && envRam16.ContainsKey("OLDWOLF_LOW_RAM")
                 && envRam32 is not null && !envRam32.ContainsKey("OLDWOLF_LOW_RAM")
-                && envHdd is not null && envHdd.GetValueOrDefault("VICTORY_DSTORAGE_FILE_READS") == "1"
-                && !envRam32.ContainsKey("VICTORY_DSTORAGE_FILE_READS")
+                && envHdd is not null && envHdd.GetValueOrDefault("VICTORY_HDD_MODE") == "1"
+                && !envRam32.ContainsKey("VICTORY_HDD_MODE")
                 && new LauncherSettings().UseHddMode(true) && !new LauncherSettings().UseHddMode(null)
                 && !new LauncherSettings { HddMode = "off" }.UseHddMode(true) && new LauncherSettings { HddMode = "on" }.UseHddMode(false)
                 && !profBroken.IsOk && (profBroken.ErrorDetail?.Contains("not valid JSON", StringComparison.OrdinalIgnoreCase) ?? false)

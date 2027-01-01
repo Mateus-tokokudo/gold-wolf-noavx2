@@ -69,7 +69,7 @@
   "Trainer": "Trainer",
   "In-game trainer menu for spawning vehicles, weather and teleport.": "Araç çağırma, hava durumu ve ışınlanma için oyun içi trainer menüsü.",
   "HDD mode": "HDD modu",
-  "For a game on a hard drive: reads one file at a time. Leave it off on an SSD.": "Oyun HDD'deyse dosyaları tek tek okur. SSD'de kapalı kalsın.",
+  "For a game on a hard drive: loads files in the order they lie on the disk. Leave it off on an SSD.": "Oyun HDD'deyse dosyaları diskteki sırasıyla okur. SSD'de kapalı kalsın.",
   "Auto (on)": "Otomatik (açık)",
   "Auto (off)": "Otomatik (kapalı)",
   "On": "Açık",
