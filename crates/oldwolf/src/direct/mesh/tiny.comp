@@ -1,6 +1,6 @@
 #version 460
 // One workgroup per VkDrawIndexedIndirectCommand. The prefix of binding 6
-// belongs to the pixel shader's usage bits. All offsets are in dwords.
+// belongs to the graphics shaders' usage bits. All offsets are in dwords.
 layout(local_size_x=128) in;
 layout(set=0, binding=6, std430) buffer Workspace { uint w[]; };
 const uint H = 262144;
@@ -10,17 +10,20 @@ shared uint referenced[4], keep[4], triples[128];
 // Replaced before assembly by the captured vertex program.
 vec4 positionOf(uint id) { return vec4(id); }
 
-bool reject(vec4 a, vec4 b, vec4 c) {
+// Mutually exclusive. Prefer an outside plane, then an empty sample
+// interval, then the winding rejected by the actual raster state.
+const uint KEEP=0, OUTSIDE=1, NO_SAMPLE=2, CULLED_FACE=3;
+uint classify(vec4 a, vec4 b, vec4 c) {
     if (any(isnan(a)) || any(isnan(b)) || any(isnan(c)) ||
         any(isinf(a)) || any(isinf(b)) || any(isinf(c)) ||
-        min(a.w, min(b.w,c.w)) < 1e-5) return false;
+        min(a.w, min(b.w,c.w)) < 1e-5) return KEEP;
     precise vec3 p = a.xyz/a.w, q = b.xyz/b.w, r = c.xyz/c.w;
     vec3 lo = min(p,min(q,r)), hi = max(p,max(q,r));
     if (any(greaterThan(lo,vec3(1.0001))) ||
-        any(lessThan(hi,vec3(-1.0001,-1.0001,-0.0001)))) return true;
+        any(lessThan(hi,vec3(-1.0001,-1.0001,-0.0001)))) return OUTSIDE;
     // Leave clipping, including near-plane intersections, to the rasterizer.
     if (any(lessThan(lo,vec3(-0.9999,-0.9999,0.0001))) ||
-        any(greaterThan(hi,vec3(0.9999)))) return false;
+        any(greaterThan(hi,vec3(0.9999)))) return KEEP;
     vec2 size = vec2(1280,720);
     if (w[H+6]!=0) size.y = -size.y;
     precise vec2 x = p.xy * (size*0.5) + vec2(640,360);
@@ -31,14 +34,14 @@ bool reject(vec4 a, vec4 b, vec4 c) {
     const float pad = 0.03125;
     vec2 first = ceil(min(x,min(y,z)) - (0.5+pad));
     vec2 last = floor(max(x,max(y,z)) - (0.5-pad));
-    if (any(greaterThan(first,last))) return true;
+    if (any(greaterThan(first,last))) return NO_SAMPLE;
     precise vec2 e = y-x, f = z-x;
     precise float det = e.x*f.y - e.y*f.x;
     float bound = 2*pad*dot(abs(e)+abs(f),vec2(1)) + 0.5;
-    if (abs(det)<=bound) return false;
+    if (abs(det)<=bound) return KEEP;
     // Positive determinant is clockwise in framebuffer coordinates.
     bool front = (det>0) == (w[H+5]==1);
-    return (w[H+4] & (front ? 1u : 2u))!=0;
+    return (w[H+4] & (front ? 1u : 2u))!=0 ? CULLED_FACE : KEEP;
 }
 
 void main() {
@@ -64,8 +67,14 @@ void main() {
     if ((referenced[word]&bit)!=0)
         clip[i]=positionOf(w[src+3]+i);
     barrier();
-    if (valid && !reject(clip[t&255],clip[(t>>8)&255],clip[t>>16]))
-        atomicOr(keep[word],bit);
+    if (valid) {
+        uint reason=classify(clip[t&255],clip[(t>>8)&255],clip[t>>16]);
+        if (reason==KEEP) atomicOr(keep[word],bit);
+#ifdef COUNT_REASONS
+        // Untimed preparation only. The timed shader contains no counters.
+        else atomicAdd(w[w[H+7]+reason-1],1);
+#endif
+    }
     barrier();
     uint rank=bitCount(keep[word]&(bit-1)), count=0;
     for (uint k=0;k<4;k++) {

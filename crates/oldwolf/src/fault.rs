@@ -209,6 +209,44 @@ pub(crate) fn destroyed<T: Handle>(handle: T) {
 
 /// Bindless descriptor address/image correlation. A typed null removes the old link.
 pub(crate) fn descriptor<T: Handle>(binding: u32, slot: u32, object: Option<T>) {
+    descriptor_at(binding, slot, object, || REPLACED_NEXT.fetch_add(1, Relaxed) as usize);
+}
+
+/// The same from who writes slot after slot. A recorder takes a few places of
+/// the history at a time: one each took the line from the others at every slot.
+pub(crate) fn descriptor_in_a_row<T: Handle>(binding: u32, slot: u32, object: Option<T>) {
+    const PLACES: u64 = 16;
+    thread_local! {
+        static OWN: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    }
+    descriptor_at(binding, slot, object, || {
+        let (mut next, mut end) = OWN.get();
+        if next == end {
+            next = REPLACED_NEXT.fetch_add(PLACES, Relaxed) as u64;
+            end = next + PLACES;
+        }
+        OWN.set((next + 1, end));
+        next as usize
+    });
+}
+
+/// Asks for what is known of a slot that is written soon.
+#[inline]
+pub(crate) fn descriptor_ahead(binding: u32, slot: u32) {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(held) = BOUND
+        .get(binding as usize)
+        .and_then(|bound| bound.pages.get(slot as usize / BOUND_PAGE)?.get()?.get(slot as usize % BOUND_PAGE))
+    {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        // SAFETY: a hint, which reads nothing the program can see.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(held).cast()) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (binding, slot);
+}
+
+fn descriptor_at<T: Handle>(binding: u32, slot: u32, object: Option<T>, place: impl FnOnce() -> usize) {
     if !enabled() {
         return;
     }
@@ -231,7 +269,7 @@ pub(crate) fn descriptor<T: Handle>(binding: u32, slot: u32, object: Option<T>) 
     }
     if previous != 0 {
         let when = now();
-        let at = REPLACED_NEXT.fetch_add(1, Relaxed) as usize % HISTORY;
+        let at = place() % HISTORY;
         let words = [u64::from(binding) << 32 | u64::from(slot), previous, when.frame, when.batch];
         for (word, value) in REPLACED[at].iter().zip(words) {
             word.store(value, Relaxed);

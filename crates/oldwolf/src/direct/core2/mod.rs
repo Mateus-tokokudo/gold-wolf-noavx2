@@ -26,7 +26,7 @@ mod far;
 mod marks;
 mod order;
 mod pace;
-mod record;
+pub(in crate::direct) mod record;
 mod refresh;
 mod retire;
 mod slots;

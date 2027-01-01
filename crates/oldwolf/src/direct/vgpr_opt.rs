@@ -278,13 +278,17 @@ pub(crate) const HANDOPT_7DC3_PACK64_SPV: &[u8] =
     include_bytes!("fixtures/7dc3d9d5da33c639.handopt.spv");
 
 pub(crate) const HANDOPT_7DC3_NAME: &str = "7dc3d9d5da33c639";
-/// BLAKE3 hash of the expected `7dc3d9d5da33c639.pack64.spv` input module.
-/// Checked before substitution so any translator or pack64 change safely keeps the original.
+/// BLAKE3 hashes of verified `7dc3d9d5da33c639` `pack64` input modules
+/// (`town492` clean2 pack64 and `build-243` clean4 pack64, proven semantically
+/// identical to `HANDOPT_7DC3_PACK64_SPV`). Checked before substitution so any
+/// unexpected translator or pack64 change safely keeps the original.
 const HANDOPT_7DC3_SOURCE_PACK64_B3: &str =
     "40a5fda34e32996a616bf986f08ba99d45f7ffce874b48ee7159012ef641e7a5";
+const HANDOPT_7DC3_CLEAN4_PACK64_B3: &str =
+    "36f0ba58aff61349122509b41cea20b6a8b3c7c83eb0b0dc38a810359e704ee2";
 
 /// Returns the card-proven 13-fetch bit-exact `7dc3d9d5` pack64 SPIR-V when `name`
-/// and the BLAKE3 hash of `source_pack64_words` match the verified baseline exactly.
+/// and the BLAKE3 hash of `source_pack64_words` match a verified baseline exactly.
 pub(crate) fn handopt_7dc3_pack64(name: &str, source_pack64_words: &[u32]) -> Option<Vec<u32>> {
     if !name.starts_with(HANDOPT_7DC3_NAME) {
         return None;
@@ -293,7 +297,10 @@ pub(crate) fn handopt_7dc3_pack64(name: &str, source_pack64_words: &[u32]) -> Op
     for &w in source_pack64_words {
         hasher.update(&w.to_le_bytes());
     }
-    if hasher.finalize().to_hex().as_str() != HANDOPT_7DC3_SOURCE_PACK64_B3 {
+    let hex = hasher.finalize().to_hex();
+    if hex.as_str() != HANDOPT_7DC3_SOURCE_PACK64_B3
+        && hex.as_str() != HANDOPT_7DC3_CLEAN4_PACK64_B3
+    {
         return None;
     }
     if HANDOPT_7DC3_PACK64_SPV.len() < 20 || HANDOPT_7DC3_PACK64_SPV.len() % 4 != 0 {
@@ -2293,5 +2300,54 @@ mod tests {
             count_image_ops(&hand),
             count_image_ops(&orig)
         );
+    }
+
+    #[test]
+    fn handopt_7dc3_clean4_pack64_matches_and_validates() {
+        let owc = Path::new(
+            r"C:\gold-wolf\paket-dev238\GoldWolf\data\shaders\native\7dc3d9d5da33c639e5a6677fd623e5cb.clean4-ee13a35b.owc",
+        );
+        if !owc.exists() {
+            return;
+        }
+        let raw = std::fs::read(owc).expect("read 7dc3 clean4 owc");
+        let pos = raw
+            .windows(4)
+            .position(|w| w == [0x03, 0x02, 0x23, 0x07])
+            .expect("spirv magic in clean4 owc");
+        let clean4: Vec<u32> = raw[pos..]
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let pack64_words = crate::direct::pack64::rewrite(&clean4).expect("pack64 rewrite 7dc3");
+        let mut h = blake3::Hasher::new();
+        for &w in &pack64_words {
+            h.update(&w.to_le_bytes());
+        }
+        let actual_b3 = h.finalize().to_hex().to_string();
+        assert_eq!(
+            actual_b3, HANDOPT_7DC3_CLEAN4_PACK64_B3,
+            "update HANDOPT_7DC3_CLEAN4_PACK64_B3 to {actual_b3}"
+        );
+        let mut hand = handopt_7dc3_pack64("7dc3d9d5da33c639", &pack64_words)
+            .expect("handopt_7dc3_pack64 must match build-243 clean4 pack64");
+        assert_eq!(count_image_ops(&hand), count_image_ops(&pack64_words));
+        assert!(!has_fp16_capability(&hand));
+        let mut before = pack64_words.clone();
+        crate::buffer_views::bound_tables(&mut before, 65536, crate::direct::bindless::SAMPLER_SLOTS);
+        crate::buffer_views::bound_tables(&mut hand, 65536, crate::direct::bindless::SAMPLER_SLOTS);
+        spirv_val(&before, "7dc3_clean4_pack64_bound");
+        spirv_val(&hand, "7dc3_handopt_pack64_bound");
+        if let Ok(out_dir) = std::env::var("OW_7DC3_SPV_OUT") {
+            let out_dir = Path::new(&out_dir);
+            let _ = std::fs::create_dir_all(out_dir);
+            let to_bytes = |ws: &[u32]| -> Vec<u8> {
+                ws.iter().flat_map(|w| w.to_le_bytes()).collect()
+            };
+            std::fs::write(out_dir.join("7dc3d9d5da33c639.before.spv"), to_bytes(&before))
+                .expect("write 7dc3 before spv");
+            std::fs::write(out_dir.join("7dc3d9d5da33c639.after.spv"), to_bytes(&hand))
+                .expect("write 7dc3 after spv");
+        }
     }
 }

@@ -229,6 +229,50 @@ impl Spans {
         ok.then(|| (self.buffer(), offset, cbv_bytes))
     }
 
+    /// Resolves any read-only root CBV or SRV (core-memory import or device-owned
+    /// buffer) through the recorder's per-thread `Spans` table without taking
+    /// global `device.buffers` or `ViewMap` locks (`ROOT_SPANS_RO`).
+    #[inline]
+    pub(in crate::direct) fn find_ro_root(&mut self, address: u64, is_cbv: bool) -> Option<(&Arc<Buffer>, u64, u64, bool)> {
+        let offset = self.find(address, 4, true)?;
+        let (bytes, own, ok) = match &mut self.table {
+            Some(table) => {
+                let (span, own) = table.last_with_own();
+                let (_, end) = span.reach();
+                let bytes = if own {
+                    0
+                } else if is_cbv {
+                    end.saturating_sub(address).min(65536)
+                } else {
+                    end.saturating_sub(address)
+                };
+                if !own && bytes > 4 {
+                    span.given(address, bytes);
+                }
+                let buf = span.used();
+                (bytes, own, buf.copy_id == 0 && buf.direct_guest.is_none() && !buf.is_dead())
+            }
+            None => {
+                let (span, own) = &mut self.known[self.last];
+                let own = *own;
+                let (_, end) = span.reach();
+                let bytes = if own {
+                    0
+                } else if is_cbv {
+                    end.saturating_sub(address).min(65536)
+                } else {
+                    end.saturating_sub(address)
+                };
+                if !own && bytes > 4 {
+                    span.given(address, bytes);
+                }
+                let buf = span.used();
+                (bytes, own, buf.copy_id == 0 && buf.direct_guest.is_none() && !buf.is_dead())
+            }
+        };
+        ok.then(|| (self.buffer(), offset, bytes, own))
+    }
+
     /// The buffer that `[address, address + bytes)` is in, and where. `ours`:
     /// whether it may be the address of a buffer of ours.
     #[inline]

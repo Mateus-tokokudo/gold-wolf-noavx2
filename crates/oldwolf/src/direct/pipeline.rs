@@ -1372,9 +1372,11 @@ impl NativeDispatch {
         }
     }
 
-    pub(super) fn can_batch_indirect_guard(&self, profile: Option<&super::world_profile::BatchRecorder>) -> bool {
+    /// `packed`: also one that runs in its packed form, whose size is halved in
+    /// the batch ([`pack64_now`](Self::pack64_now)).
+    pub(super) fn can_batch_indirect_guard(&self, profile: Option<&super::world_profile::BatchRecorder>, packed: bool) -> bool {
         !self.program.uses_untranslated_raw_title_memory()
-            && !self.use_pack64()
+            && (packed || !self.use_pack64())
             && self.ambient.is_none()
             && self.probe_rays.is_none()
             && self.missed_reflections.is_none()
@@ -1440,6 +1442,27 @@ impl NativeDispatch {
             && let Some(address) = count.guest_address()
         {
             visit(address + offset..address + offset + 4, false);
+        }
+    }
+
+    /// Sound sync-tracking root and indirect argument enumeration. Reports `None`
+    /// for any root or indirect argument/count buffer whose guest range is unknown.
+    pub(super) fn visit_sync_uses(&self, mut visit: impl FnMut(Option<std::ops::Range<u64>>, bool)) {
+        self._root_buffers.visit_sync_uses(self.program.buffer_effects().may_write(), &mut visit);
+        let Some(batch) = self.indirect_batch() else { return };
+        if let Some(address) = batch.arguments.guest_address() {
+            let start = address.saturating_add(batch.offset);
+            visit(Some(start..start.saturating_add(batch.bytes())), false);
+        } else {
+            visit(None, false);
+        }
+        if let Some((count, offset)) = &batch.count {
+            if let Some(address) = count.guest_address() {
+                let start = address.saturating_add(*offset);
+                visit(Some(start..start.saturating_add(4)), false);
+            } else {
+                visit(None, false);
+            }
         }
     }
 
@@ -1766,8 +1789,13 @@ impl NativeDispatch {
         }
     }
 
+    /// Whether it would be recorded in its packed form now.
+    pub(super) fn pack64_now(&self) -> bool {
+        self.use_pack64() && matches!(self.program.pack64_ready(), Some(Ok(_)))
+    }
+
     /// `allow_pack`: false when the indirect size was already checked in a
-    /// batch, which keeps no X of the title for the packed form.
+    /// batch as it is, not halved for the packed form.
     fn selected_pipeline_with_pack64(&self, allow_pack: bool) -> Result<(vk::Pipeline, bool)> {
         if self.bounded_writes {
             Ok((self.program.bounded_pipeline()?, false))
@@ -1882,7 +1910,7 @@ impl NativeDispatch {
         batch_images: Option<&super::descriptors::BatchImages>,
         batch_shared: Option<&super::bindless::Shared>,
         mut profile: Option<&mut super::world_profile::BatchRecorder>,
-        preguarded: Option<(super::indirect::Inputs, Arc<crate::memory::Buffer>, u64)>,
+        preguarded: Option<(super::indirect::Inputs, Arc<crate::memory::Buffer>, u64, bool)>,
     ) -> Result<RecordedNative> {
         use crate::copy_backing::timing::{Phase as Timed, measure};
         let _timed_dispatch = measure(Timed::RecordDispatch);
@@ -1934,7 +1962,8 @@ impl NativeDispatch {
                 ray_diag: None,
             });
         }
-        let (pipeline, pack64_active) = match self.selected_pipeline_with_pack64(preguarded.is_none()) {
+        let halved = preguarded.as_ref().map(|p| p.3);
+        let (pipeline, pack64_active) = match self.selected_pipeline_with_pack64(halved != Some(false)) {
             Ok(pair) => pair,
             Err(error) if crate::pipeline_journal::is_quarantined_error(&error) => {
                 crate::status::skip(&crate::status::SKIPPED_DISPATCHES, "compute_quarantined");
@@ -1951,8 +1980,10 @@ impl NativeDispatch {
             self.program.variant_pipeline(&self.device.compute_compiler, pipeline, pack64_active)
         };
         let mut preguarded_staging = None;
+        // Halved for a form that is not there any more: its own check then.
+        let preguarded = preguarded.filter(|p| !p.3 || pack64_active);
         let indirect = match (&self.args, preguarded) {
-            (DispatchArgs::Indirect(_), Some((inputs, staging, offset))) => {
+            (DispatchArgs::Indirect(_), Some((inputs, staging, offset, _))) => {
                 preguarded_staging = Some((staging, offset));
                 Some(inputs)
             }
@@ -1961,6 +1992,21 @@ impl NativeDispatch {
         };
         let fast = fast_dispatch_record();
         let mut images = super::bindless::Images::default();
+        if crate::live::on(crate::live::Id::DepthUavDirect)
+            && let DispatchArgs::Direct([gx, gy, gz]) = self.args
+        {
+            let wpt = self.program.depth_uav_writes_per_thread();
+            if wpt > 0 {
+                let [lx, ly, lz] = self.program.threads;
+                let threads = u64::from(gx)
+                    .saturating_mul(u64::from(gy))
+                    .saturating_mul(u64::from(gz))
+                    .saturating_mul(u64::from(lx))
+                    .saturating_mul(u64::from(ly))
+                    .saturating_mul(u64::from(lz));
+                images.depth_uav_write_pixels = threads.saturating_mul(u64::from(wpt));
+            }
+        }
         let mut barriers = Vec::new();
         let (guard_staging, ray_diag) = unsafe {
             let timed_images = measure(Timed::RecordDispatchImages);

@@ -377,6 +377,79 @@ impl Signature {
         self.layout.serialized.hash(&mut hash);
         hash.finish() as usize
     }
+
+    #[cfg(test)]
+    pub(in crate::direct) fn test_bench_signature(device: &Ref<Device>) -> Ref<Self> {
+        let vs_table = TableRanges::new(
+            vec![
+                Range { class: Class::Cbv, register: 0, space: 0, count: 4, offset: 0, descriptors_volatile: false },
+                Range { class: Class::Srv, register: 0, space: 0, count: 4, offset: 4, descriptors_volatile: false },
+            ],
+            true,
+        );
+        let ps_table = TableRanges::new(
+            vec![
+                Range { class: Class::Srv, register: 0, space: 0, count: 8, offset: 0, descriptors_volatile: false },
+                Range { class: Class::Cbv, register: 0, space: 0, count: 4, offset: 8, descriptors_volatile: false },
+                Range { class: Class::Uav, register: 0, space: 0, count: 2, offset: 12, descriptors_volatile: false },
+            ],
+            true,
+        );
+        let layout = Layout {
+            params: vec![
+                (0, Param::Constants { register: 0, space: 0, count: 8 }),
+                (0, Param::Address { class: Class::Cbv, register: 1, space: 0 }),
+                (0, Param::Address { class: Class::Srv, register: 2, space: 0 }),
+                (0, Param::Table(vs_table)),
+                (0, Param::Table(ps_table)),
+            ],
+            serialized: Box::new([0x42, 0x45, 0x4e, 0x43]),
+        };
+        let mut ptr: This = ptr::null_mut();
+        let hr = unsafe {
+            output(
+                Signature {
+                    header: Header::new(&METHODS),
+                    device: device.clone(),
+                    layout,
+                },
+                &mut ptr,
+            )
+        };
+        assert_eq!(hr, com::OK);
+        let sig = unsafe { Ref::<Signature>::borrow_raw(ptr) }.expect("bench signature");
+        unsafe { com::release::<Signature>(ptr) };
+        sig
+    }
+    /// What a draw of the city has: constants, two root buffers, a table for
+    /// each stage and one large table all draws share.
+    #[cfg(test)]
+    pub(in crate::direct) fn test_drive_signature(device: &Ref<Device>) -> Ref<Self> {
+        let range = |class, count, offset| Range { class, register: 0, space: 0, count, offset, descriptors_volatile: false };
+        let vs_table = TableRanges::new(vec![range(Class::Cbv, 2, 0), range(Class::Srv, 6, 2)], true);
+        let ps_table = TableRanges::new(vec![range(Class::Srv, 8, 0), range(Class::Cbv, 2, 8)], true);
+        let all_table = TableRanges::new(vec![range(Class::Srv, 232, 0)], true);
+        let layout = Layout {
+            params: vec![
+                (0, Param::Constants { register: 0, space: 0, count: 8 }),
+                (0, Param::Address { class: Class::Cbv, register: 1, space: 0 }),
+                (0, Param::Address { class: Class::Srv, register: 2, space: 0 }),
+                (0, Param::Table(vs_table)),
+                (0, Param::Table(ps_table)),
+                (0, Param::Table(all_table)),
+            ],
+            serialized: Box::new([0x44, 0x52, 0x49, 0x56]),
+        };
+        let mut ptr: This = ptr::null_mut();
+        let signature = Signature { header: Header::new(&METHODS), device: device.clone(), layout };
+        // SAFETY: a place for one object, as from the title.
+        let hr = unsafe { output(signature, &mut ptr) };
+        assert_eq!(hr, com::OK);
+        let sig = unsafe { Ref::<Signature>::borrow_raw(ptr) }.expect("drive signature");
+        unsafe { com::release::<Signature>(ptr) };
+        sig
+    }
+
     fn param(&self, slot: usize) -> Option<&Param> {
         self.layout.params.get(slot).map(|(_, param)| param)
     }

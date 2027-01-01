@@ -85,6 +85,8 @@ unsafe extern "system" {
 const VK_SHIFT: i32 = 0x10;
 const VK_F3: i32 = 0x72;
 const VK_F4: i32 = 0x73;
+const VK_CONTROL: i32 = 0x11;
+const VK_F7: i32 = 0x76;
 const VK_F8: i32 = 0x77;
 const VK_MENU: i32 = 0x12;
 
@@ -137,6 +139,7 @@ static LAST_ON_MODE: AtomicU8 = AtomicU8::new(HudMode::Full as u8);
 static INIT_DONE: OnceLock<()> = OnceLock::new();
 static F3_DOWN: AtomicBool = AtomicBool::new(false);
 static F4_DOWN: AtomicBool = AtomicBool::new(false);
+static F7_DOWN: AtomicBool = AtomicBool::new(false);
 static F8_DOWN: AtomicBool = AtomicBool::new(false);
 static LAST_HOTKEY_CHECK_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_PRESENT_MS: AtomicU64 = AtomicU64::new(0);
@@ -169,7 +172,7 @@ pub(crate) fn mode() -> HudMode {
 
 /// True when anything HUD-drawn is on screen: the HUD itself or the menu.
 pub(crate) fn is_enabled() -> bool {
-    mode() != HudMode::Off || menu::wants_draw() || crate::trainer::on()
+    mode() != HudMode::Off || menu::wants_draw() || crate::trainer::draws()
 }
 
 pub(crate) fn note_present() {
@@ -259,6 +262,8 @@ pub(crate) fn poll_hotkeys(hwnd: usize) {
     if !is_owner_foreground(hwnd) {
         F3_DOWN.store(false, Relaxed);
         F4_DOWN.store(false, Relaxed);
+        // Also forgets a press that was for another program.
+        F7_DOWN.store(unsafe { GetAsyncKeyState(VK_F7) } < 0, Relaxed);
         F8_DOWN.store(false, Relaxed);
         menu::poll_keys(false);
         return;
@@ -283,6 +288,15 @@ pub(crate) fn poll_hotkeys(hwnd: usize) {
     if f8 && !was_f8 {
         crate::direct::checkpoints::request_capture();
         eprintln!("oldwolf world profile | hotkey=F8 capture requested");
+    }
+    // At 18 fps a short press falls between two looks: the lowest bit says there was one.
+    // With Ctrl or Shift it is the trainer's.
+    let state = unsafe { GetAsyncKeyState(VK_F7) };
+    let tapped = !F7_DOWN.swap(state < 0, Relaxed) && (state < 0 || state & 1 != 0);
+    if tapped && !alt && [VK_SHIFT, VK_CONTROL].iter().all(|&k| unsafe { GetAsyncKeyState(k) } >= 0)
+        && crate::live::on(crate::live::Id::ScreenshotKey)
+    {
+        crate::shot::ask();
     }
     menu::poll_keys(true);
 }
@@ -1158,18 +1172,65 @@ pub(crate) fn build_hud_quads(snap: &HudSnapshot, out: &mut Vec<HudQuad>) -> [f3
     bounds
 }
 
+/// Where the trainer's parts go. It lays them out for a screen of 16:9 and as
+/// parts of it: other shapes would stretch the boxes and not the letters, and in
+/// a small window the letters are too small to read.
+struct TrainerPlace {
+    width: f32,
+    height: f32,
+    /// How much larger than it asks for.
+    k: f32,
+}
+
+impl TrainerPlace {
+    /// Its menu, from the top of the title to the bottom of 16 rows, its left edge and its top.
+    const MENU: [f32; 3] = [0.695, 0.715, 0.085];
+
+    fn of(width: f32, height: f32) -> Self {
+        let [high, left, _] = Self::MENU;
+        let widest = width * 0.94 / ((1.0 - left) * height * 16.0 / 9.0);
+        Self { width, height, k: (1000.0 / height).max(1.0).min(0.95 / high).min(widest) }
+    }
+
+    /// Pixels of a length along x and of one along y.
+    fn size(&self, w: f32, h: f32) -> (f32, f32) {
+        (w * self.height * 16.0 / 9.0 * self.k, h * self.height * self.k)
+    }
+
+    fn at(&self, x: f32, y: f32) -> (f32, f32) {
+        let [high, _, top] = Self::MENU;
+        if x < 0.5 {
+            return self.size(x, y); // what it says at the top left
+        }
+        let (from_right, down) = self.size(1.0 - x, y - top);
+        (self.width - from_right, top.min(1.0 - high * self.k - 0.01) * self.height + down)
+    }
+}
+
+/// The trainer's pink in our gold; white letters stay readable on the chosen row.
+fn trainer_color(color: u32) -> u32 {
+    match (color & 0xFF_FFFF, color >> 24) {
+        (0x99_48EC, 255) => COL_GOLD,
+        (0x99_48EC, a) => rgba(150, 112, 24, a as u8),
+        _ => color,
+    }
+}
+
 /// The menu of the test trainer, in our font.
 fn draw_trainer(q: &mut QuadWriter, width: f32, height: f32) -> Option<[f32; 4]> {
     let mut bounds: Option<[f32; 4]> = None;
+    let place = TrainerPlace::of(width, height);
     crate::trainer::each_item(|[x, y, w, h], color, text| {
-        let (x, y, color) = (x * width, y * height, color.swap_bytes());
+        let (x, y) = place.at(x, y);
+        let (w, h) = place.size(w, h);
+        let color = trainer_color(color.swap_bytes());
         let to = match text {
             None => {
-                q.rect(x, y, w * width, h * height, color);
-                [x, y, x + w * width, y + h * height]
+                q.rect(x, y, w, h, color);
+                [x, y, x + w, y + h]
             }
             Some(t) => {
-                let size = t.height * height;
+                let size = place.size(0.0, t.height).1;
                 let face = match (t.bold, size < 19.0) {
                     (true, _) => font::Face::Bold,
                     (false, true) => font::Face::Small,
@@ -2105,7 +2166,7 @@ impl HudRenderer {
         let t0 = Instant::now();
         self.bounds = [0.0; 4];
         let cur_mode = mode();
-        if (cur_mode == HudMode::Off && !menu::wants_draw() && !crate::trainer::on()) || extent.width == 0 || extent.height == 0 {
+        if (cur_mode == HudMode::Off && !menu::wants_draw() && !crate::trainer::draws()) || extent.width == 0 || extent.height == 0 {
             return (false, t0.elapsed().as_micros() as u64);
         }
         self.sys.refresh_if_due(&self.gpu);
@@ -2298,6 +2359,21 @@ impl Drop for HudRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_trainer_fits_every_window() {
+        for (w, h) in [(1920.0, 1080.0), (2560.0, 1440.0), (3440.0, 1440.0), (1366.0, 768.0), (1280.0, 720.0), (1024.0, 768.0), (800.0, 600.0), (640.0, 360.0)] {
+            let place = TrainerPlace::of(w, h);
+            let (left, top) = place.at(0.715, 0.085);
+            let (right, bottom) = place.at(0.97, 0.085 + 0.694);
+            assert!(left > 0.0 && top >= 0.0 && right < w && bottom <= h, "{w}x{h}: {left} {top} {right} {bottom}");
+            let letters = place.size(0.0, 0.31 * 0.06).1;
+            assert!(letters >= 16.0 || h < 700.0, "{w}x{h}: letters of {letters} px");
+        }
+        let same = TrainerPlace::of(1920.0, 1080.0);
+        assert!((same.at(0.715, 0.3).0 - 0.715 * 1920.0).abs() < 0.1 && same.k == 1.0, "as it was at 1080 lines");
+        assert_eq!(trainer_color(rgba(236, 72, 153, 255)), COL_GOLD);
+    }
 
     #[test]
     fn the_card_is_busy_for_its_share_of_the_time() {

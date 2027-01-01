@@ -150,7 +150,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let stamp = super::kept_disk::stamp(&kept, &file);
-    let files = Files::new(file, Io::chosen());
+    let files = std::sync::Arc::new(Files::new(file, Io::chosen()));
     let file = File { files, number: super::kept::number(), stamp };
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), file);
     if stream_log::on() {
@@ -282,7 +282,7 @@ struct File {
     number: u64,
     /// Of the archive as it is on the disk ([`super::kept_disk`]).
     stamp: u64,
-    files: Files,
+    files: std::sync::Arc<Files>,
 }
 
 /// How files are read (`VICTORY_DSTORAGE_IO`).
@@ -417,8 +417,9 @@ mod io_stats {
             return;
         }
         let secs = span.as_secs_f64();
-        tracing::info!(
-            "disk reads (VICTORY_DSTORAGE_IO={io:?}, {} readers): {:.1} MB/s, {:.0} reads a second of {:.0} KB \
+        // Of the players' logs only the lines of the engine itself are kept.
+        eprintln!(
+            "oldwolf disk reads | (VICTORY_DSTORAGE_IO={io:?}, {} readers): {:.1} MB/s, {:.0} reads a second of {:.0} KB \
              on average, {:.2} ms a read on average (longest {:.1} ms); the readers spent {:.0} % of the time \
              reading (summed, over 100 % = side by side)",
             super::worker_count(),
@@ -608,6 +609,8 @@ struct Scheduler {
     work: Condvar,
     /// A request finished (for full queues and `close`).
     finished: Condvar,
+    /// Reads for the disk ([`fetch`]).
+    disk: Condvar,
 }
 
 /// Priority weights per class (low, normal, high and real-time), as the
@@ -641,6 +644,9 @@ struct Lanes {
     /// BCPack bytes written and time spent on them.
     bcpack: (u64, std::time::Duration),
     since: Option<std::time::Instant>,
+    /// The reads that wait for a hard disk ([`super::hdd`]), and whether new ones do.
+    disk: super::hdd::Queue<std::sync::Arc<Files>>,
+    by_disk: fn() -> bool,
 }
 
 /// A queue's requests in the scheduler.
@@ -657,6 +663,8 @@ struct Lane {
     statuses: VecDeque<(u64, Status)>,
     running: BTreeSet<u64>,
     failures: BTreeMap<u64, HRESULT>,
+    /// Submitted reads that a hard disk has to fetch first ([`super::hdd`]); none with its mode off.
+    fetching: BTreeMap<u64, Read>,
     closed: bool,
 }
 
@@ -701,9 +709,12 @@ fn scheduler() -> Option<&'static Scheduler> {
                     refused: 0,
                     bcpack: Default::default(),
                     since: None,
+                    disk: super::hdd::Queue::new(),
+                    by_disk,
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
+                disk: Condvar::new(),
             })
         })
         .as_ref()?;
@@ -948,6 +959,68 @@ fn work(scheduler: &'static Scheduler) {
     }
 }
 
+/// Whether what is submitted now goes by way of the hard disk's own order: its mode is on, and its thread runs.
+fn by_disk() -> bool {
+    static RUNS: OnceLock<bool> = OnceLock::new();
+    super::hdd::on()
+        && *RUNS.get_or_init(|| {
+            let runs = std::thread::Builder::new()
+                .name("dstorage disk".into())
+                .spawn(|| scheduler().map(fetch))
+                .is_ok();
+            println!("oldwolf hdd mode | on, its thread runs: {runs}");
+            runs
+        })
+}
+
+/// Fetches what waits for a hard disk into the host's file cache, in the order of the disk.
+fn fetch(scheduler: &'static Scheduler) {
+    const PART: u64 = 1 << 20;
+    let mut bytes = vec![0; PART as usize];
+    let mut lanes = scheduler.lock();
+    loop {
+        let Some(go) = lanes.disk.next() else {
+            lanes = scheduler.disk.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            continue;
+        };
+        drop(lanes);
+        let started = std::time::Instant::now();
+        let mut at = go.from;
+        while at < go.to {
+            // The reader of a piece meets the same fault, and tells the title.
+            match go.file.read_at(&mut bytes[..(go.to - at).min(PART) as usize], at) {
+                Ok(n) if n > 0 => at += n as u64,
+                _ => break,
+            }
+        }
+        lanes = scheduler.lock();
+        lanes.disk.done(&go, started.elapsed());
+        lanes.fetched(&go.pieces);
+        scheduler.work.notify_all();
+    }
+}
+
+/// What a read needs of a hard disk: the file, where, how much. `None`: it needs nothing of it.
+fn of_disk(request: &Request) -> Option<((u64, u64, u64), std::sync::Arc<Files>)> {
+    if request.options & MEMORY_SOURCE != 0 || request.source.is_null() || request.source_size == 0 {
+        return None;
+    }
+    // SAFETY: a file object we created; the title keeps it open until the request is done.
+    let file = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let kept = super::kept::Key {
+        file: file.number,
+        offset: request.offset,
+        packed: request.source_size,
+        between: u64::from(request.intermediate_size),
+        size: u64::from(request.destination_size),
+        how: request.options & (ZLIB | BCPACK),
+    };
+    (file.files.io != Io::Direct
+        && !super::kept::has(&kept)
+        && !super::kept_disk::copied(file.stamp, request.offset, request.source_size))
+        .then(|| ((file.number, request.offset, u64::from(request.source_size)), file.files.clone()))
+}
+
 impl Lanes {
     /// Counts a finished request; every 5 s a debug line sums them up.
     fn count(&mut self, job: &Job, started: std::time::Instant) {
@@ -962,7 +1035,7 @@ impl Lanes {
         let since = *self.since.get_or_insert(started);
         let elapsed = since.elapsed();
         if elapsed.as_secs() >= 5 {
-            let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
+            let waiting: usize = self.lanes.values().map(|l| l.reads.len() + l.fetching.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
             tracing::debug!(
                 requests = *requests,
@@ -1043,9 +1116,47 @@ impl Lanes {
     /// Moves a queue's enqueued commands to the workers; `early` when the
     /// title has not asked for it ([`queue`]).
     fn submit(&mut self, id: u64, early: bool) {
-        let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
+        let Some(class) = self.catch_up(id) else { return };
+        let by_disk = (self.by_disk)();
+        let Some(lane) = self.lanes.get_mut(&id) else {
             return;
         };
+        trace_batch(id, &lane.unsubmitted, early);
+        for command in std::mem::take(&mut lane.unsubmitted) {
+            let seq = self.next_seq;
+            self.next_seq += 1;
+            match command {
+                Command::Read(mut read) => {
+                    read.note.submitted(&read.request, early);
+                    let waits = by_disk
+                        && of_disk(&read.request).is_some_and(|(place, file)| self.disk.put(class, place, id, seq, file));
+                    if waits {
+                        lane.fetching.insert(seq, read);
+                    } else {
+                        lane.reads.push_back((seq, read));
+                    }
+                }
+                Command::Status(status) => lane.statuses.push_back((seq, status)),
+            }
+        }
+        lane.flush();
+    }
+
+    /// The disk has fetched these reads (lane and number): the workers may start them.
+    fn fetched(&mut self, pieces: &[(u64, u64)]) {
+        for &(id, seq) in pieces {
+            self.catch_up(id);
+            let Some(lane) = self.lanes.get_mut(&id) else { continue };
+            let Some(read) = lane.fetching.remove(&seq) else { continue };
+            // In their order, for `flush` looks at the first one only.
+            let at = lane.reads.partition_point(|r| r.0 < seq);
+            lane.reads.insert(at, (seq, read));
+        }
+    }
+
+    /// Before a lane gets reads to start. Gives its class.
+    fn catch_up(&mut self, id: u64) -> Option<usize> {
+        let class = self.lanes.get(&id)?.class;
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind.
         if !self
@@ -1055,25 +1166,11 @@ impl Lanes {
         {
             self.clock[class] = self.clock[class].max(self.now);
         }
-        let Some(lane) = self.lanes.get_mut(&id) else {
-            return;
-        };
+        let lane = self.lanes.get_mut(&id)?;
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
-        trace_batch(id, &lane.unsubmitted, early);
-        for command in std::mem::take(&mut lane.unsubmitted) {
-            let seq = self.next_seq;
-            self.next_seq += 1;
-            match command {
-                Command::Read(mut read) => {
-                    read.note.submitted(&read.request, early);
-                    lane.reads.push_back((seq, read));
-                }
-                Command::Status(status) => lane.statuses.push_back((seq, status)),
-            }
-        }
-        lane.flush();
+        Some(class)
     }
 }
 
@@ -1088,20 +1185,22 @@ impl Lane {
             statuses: VecDeque::new(),
             running: BTreeSet::new(),
             failures: BTreeMap::new(),
+            fetching: BTreeMap::new(),
             closed: false,
         }
     }
 
     /// Requests and status entries held, submitted or not.
     fn entries(&self) -> usize {
-        self.unsubmitted.len() + self.reads.len() + self.statuses.len() + self.running.len()
+        self.unsubmitted.len() + self.reads.len() + self.fetching.len() + self.statuses.len() + self.running.len()
     }
 
     /// Writes the status entries whose earlier reads have all finished.
     fn flush(&mut self) {
         while let Some(&(seq, _)) = self.statuses.front() {
             let waiting = self.reads.front().map(|r| r.0);
-            if waiting.into_iter().chain(self.running.first().copied()).any(|s| s < seq) {
+            let waiting = waiting.into_iter().chain(self.fetching.keys().next().copied());
+            if waiting.chain(self.running.first().copied()).any(|s| s < seq) {
                 return;
             }
             let Some((_, status)) = self.statuses.pop_front() else {
@@ -1152,12 +1251,14 @@ fn close_lane(id: u64) {
             dropped_dests.push(into);
         }
     }
-    for (_, Read { into, .. }) in lane.reads.drain(..) {
+    let fetching = std::mem::take(&mut lane.fetching);
+    for (_, Read { into, .. }) in lane.reads.drain(..).chain(fetching) {
         if let Some(into @ Destination::Buffer(_)) = into {
             dropped_dests.push(into);
         }
     }
     lane.statuses.clear(); // releases their arrays
+    lanes.disk.forget(id);
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
             .finished
@@ -1512,7 +1613,7 @@ fn queue(this: QueueRef, command: Command) {
         if lane.entries() + 1 < lane.capacity.max(2) {
             break;
         }
-        if !lane.unsubmitted.is_empty() && lane.reads.is_empty() && lane.running.is_empty() {
+        if !lane.unsubmitted.is_empty() && lane.reads.is_empty() && lane.fetching.is_empty() && lane.running.is_empty() {
             tracing::warn!(
                 queue = id,
                 commands = lane.unsubmitted.len(),
@@ -1520,6 +1621,7 @@ fn queue(this: QueueRef, command: Command) {
             );
             lanes.submit(id, true);
             scheduler.work.notify_all();
+            scheduler.disk.notify_one();
             continue;
         }
         lanes = scheduler
@@ -1536,6 +1638,7 @@ fn queue(this: QueueRef, command: Command) {
     if half_submits() && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
         lanes.submit(id, true);
         scheduler.work.notify_all();
+        scheduler.disk.notify_one();
     }
 }
 
@@ -1555,6 +1658,7 @@ extern "system" fn submit(this: QueueRef) {
     tracing::debug!(commands = pending, "dstorage: submit");
     lanes.submit(id, false);
     scheduler.work.notify_all();
+    scheduler.disk.notify_one();
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1604,7 +1708,16 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<(), HRESULT>
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, into, size, |out| read_into(request, out).map(|()| size))
+        return into_destination(request, into, size, |out| {
+            if options & MEMORY_SOURCE != 0 || !super::kept_disk::copies() {
+                return read_into(request, out).map(|()| size);
+            }
+            // The copy takes what was in the file, whoever writes the destination meanwhile.
+            let mut bytes = ScratchBuf::take(&SCRATCH_KEEP, size);
+            read_archive(request, bytes.as_mut_slice())?;
+            out[..size].copy_from_slice(bytes.as_slice());
+            Ok(size)
+        })
             .map_err(|hr| fail(hr, "copying"));
     }
     // Unpacked a moment ago (`LOADS_KEPT`)?
@@ -1791,6 +1904,11 @@ fn unpack(bc: u8, source: &[u8], out: &mut [u8], tables: &Tables) -> Result<(), 
 /// own, then copied. A stream is unpacked from what it wrote before, so whoever writes
 /// the title's memory meanwhile breaks it, and the title took a good file for a bad one.
 fn inflate_aside(request: &Request, out: &mut [u8]) -> Result<usize, HRESULT> {
+    if request.options & MEMORY_SOURCE == 0 {
+        // SAFETY: as in `read_archive`.
+        let file = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+        super::kept_disk::forget(file.stamp, request.offset, request.source_size);
+    }
     let source = read_source(request)?;
     let mut bytes = ScratchBuf::take(&SCRATCH_ASIDE, out.len());
     let n = inflate(source.as_slice(), bytes.as_mut_slice())?;
@@ -2007,8 +2125,15 @@ fn read_source(request: &Request) -> Result<SourceBytes, HRESULT> {
         return Ok(SourceBytes::Borrowed(bytes));
     }
     let mut bytes = ScratchBuf::take(&SCRATCH_SRC, size);
-    read_into(request, bytes.as_mut_slice())?;
+    read_archive(request, bytes.as_mut_slice())?;
     Ok(SourceBytes::Scratch(bytes))
+}
+
+/// [`read_into`] memory of our own, by way of the copy on another drive if there is one.
+fn read_archive(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
+    // SAFETY: without `MEMORY_SOURCE` this is a file of ours, which the title holds until completion.
+    let file = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    super::kept_disk::by_the_copy(file.stamp, request.offset, out, |out| read_into(request, out))
 }
 
 /// Nanoseconds workers spent reading files, for the debug summary.
@@ -2893,6 +3018,8 @@ mod tests {
             refused: 0,
             bcpack: Default::default(),
             since: None,
+            disk: super::super::hdd::Queue::new(),
+            by_disk: || false,
         }
     }
 
@@ -2973,6 +3100,104 @@ mod tests {
         assert!(l.start().is_none());
         l.finish(&second, Ok(()));
         assert!(l.start().is_some());
+    }
+
+    /// With the hard disk's mode: nothing starts that the disk has not fetched, the lane counts it all the
+    /// same, what is fetched starts in the order asked, and a status waits for what still lies on the disk.
+    #[test]
+    fn a_read_waits_for_the_disk_and_the_status_for_the_read() {
+        let (_dir, file) = file_with(&pattern(4 << 20));
+        let mut l = lanes(STAGING);
+        l.by_disk = || true;
+        l.lanes.insert(0, Lane::new(0, 64));
+        let array = status_array(1).cast::<Instance<StatusArray>>();
+        // SAFETY: an array we created.
+        let entries = unsafe { &(*array).state.entries };
+        entries[0].store(E_PENDING, Ordering::Release);
+        let mut out = vec![0u8; 1000];
+        let note = Note::default;
+        for at in [3 << 20, 600_000, 0, 1 << 10] {
+            let request = request(0, out.as_mut_ptr().cast(), 1000, file, at, 1000);
+            l.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Read(Read { request, note: note(), into: None }));
+        }
+        add_ref_instance(array);
+        l.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Status(Status { array, index: 0, enqueued: 0 }));
+        l.submit(0, false);
+        assert!(l.start().is_none());
+        assert_eq!((l.lanes[&0].entries(), l.disk.len()), (5, 4));
+        let mut order = Vec::new();
+        while let Some(go) = l.disk.next() {
+            l.disk.done(&go, Duration::ZERO);
+            l.fetched(&go.pieces);
+            let jobs: Vec<Job> = std::iter::from_fn(|| l.start()).collect();
+            order.push(jobs.iter().map(|j| j.request.offset).collect::<Vec<_>>());
+            for job in jobs {
+                assert_eq!(result(array.cast(), 0), E_PENDING);
+                l.finish(&job, Ok(()));
+            }
+        }
+        assert_eq!(order, [vec![0, 1 << 10], vec![600_000], vec![3 << 20]]);
+        assert_eq!((result(array.cast(), 0), l.lanes[&0].entries()), (S_OK, 0));
+        // Read a moment ago: no way by the disk.
+        let request = request(0, out.as_mut_ptr().cast(), 1000, file, 600_000, 1000);
+        l.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Read(Read { request, note: note(), into: None }));
+        l.submit(0, false);
+        assert!(l.start().is_some() && l.disk.len() == 0);
+    }
+
+    /// The whole way with the mode on, by several queues at once and turned off and on meanwhile: the title
+    /// gets the same bytes, and the errors too; a queue closed with reads on the way ends.
+    #[test]
+    fn a_hard_disks_order_gives_the_same_bytes() {
+        use super::super::hdd::MODE;
+        let plain = pattern(24 << 20);
+        let packed = compress_zlib(&plain[..200_000]);
+        let mut contents = plain.clone();
+        contents.extend_from_slice(&packed);
+        let (_dir, file) = file_with(&contents);
+        let (file, plain, packed) = (file as usize, &plain, &packed);
+        MODE.store(1, Ordering::Relaxed);
+        std::thread::scope(|s| {
+            for t in 0..4usize {
+                s.spawn(move || {
+                    let (queue, array) = (new_queue(0), status_array(1));
+                    for round in 0..40usize {
+                        if t == 0 {
+                            MODE.store(if round % 4 == 3 { 2 } else { 1 }, Ordering::Relaxed);
+                        }
+                        let places: Vec<usize> =
+                            (0..50).map(|i| (i * 7919 + round * 104_729 + t * 1_299_709) * 131 % (23 << 20)).collect();
+                        let mut out = vec![vec![0u8; 9000]; places.len()];
+                        let mut inflated = vec![0u8; 200_000];
+                        for (out, &at) in out.iter_mut().zip(&places) {
+                            enqueue(queue, &request(0, out.as_mut_ptr().cast(), 9000, file as *const c_void, at as u64, 9000));
+                        }
+                        enqueue(queue, &request(ZLIB, inflated.as_mut_ptr().cast(), 200_000, file as *const c_void, plain.len() as u64, packed.len()));
+                        enqueue_status(queue, array, 0);
+                        void(queue, 0x30);
+                        assert_eq!(wait(array, 0), S_OK);
+                        assert!(out.iter().zip(&places).all(|(out, &at)| out[..] == plain[at..at + 9000]), "{t} {round}");
+                        assert!(inflated == plain[..200_000]);
+                    }
+                    // Past the end of the file: the title hears of it.
+                    let mut out = vec![0u8; 100];
+                    enqueue(queue, &request(0, out.as_mut_ptr().cast(), 100, file as *const c_void, 1 << 30, 100));
+                    enqueue_status(queue, array, 0);
+                    void(queue, 0x30);
+                    assert_eq!(wait(array, 0), END_OF_FILE);
+                    let mut out = vec![0u8; 100 * 100];
+                    for i in 0..100 {
+                        let to = out[i * 100..].as_mut_ptr().cast();
+                        enqueue(queue, &request(0, to, 100, file as *const c_void, (i * 200_000) as u64 + 77, 100));
+                    }
+                    void(queue, 0x30);
+                    void(queue, 0x40);
+                });
+            }
+        });
+        MODE.store(0, Ordering::Relaxed);
+        let lanes = scheduler().unwrap().lock();
+        assert!(lanes.disk.goes() > 100, "the disk's thread did it");
     }
 
     #[test]

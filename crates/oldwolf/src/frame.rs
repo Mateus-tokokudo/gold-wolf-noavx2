@@ -1,10 +1,21 @@
 use std::{
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     thread,
     time::{Duration, Instant},
 };
 
 use crate::com::{self, HResult};
+
+static CLOCK_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Cumulative nanoseconds spent sleeping in [`Clock::wait`]. Zero atomic
+/// writes on frames that are already past their tick.
+pub(crate) fn clock_wait_ns() -> u64 {
+    CLOCK_WAIT_NS.load(Relaxed)
+}
 
 const DEFAULT_INTERVAL: Duration = Duration::from_nanos(16_666_667);
 
@@ -102,12 +113,16 @@ impl Clock {
         if let Some(at) = wait {
             let delay = at.saturating_duration_since(Instant::now());
             if !delay.is_zero() {
+                let slept_from = Instant::now();
                 thread::sleep(delay);
+                CLOCK_WAIT_NS.fetch_add(slept_from.elapsed().as_nanos() as u64, Relaxed);
             }
         } else if let Some(limit) = timeout
             && !limit.is_zero()
         {
+            let slept_from = Instant::now();
             thread::sleep(limit);
+            CLOCK_WAIT_NS.fetch_add(slept_from.elapsed().as_nanos() as u64, Relaxed);
         }
         let result = if wait.is_some() { com::OK } else { com::FALSE };
         let token = if kind == ORIGIN && (result == com::OK || flags & TOKEN_ON_TIMEOUT != 0) {

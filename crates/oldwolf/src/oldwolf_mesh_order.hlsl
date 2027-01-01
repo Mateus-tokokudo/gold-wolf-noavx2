@@ -50,7 +50,7 @@ uint worth(uint tri) {
         uint left = vertex >> 16;
         rare += left < 8 ? 8 - left : 0;
     }
-    return hits * 64 + rare * 2 + ages / 2;
+    return hits * 128 + rare * 4 + ages;
 }
 
 [numthreads(64, 1, 1)]
@@ -114,5 +114,82 @@ void order(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
         uint c = sorted[lane * 4 + 2];
         uint d = sorted[lane * 4 + 3];
         vk::RawBufferStore<uint3>(at, uint3(a | (b << 24), (b >> 8) | (c << 16), (c >> 16) | (d << 8)), 4);
+    }
+}
+
+// The same in less time. Each lane holds two triangles in registers. What a
+// vertex adds to the worth of its triangles is worked out once for all of them.
+groupshared uint value[128];
+groupshared uint chosen;
+
+[numthreads(64, 1, 1)]
+void order64(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
+    uint meshlet = orderJob.first + group.x;
+    uint count = min(vk::RawBufferLoad<uint>(orderJob.counts + uint64_t(meshlet) * 4, 4), 128);
+    uint64_t at = orderJob.indices + uint64_t(meshlet) * 384 + lane * 12;
+
+    uint2 ids = uint2(lane, lane + 64);
+    vertices[ids.x] = 0;
+    vertices[ids.y] = 0;
+    sorted[ids.x] = 0;
+    sorted[ids.y] = 0;
+    if (lane == 0) {
+        best = 0;
+        runs = 0;
+    }
+    if (lane * 4 < count) {
+        uint3 words = vk::RawBufferLoad<uint3>(at, 4);
+        corners[lane * 4] = words.x & 0xffffff;
+        corners[lane * 4 + 1] = (words.x >> 24) | ((words.y & 0xffff) << 8);
+        corners[lane * 4 + 2] = (words.y >> 16) | ((words.z & 0xff) << 16);
+        corners[lane * 4 + 3] = words.z >> 8;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    bool2 waits = ids < count;
+    uint2 tris = uint2(waits.x ? corners[ids.x] : 0, waits.y ? corners[ids.y] : 0);
+    uint3 a = (tris.x >> uint3(0, 8, 16)) & 127;
+    uint3 b = (tris.y >> uint3(0, 8, 16)) & 127;
+    for (uint j = 0; j < 3; ++j) {
+        if (waits.x) InterlockedAdd(vertices[a[j]], 0x10000);
+        if (waits.y) InterlockedAdd(vertices[b[j]], 0x10000);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    for (uint n = 0; n < count; ++n) {
+        uint now = runs + 1;
+        uint2 held = uint2(vertices[ids.x], vertices[ids.y]);
+        uint2 last = held & 0xffff;
+        uint2 since = now - last;
+        uint2 worths = select(and(last != 0, since < REUSE), 160 + since, 32) - 4 * min(held >> 16, 8);
+        value[ids.x] = worths.x;
+        value[ids.y] = worths.y;
+        GroupMemoryBarrierWithGroupSync();
+        uint2 sums = uint2(value[a.x] + value[a.y] + value[a.z], value[b.x] + value[b.y] + value[b.z]);
+        uint2 found = select(waits, (sums << 8) | (127 - ids), 0);
+        InterlockedMax(best, max(found.x, found.y));
+        GroupMemoryBarrierWithGroupSync();
+        if (lane == 0) {
+            uint next = 127 - (best & 127);
+            uint tri = corners[next];
+            chosen = next;
+            sorted[n] = tri;
+            for (uint k = 0; k < 3; ++k) {
+                uint vertex = vertices[corner(tri, k)] - 0x10000;
+                if (age(vertex) >= REUSE) {
+                    runs += 1;
+                    vertex = (vertex & 0xffff0000) | runs;
+                }
+                vertices[corner(tri, k)] = vertex;
+            }
+            best = 0;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        waits = and(waits, ids != chosen);
+    }
+
+    if (lane * 4 < count) {
+        uint i = lane * 4;
+        uint4 t = uint4(sorted[i], sorted[i + 1], sorted[i + 2], sorted[i + 3]);
+        vk::RawBufferStore<uint3>(at, uint3(t.x | (t.y << 24), (t.y >> 8) | (t.z << 16), (t.z >> 16) | (t.w << 8)), 4);
     }
 }

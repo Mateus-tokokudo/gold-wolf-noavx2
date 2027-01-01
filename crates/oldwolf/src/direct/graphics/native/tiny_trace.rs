@@ -8,6 +8,7 @@ pub(super) const STORAGE: u32 = 1;
 pub(super) const TEXEL: u32 = 2;
 pub(super) const TEXTURE: u32 = 4;
 pub(super) const SAMPLER: u32 = 8;
+pub(super) const UAV: u32 = 16;
 const MARK_BYTES: u64 = 1 << 20;
 
 pub(super) fn instructions(mut code: &[u32]) -> impl Iterator<Item = &[u32]> {
@@ -27,13 +28,17 @@ fn inst(dst: &mut Vec<u32>, op: u32, args: &[u32]) {
     dst.extend_from_slice(args);
 }
 
-pub(super) fn traced(words: &[u32], slots: u32) -> Result<Vec<u32>> {
+pub(super) fn traced(words: &[u32], slots: u32, groups: u32) -> Result<Vec<u32>> {
     ensure!(
         words.len() >= 5 && words[0] == 0x07230203 && words[1] >= 0x10400,
         "unsupported module"
     );
     let mut sets = HashMap::new();
     let mut bindings = HashMap::new();
+    let mut vertex = None;
+    let mut position = None;
+    let mut float = None;
+    let mut vec4 = None;
     let mut glsl = None;
     let mut uint = None;
     let mut pointers = HashMap::new();
@@ -48,6 +53,10 @@ pub(super) fn traced(words: &[u32], slots: u32) -> Result<Vec<u32>> {
             (71, [id, 33, n]) => {
                 bindings.insert(*id, *n);
             }
+            (71, [id, 11, 42]) => vertex = Some(*id), // BuiltIn VertexIndex
+            (71, [id, 11, 0]) => position = Some(*id),
+            (22, [id, 32]) => float = Some(*id),
+            (23, [id, ty, 4]) if Some(*ty) == float => vec4 = Some(*id),
             (11, [id, name, ..]) if *name == u32::from_le_bytes(*b"GLSL") => glsl = Some(*id),
             (21, [id, 32, 0]) => uint = Some(*id),
             (32, [id, space, t]) => {
@@ -60,7 +69,7 @@ pub(super) fn traced(words: &[u32], slots: u32) -> Result<Vec<u32>> {
                 local.insert(*id);
             }
             (62, [id, ..]) if !local.contains(id) => bail!("external store via {id}"),
-            (63 | 64 | 67 | 70 | 99 | 120 | 227..=240 | 242 | 318 | 319, _) => {
+            (63 | 64 | 67 | 70 | 98 | 120 | 227..=240 | 242 | 318 | 319, _) => {
                 bail!("unsupported memory operation {}", w[0] as u16)
             }
             _ => {}
@@ -78,7 +87,7 @@ pub(super) fn traced(words: &[u32], slots: u32) -> Result<Vec<u32>> {
     let ptr = id();
     let log = id();
     let elem = storage_ptr.unwrap_or_else(&mut id);
-    let constants = [id(), id(), id(), id(), id()];
+    let constants = [id(), id(), id(), id(), id(), id()];
     let overflow = id();
     let mut annotations = Vec::new();
     inst(&mut annotations, 71, &[array, 6, 4]);
@@ -94,10 +103,55 @@ pub(super) fn traced(words: &[u32], slots: u32) -> Result<Vec<u32>> {
         inst(&mut decl, 32, &[elem, 12, uint]);
     }
     inst(&mut decl, 59, &[ptr, log, 12]);
-    for (i, k) in [0, 1, 2, 4, 8].into_iter().enumerate() {
+    for (i, k) in [0, 1, 2, 4, 8, 16].into_iter().enumerate() {
         inst(&mut decl, 43, &[uint, constants[i], k]);
     }
     inst(&mut decl, 43, &[uint, overflow, slots + 65536]);
+    // The descriptor log ends in an overflow sentinel. Follow it with
+    // five words per vertex (clip.xyzw bits and a presence flag). Repeated
+    // invocations of the same index OR the same bits into zeroed storage.
+    let mut export = Vec::new();
+    if let Some(index) = vertex {
+        let pos = position.context("missing Position")?;
+        let vec4 = vec4.context("missing float4")?;
+        let float = float.context("missing float")?;
+        let [limit, stride, base, v, bounded, offset, start, clip] = std::array::from_fn(|_| id());
+        inst(&mut decl, 43, &[uint, limit, groups * 128]); // one extra row for invalid indices
+        inst(&mut decl, 43, &[uint, stride, 5]);
+        inst(&mut decl, 43, &[uint, base, slots + 65537]);
+        inst(&mut export, 61, &[uint, v, index]);
+        inst(&mut export, 12, &[uint, bounded, glsl, 38, v, limit]);
+        inst(&mut export, 132, &[uint, offset, bounded, stride]);
+        inst(&mut export, 128, &[uint, start, offset, base]);
+        inst(&mut export, 61, &[vec4, clip, pos]);
+        let mut at = start;
+        for k in 0..5 {
+            let bits = if k < 4 {
+                let (component, bits) = (id(), id());
+                inst(&mut export, 81, &[float, component, clip, k]);
+                inst(&mut export, 124, &[uint, bits, component]);
+                bits
+            } else {
+                constants[1]
+            };
+            let dst = id();
+            inst(&mut export, 65, &[elem, dst, log, constants[0], at]);
+            inst(
+                &mut export,
+                241,
+                &[uint, id(), dst, constants[1], constants[0], bits],
+            );
+            if k < 4 {
+                let add = id();
+                inst(&mut export, 128, &[uint, add, at, constants[1]]);
+                at = add;
+            }
+        }
+        ensure!(
+            all.iter().filter(|w| w[0] as u16 == 253).count() == 1,
+            "multiple VS exits"
+        );
+    }
     let mut out = words[..5].to_vec();
     let mut marked = 0;
     let mut usage = std::collections::HashSet::new();
@@ -134,6 +188,7 @@ pub(super) fn traced(words: &[u32], slots: u32) -> Result<Vec<u32>> {
                 (0, 4) => 2,
                 (0, 1) => 3,
                 (0, 3) => 4,
+                (0, 2) => 5,
                 (0, 6) => {
                     usage.insert(w[2]);
                     0
@@ -156,6 +211,14 @@ pub(super) fn traced(words: &[u32], slots: u32) -> Result<Vec<u32>> {
                 marked += 1;
             }
         }
+        // The probe only learns descriptors. Never let the second pair
+        // write the live UAV twice. The real PS and replay still write it.
+        if op == 99 {
+            continue;
+        }
+        if op == 253 {
+            out.append(&mut export);
+        }
         if op == 241 {
             ensure!(usage.contains(&w[3]), "atomic outside usage buffer");
         }
@@ -171,6 +234,7 @@ pub(super) fn traced(words: &[u32], slots: u32) -> Result<Vec<u32>> {
 
 pub(super) struct Trace {
     pub(super) views: u32,
+    pub(super) groups: u32,
     gpu: Arc<Gpu>,
     storage: Buffer,
     host: Buffer,
@@ -194,18 +258,28 @@ impl Drop for Trace {
 }
 
 impl Trace {
-    pub(super) fn new(draw: &NativeDraw, code: &Code, slots: u32) -> Result<Arc<Self>> {
+    pub(super) fn new(
+        draw: &NativeDraw,
+        code: &Code,
+        slots: u32,
+        groups: u32,
+    ) -> Result<Arc<Self>> {
         let gpu = &draw.program.gpu;
         let d = &gpu.device;
         let (layouts, _) = gpu
             .buffer_views
             .capture_sets(draw.layout)
             .context("missing native descriptor sets")?;
-        let vs = traced(&code.driver_vs, slots)?;
-        let ps = traced(&code.driver_ps, slots)?;
-        let bytes = (u64::from(slots) + 65536 + 1) * 4;
+        let vs = traced(&code.driver_vs, slots, groups)?;
+        let ps = traced(&code.driver_ps, slots, groups)?;
+        let bytes = (u64::from(slots) + 65537) * 4 + (u64::from(groups) * 128 + 1) * 20;
+        ensure!(
+            bytes <= gpu.properties.limits.max_storage_buffer_range as u64,
+            "probe too large"
+        );
         let mut this = Self {
             views: slots,
+            groups,
             gpu: gpu.clone(),
             storage: Buffer::new(gpu, MARK_BYTES + bytes, Placement::Local)?,
             host: Buffer::new(gpu, bytes, Placement::Mapped)?,
@@ -335,8 +409,15 @@ impl Trace {
         }
     }
 
+    pub(super) fn positions(&self, groups: u32) -> Result<&[u8]> {
+        let tail = &readback(&self.host)?[(self.views as usize + 65537) * 4..];
+        ensure!(word(&tail[tail.len() - 4..]) == 0, "vertex index overflow");
+        tail.get(..groups as usize * 128 * 20)
+            .context("missing positions")
+    }
+
     pub(super) fn slots(&self) -> Result<Vec<(u32, u32)>> {
-        let bytes = readback(&self.host)?;
+        let bytes = &readback(&self.host)?[..(self.views as usize + 65537) * 4];
         ensure!(
             word(&bytes[bytes.len() - 4..]) == 0,
             "probe descriptor out of range"
@@ -350,7 +431,7 @@ impl Trace {
             })
             .collect();
         ensure!(
-            list.len() <= 512 && list.iter().all(|(_, mask)| *mask < 16),
+            list.len() <= 512 && list.iter().all(|(_, mask)| *mask < 32),
             "invalid trace or more than 512 descriptors"
         );
         Ok(list)

@@ -2,7 +2,7 @@
 //! No fallback to fake inputs, previously transformed vertices or a stand-in PS.
 use super::{CapturedBufferKind, MeshInputCapture, bindless};
 use crate::{
-    direct::mesh::replay,
+    direct::graphics::native::tiny_capture::PAIRS,
     gpu::Gpu,
     image::Image,
     memory::{Buffer, Placement},
@@ -16,6 +16,7 @@ const H: u32 = 720;
 const PIXELS: usize = (W * H) as usize;
 const MARKS: usize = 1 << 20;
 const HEADER: usize = MARKS + 32;
+const COUNTERS: usize = 3 * 4;
 const COLOR: usize = PIXELS * 24;
 const DEPTH: usize = PIXELS * 4;
 const FRAME: usize = COLOR + DEPTH + PIXELS;
@@ -41,12 +42,54 @@ fn bytes(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
+fn visit(
+    commands: &[u8],
+    source: &[u8],
+    mut group: impl FnMut(usize, &[u8]) -> Result<()>,
+) -> Result<u64> {
+    ensure!(
+        !commands.is_empty()
+            && commands.len() % 20 == 0
+            && source.len() == commands.len() / 20 * 384,
+        "bad command or index file"
+    );
+    let mut triangles = 0;
+    for (g, c) in words(commands)?.chunks_exact(5).enumerate() {
+        let (n, first) = (c[0] as usize, c[2] as usize);
+        ensure!(
+            n <= 384
+                && n % 3 == 0
+                && first % 384 == 0
+                && c[1] == 1
+                && c[3] == 128 * g as u32
+                && c[4] == 0,
+            "unsupported expand command {g}"
+        );
+        let corners = source.get(first..first + n).context("index range")?;
+        ensure!(
+            corners.iter().all(|&i| i < 128),
+            "invalid vertex in group {g}"
+        );
+        group(g, corners)?;
+        triangles += n as u64 / 3;
+    }
+    ensure!(
+        triangles >= 1024,
+        "need a heavy draw, got {triangles} triangles"
+    );
+    Ok(triangles)
+}
+
+#[path = "tiny_count.rs"]
+mod count;
+
 struct Draw {
     capture: MeshInputCapture,
     state: Vec<u32>,
     vs: Vec<u32>,
     ps: Vec<u32>,
     cs: Vec<u32>,
+    counted: Vec<u32>,
     initial: Vec<u8>,
     work: Vec<u8>,
     indices: usize,
@@ -56,12 +99,35 @@ struct Draw {
 
 impl Draw {
     fn load(dir: &Path) -> Result<Self> {
-        let capture = MeshInputCapture::decode(&read(dir, "0a2ea81ca59d6510.owmc")?)?;
+        let manifest = fs::read_to_string(dir.join("manifest.txt"))?;
+        // Fail before opening Vulkan if any part of the recorded job changed.
+        for line in manifest.lines() {
+            if let Some((file, rest)) = line.split_once(" bytes=") {
+                let (len, digest) = rest.split_once(" blake3=").context("invalid manifest")?;
+                let data = read(dir, file)?;
+                ensure!(
+                    data.len() == len.parse::<usize>()?
+                        && blake3::hash(&data).to_hex().as_str() == digest,
+                    "corrupt input {file}"
+                );
+            }
+        }
+        let name = manifest
+            .lines()
+            .find_map(|l| l.strip_prefix("program="))
+            .context("missing program")?;
+        let pair = PAIRS
+            .iter()
+            .find(|p| p.name() == name)
+            .context("unknown shader pair")?;
+        println!("{} {name}", dir.display());
+        let hash = format!("{:016x}", pair.vs);
+        let capture = MeshInputCapture::decode(&read(dir, &format!("{hash}.owmc"))?)?;
         ensure!(
-            capture.shader_hash == "0a2ea81ca59d6510"
+            capture.shader_hash == hash
                 && (1..=65535).contains(&capture.groups)
                 && !capture.buffers.is_empty(),
-            "need a real indexed 0a2ea81c draw"
+            "indexed draw does not match manifest"
         );
         let state = words(&read(dir, "state.bin")?)?;
         ensure!(
@@ -83,60 +149,48 @@ impl Draw {
             commands.len() == capture.groups as usize * 20 && source.len() % 384 == 0,
             "bad draw slots"
         );
-        let mut triangles = 0;
-        for (g, c) in words(&commands)?.chunks_exact(5).enumerate() {
-            let (n, first) = (c[0] as usize, c[2] as usize);
-            ensure!(
-                n <= 384
-                    && n % 3 == 0
-                    && first % 384 == 0
-                    && c[1] == 1
-                    && c[3] == 128 * g as u32
-                    && c[4] == 0,
-                "unsupported expand command {g}"
-            );
-            let corners = source.get(first..first + n).context("index range")?;
-            ensure!(
-                corners.iter().all(|&i| i < 128),
-                "invalid vertex in group {g}"
-            );
-            triangles += n as u64 / 3;
-        }
-        ensure!(
-            triangles >= 1024,
-            "need a heavy draw, got {triangles} triangles"
-        );
+        let triangles = visit(&commands, &source, |_, _| Ok(()))?;
         let indices = HEADER + commands.len();
         let filtered = indices + source.len();
         let output = filtered + commands.len();
-        let size = output + 384 * capture.groups as usize;
+        let counters = output + 384 * capture.groups as usize;
+        let size = counters + COUNTERS;
         ensure!(size <= 128 << 20, "workspace exceeds 128 MiB");
         let mut work = vec![0; size];
         let offsets = [HEADER, indices, filtered, output].map(|x| (x / 4) as u32);
         work[MARKS..MARKS + 16].copy_from_slice(&bytes(&offsets));
         work[MARKS + 16..MARKS + 28].copy_from_slice(&bytes(&state[..3]));
+        work[MARKS + 28..HEADER].copy_from_slice(&((counters / 4) as u32).to_le_bytes());
         work[HEADER..indices].copy_from_slice(&commands);
         work[indices..filtered].copy_from_slice(&source);
-        let vs = words(&read(dir, "vs.spv")?)?;
-        let ps = words(&read(dir, "19acd330dacc8f32.spv")?)?;
+        // Use the installed modules, including the selected variant, bounds
+        // and every residency OR. No second translation or bounds pass.
+        let vs = words(&read(dir, "driver-vs.spv")?)?;
+        let ps = words(&read(dir, "driver-ps.spv")?)?;
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/direct/mesh/tiny_slice.py");
-        let out = std::process::Command::new("py")
-            .arg("-3")
-            .arg(script)
-            .arg(dir.join("vs.spv"))
-            .output()?;
-        ensure!(
-            out.status.success(),
-            "position slice: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let cs = words(&out.stdout)?;
+        let slice = |count: bool| -> Result<Vec<u32>> {
+            let mut cmd = std::process::Command::new("py");
+            cmd.arg("-3").arg(&script).arg(dir.join("driver-vs.spv"));
+            if count {
+                cmd.arg("--count");
+            }
+            let out = cmd.output()?;
+            ensure!(
+                out.status.success(),
+                "position slice: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            words(&out.stdout)
+        };
+        let cs = slice(false)?;
+        let counted = slice(true)?;
         Ok(Self {
             capture,
             state,
             vs,
             ps,
             cs,
+            counted,
             initial,
             work,
             indices,
@@ -259,7 +313,9 @@ impl Plane {
         regions: Vec<vk::BufferImageCopy>,
     ) -> Result<Self> {
         let range = image.range(image.aspect);
-        let kind = if array {
+        let kind = if image.kind == vk::ImageType::TYPE_1D {
+            vk::ImageViewType::TYPE_1D
+        } else if array {
             vk::ImageViewType::TYPE_2D_ARRAY
         } else {
             vk::ImageViewType::TYPE_2D
@@ -359,6 +415,13 @@ fn targets(q: &Queue) -> Result<Vec<Plane>> {
     Ok(result)
 }
 
+struct StoragePlane {
+    slot: u32,
+    plane: Plane,
+    before: Buffer,
+    expected: Vec<u8>,
+}
+
 struct Bindings {
     gpu: Arc<Gpu>,
     pool: vk::DescriptorPool,
@@ -369,6 +432,7 @@ struct Bindings {
     buffers: Vec<Buffer>,
     views: Vec<vk::BufferView>,
     textures: Vec<Plane>,
+    storage: Vec<StoragePlane>,
     samplers: Vec<vk::Sampler>,
 }
 
@@ -443,6 +507,7 @@ impl Bindings {
             buffers: Vec::new(),
             views: Vec::new(),
             textures: Vec::new(),
+            storage: Vec::new(),
             samplers: Vec::new(),
         };
         let write = |set, binding, slot, ty| {
@@ -524,7 +589,8 @@ impl Bindings {
             "bad texture table"
         );
         for row in textures.chunks_exact(7) {
-            let [slot, dxgi, width, height, levels, layers, array]: [u32; 7] = row.try_into()?;
+            let [slot, dxgi, width, height, levels, layers, kind]: [u32; 7] = row.try_into()?;
+            let writable = kind == 4;
             ensure!(
                 slot < slots
                     && width > 0
@@ -532,7 +598,9 @@ impl Bindings {
                     && levels > 0
                     && levels <= 16
                     && layers > 0
-                    && (array == 1 || (array == 0 && layers == 1)),
+                    && (kind == 1 || (matches!(kind, 0 | 2 | 4) && layers == 1))
+                    && (kind != 2 || height == 1)
+                    && (!writable || levels == 1),
                 "bad texture shape"
             );
             let extent = vk::Extent3D {
@@ -540,7 +608,20 @@ impl Bindings {
                 height,
                 depth: 1,
             };
-            let img = Image::new(gpu, dxgi, vk::ImageType::TYPE_2D, extent, levels, layers, 0)?;
+            let ty = if kind == 2 {
+                vk::ImageType::TYPE_1D
+            } else {
+                vk::ImageType::TYPE_2D
+            };
+            let img = Image::new(
+                gpu,
+                dxgi,
+                ty,
+                extent,
+                levels,
+                layers,
+                if writable { 4 } else { 0 },
+            )?;
             let mut regions = Vec::new();
             let (block, unit) = match dxgi {
                 70..=72 | 79..=81 => (4, 8),
@@ -568,18 +649,31 @@ impl Bindings {
             let raw = read(dir, &format!("image-{slot}.bin"))?;
             ensure!(raw.len() == at, "texture {slot} needs {at} bytes");
             let staging = mapped(gpu, &raw)?;
-            let plane = Plane::new(q, img, array != 0, regions)?;
+            let plane = Plane::new(q, img, kind == 1, regions)?;
             q.run(|_, cmd| plane.restore(cmd, &staging))?;
             let image = [vk::DescriptorImageInfo::default()
                 .image_view(plane.view)
                 .image_layout(GENERAL)];
-            unsafe {
-                d.update_descriptor_sets(
-                    &[write(set, 1, slot, T::SAMPLED_IMAGE).image_info(&image)],
-                    &[],
-                )
+            let (binding, ty) = if writable {
+                (2, T::STORAGE_IMAGE)
+            } else {
+                (1, T::SAMPLED_IMAGE)
             };
-            result.textures.push(plane);
+            unsafe {
+                d.update_descriptor_sets(&[write(set, binding, slot, ty).image_info(&image)], &[])
+            };
+            if writable {
+                let expected = read(dir, &format!("after-image-{slot}.bin"))?;
+                ensure!(expected.len() == at, "bad storage image {slot}");
+                result.storage.push(StoragePlane {
+                    slot,
+                    plane,
+                    before: staging,
+                    expected,
+                });
+            } else {
+                result.textures.push(plane);
+            }
         }
         let data = words(&read(dir, "samplers.bin")?)?;
         ensure!(
@@ -722,6 +816,7 @@ struct Trial<'a> {
     timestamps: vk::QueryPool,
     stats: vk::QueryPool,
     filter: vk::Pipeline,
+    counted: vk::Pipeline,
     graphics: vk::Pipeline,
 }
 
@@ -730,6 +825,7 @@ impl Drop for Trial<'_> {
         let d = &self.q.gpu.device;
         unsafe {
             d.destroy_pipeline(self.filter, None);
+            d.destroy_pipeline(self.counted, None);
             d.destroy_pipeline(self.graphics, None);
             d.destroy_query_pool(self.timestamps, None);
             d.destroy_query_pool(self.stats, None);
@@ -756,18 +852,34 @@ impl<'a> Trial<'a> {
             vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER,
         )?;
         let before = q.upload(&draw.initial)?;
-        let after = Buffer::new(gpu, (FRAME + MARKS) as u64, Placement::Mapped)?;
         let bindings = Bindings::new(q, dir, draw, &work)?;
+        let extra: usize = bindings.storage.iter().map(|s| s.expected.len()).sum();
+        let after = Buffer::new(gpu, (FRAME + MARKS + extra) as u64, Placement::Mapped)?;
         let targets = targets(q)?;
         let graphics = graphics(&bindings, draw, &targets)?;
-        let filter = replay::create_pipeline(
-            gpu,
-            bindings.plain,
-            vk::PipelineCache::null(),
-            &draw.cs,
-            c"main",
-            vk::PipelineCreateFlags::empty(),
-        )?;
+        // The sliced VS is already bounded. Use the graphics layout even
+        // when the position calculation needs only a subset of its sets.
+        let compute = |words: &[u32]| -> Result<vk::Pipeline> {
+            unsafe {
+                let module = d.create_shader_module(
+                    &vk::ShaderModuleCreateInfo::default().code(words),
+                    None,
+                )?;
+                let ci = vk::ComputePipelineCreateInfo::default()
+                    .layout(bindings.layout)
+                    .stage(
+                        vk::PipelineShaderStageCreateInfo::default()
+                            .stage(vk::ShaderStageFlags::COMPUTE)
+                            .module(module)
+                            .name(c"main"),
+                    );
+                let result = d.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None);
+                d.destroy_shader_module(module, None);
+                Ok(result.map_err(|(_, e)| e)?[0])
+            }
+        };
+        let filter = compute(&draw.cs)?;
+        let counted = compute(&draw.counted)?;
         let timestamps = unsafe {
             d.create_query_pool(
                 &vk::QueryPoolCreateInfo::default()
@@ -800,13 +912,14 @@ impl<'a> Trial<'a> {
             timestamps,
             stats,
             filter,
+            counted,
             graphics,
         })
     }
 
-    fn dispatch(&self, d: &ash::Device, cmd: vk::CommandBuffer) {
+    fn dispatch(&self, d: &ash::Device, cmd: vk::CommandBuffer, pipeline: vk::Pipeline) {
         unsafe {
-            d.cmd_bind_pipeline(cmd, COMPUTE, self.filter);
+            d.cmd_bind_pipeline(cmd, COMPUTE, pipeline);
             d.cmd_bind_descriptor_sets(
                 cmd,
                 COMPUTE,
@@ -820,7 +933,8 @@ impl<'a> Trial<'a> {
     }
 
     // Keep an independent copy for B. Poison C's output before every trial.
-    fn prepare(&self) -> Result<()> {
+    fn prepare(&self) -> Result<[u32; 3]> {
+        let counts = Buffer::new(&self.q.gpu, COUNTERS as u64, Placement::Mapped)?;
         self.q.run(|d, cmd| {
             unsafe {
                 d.cmd_push_constants(
@@ -831,7 +945,7 @@ impl<'a> Trial<'a> {
                     &bytes(&self.draw.capture.push),
                 )
             };
-            self.dispatch(d, cmd);
+            self.dispatch(d, cmd, self.counted);
             sync(
                 d,
                 cmd,
@@ -843,9 +957,21 @@ impl<'a> Trial<'a> {
             let region = vk::BufferCopy::default()
                 .src_offset(self.draw.filtered as u64)
                 .size((self.draw.work.len() - self.draw.filtered) as u64);
-            unsafe { d.cmd_copy_buffer(cmd, self.work.handle, self.saved.handle, &[region]) };
+            unsafe {
+                d.cmd_copy_buffer(cmd, self.work.handle, self.saved.handle, &[region]);
+                d.cmd_copy_buffer(
+                    cmd,
+                    self.work.handle,
+                    counts.handle,
+                    &[vk::BufferCopy::default()
+                        .src_offset((self.draw.work.len() - COUNTERS) as u64)
+                        .size(COUNTERS as u64)],
+                );
+            }
             Ok(())
-        })
+        })?;
+        let ptr = counts.coherent_address().context("counter readback")?;
+        Ok(unsafe { ptr.as_ptr().cast::<[u32; 3]>().read_unaligned() })
     }
 
     fn run(&self, mode: Mode, inspect: bool) -> Result<f64> {
@@ -878,6 +1004,9 @@ impl<'a> Trial<'a> {
         self.q.run(|d, cmd| {
             // Restore all eight planes before timing. Depth can require its own
             // graphics pipeline, so bind the captured draw only afterwards.
+            for s in &self.bindings.storage {
+                s.plane.restore(cmd, &s.before)?;
+            }
             for target in &self.targets {
                 target.restore(cmd, &self.before)?;
             }
@@ -905,13 +1034,13 @@ impl<'a> Trial<'a> {
                 d.cmd_push_constants(cmd, layout, ALL, 0, &push);
                 d.cmd_write_timestamp2(cmd, S::ALL_COMMANDS, self.timestamps, 0);
                 if mode == Mode::EachTime {
-                    self.dispatch(d, cmd);
+                    self.dispatch(d, cmd, self.filter);
                     sync(
                         d,
                         cmd,
                         S::COMPUTE_SHADER,
                         A::SHADER_WRITE,
-                        S::INDEX_INPUT | S::DRAW_INDIRECT | S::FRAGMENT_SHADER,
+                        S::INDEX_INPUT | S::DRAW_INDIRECT | S::VERTEX_SHADER | S::FRAGMENT_SHADER,
                         A::INDEX_READ | A::INDIRECT_COMMAND_READ | A::SHADER_READ | A::SHADER_WRITE,
                     );
                 }
@@ -937,6 +1066,18 @@ impl<'a> Trial<'a> {
                         S::COPY,
                         A::TRANSFER_READ,
                     );
+                    let mut offset = (FRAME + MARKS) as u64;
+                    for s in &self.bindings.storage {
+                        let region = s.plane.regions[0].buffer_offset(offset);
+                        d.cmd_copy_image_to_buffer(
+                            cmd,
+                            s.plane.image.image,
+                            GENERAL,
+                            self.after.handle,
+                            &[region],
+                        );
+                        offset += s.expected.len() as u64;
+                    }
                     for t in &self.targets {
                         d.cmd_copy_image_to_buffer(
                             cmd,
@@ -987,39 +1128,97 @@ impl<'a> Trial<'a> {
                 &mut counts,
                 vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
             )?;
-            let data = std::slice::from_raw_parts(ptr.as_ptr().cast::<u8>(), FRAME + MARKS);
+            let data =
+                std::slice::from_raw_parts(ptr.as_ptr().cast::<u8>(), self.after.size as usize);
             Ok((counts[0], data.to_vec()))
         }
     }
 }
 
-fn compare(a: &[u8], b: &[u8]) -> Result<()> {
-    ensure!(a.len() == b.len(), "different capture sizes");
-    for (plane, range) in [
-        ("colour", 0..COLOR),
-        ("depth", COLOR..COLOR + DEPTH),
-        ("stencil", COLOR + DEPTH..FRAME),
-        ("usage", FRAME..a.len()),
-    ] {
-        if let Some(i) = range.clone().find(|&i| a[i] != b[i]) {
-            anyhow::bail!(
-                "STOP {plane} byte {}: {:02x} != {:02x}",
-                i - range.start,
-                a[i],
-                b[i]
-            );
-        }
+fn different(a: &[u8], b: &[u8]) -> usize {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).filter(|(x, y)| x != y).count()
+}
+
+fn marks(a: &[u8], b: &[u8]) -> (u32, u32) {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).fold((0, 0), |(lost, added), (&x, &y)| {
+        (lost + (x & !y).count_ones(), added + (y & !x).count_ones())
+    })
+}
+
+fn compare(
+    label: &str,
+    a: &[u8],
+    b: &[u8],
+    storage: &[StoragePlane],
+    captured: bool,
+) -> Result<bool> {
+    let mut total = 0;
+    let mut plane = |name: &str, x: &[u8], y: &[u8]| {
+        let n = different(x, y);
+        println!("{label} {name} different_bytes={n}");
+        total += n;
+    };
+    ensure!(
+        b.len() >= FRAME + MARKS && a.len() == if captured { FRAME } else { b.len() },
+        "plane size mismatch"
+    );
+    for i in 0..6 {
+        let r = i * DEPTH..(i + 1) * DEPTH;
+        plane(&format!("colour{i}"), &a[r.clone()], &b[r]);
     }
-    Ok(())
+    plane("depth", &a[COLOR..COLOR + DEPTH], &b[COLOR..COLOR + DEPTH]);
+    plane(
+        "stencil",
+        &a[COLOR + DEPTH..FRAME],
+        &b[COLOR + DEPTH..FRAME],
+    );
+    if !captured {
+        let (x, y) = (&a[FRAME..FRAME + MARKS], &b[FRAME..FRAME + MARKS]);
+        plane("usage", x, y);
+        let (lost, added) = marks(x, y);
+        println!("{label} lost_marks={lost} added_marks={added}");
+    }
+    let mut at = FRAME + MARKS;
+    for s in storage {
+        let end = at + s.expected.len();
+        let expected = if captured {
+            &s.expected[..]
+        } else {
+            &a[at..end]
+        };
+        plane(&format!("storage[{}]", s.slot), expected, &b[at..end]);
+        at = end;
+    }
+    ensure!(at == b.len(), "unaccounted readback bytes");
+    Ok(total == 0)
+}
+
+fn summary(mut s: Vec<f64>) -> [f64; 3] {
+    assert_eq!(s.len(), 30);
+    s.sort_by(f64::total_cmp);
+    [s[0], (s[14] + s[15]) / 2., s[29]]
 }
 
 #[test]
-#[ignore = "requires one complete indexed 0a2ea81c G-buffer snapshot and the RX 580"]
+fn tiny_cpu_differences() {
+    assert_eq!(marks(&[0b1111, 128], &[0b1100, 129]), (2, 1));
+    assert_eq!(different(&[0b1111, 128], &[0b1100, 129]), 2);
+    assert_eq!(marks(&[255], &[0]), (8, 0));
+    assert_eq!(
+        summary((1..=30).rev().map(f64::from).collect()),
+        [1., 15.5, 30.]
+    );
+}
+
+#[test]
+#[ignore = "requires one complete indexed G-buffer snapshot and the RX 580"]
 fn tiny_triangles_real_draw() -> Result<()> {
     let path = std::env::var_os("OLDWOLF_TINY_DRAW")
         .context("set OLDWOLF_TINY_DRAW to the complete draw directory (tiny.md)")?;
     let dir = Path::new(&path);
-    let mut draw = Draw::load(dir)?;
+    let draw = Draw::load(dir)?;
     let gpu = crate::spirv::with_v2(true, Gpu::open)?;
     ensure!(
         gpu.index_uint8
@@ -1029,8 +1228,6 @@ fn tiny_triangles_real_draw() -> Result<()> {
             && draw.capture.groups <= gpu.properties.limits.max_draw_indirect_count,
         "need byte indices, timestamps, standard sample locations, 8 subpixel bits and multi-draw"
     );
-    gpu.buffer_views.bound(&mut draw.vs);
-    gpu.buffer_views.bound(&mut draw.ps);
     let pool = unsafe {
         gpu.device.create_command_pool(
             &vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family),
@@ -1039,7 +1236,15 @@ fn tiny_triangles_real_draw() -> Result<()> {
     }?;
     let q = Queue { gpu, pool };
     let test = Trial::new(&q, dir, &draw)?;
-    test.prepare()?;
+    let [outside, no_sample, culled] = test.prepare()?;
+    let left = draw
+        .triangles
+        .checked_sub(u64::from(outside) + u64::from(no_sample) + u64::from(culled))
+        .context("invalid reason counts")?;
+    println!(
+        "triangles in={} culled_face={culled} cull_mode={} outside={outside} no_sample={no_sample} left={left}",
+        draw.triangles, draw.state[0]
+    );
     let modes = [Mode::Original, Mode::Prepared, Mode::EachTime];
     let (base, reference) = test.inspect(modes[0])?;
     println!("Original triangles={} vs={}", base[0], base[1]);
@@ -1052,19 +1257,30 @@ fn tiny_triangles_real_draw() -> Result<()> {
             && draw.initial[COLOR..COLOR + DEPTH] != reference[COLOR..COLOR + DEPTH],
         "inconclusive draw: colour and depth must both change"
     );
-    if dir.join("after.bin").exists() {
-        compare(&read(dir, "after.bin")?, &reference[..FRAME])?;
-    }
-    let mut prepared = None;
+    let storage = &test.bindings.storage;
+    let mut equal = compare(
+        "capture/A",
+        &read(dir, "after.bin")?,
+        &reference,
+        storage,
+        true,
+    )?;
+    let set = reference[FRAME..FRAME + MARKS]
+        .iter()
+        .map(|x| x.count_ones())
+        .sum::<u32>();
+    println!("Original marks={set}");
     for mode in [Mode::Prepared, Mode::EachTime] {
         let (counts, data) = test.inspect(mode)?;
         println!("{mode:?} triangles={} vs={}", counts[0], counts[1]);
-        compare(&reference, &data)?;
-        ensure!(
-            counts[0] <= base[0] && *prepared.get_or_insert(counts[0]) == counts[0],
-            "inconsistent filter"
-        );
-        println!("{mode:?} colour/depth/stencil/usage identical");
+        equal &= compare(&format!("A/{mode:?}"), &reference, &data, storage, false)?;
+        if counts[0] != left {
+            println!(
+                "STOP: {mode:?} expected {left} triangles, got {}",
+                counts[0]
+            );
+            equal = false;
+        }
     }
     // Counter queries are never active in the timed runs. Rotate A/B/C.
     let mut samples: [Vec<f64>; 3] = Default::default();
@@ -1077,10 +1293,15 @@ fn tiny_triangles_real_draw() -> Result<()> {
             }
         }
     }
-    let [a, b, c] = samples.map(|mut s| {
-        s.sort_by(f64::total_cmp);
-        (s[14] + s[15]) / 2.
-    });
+    let stats = samples.map(summary);
+    for (mode, [min, median, max]) in modes.into_iter().zip(stats) {
+        println!("{mode:?} ms n=30 median={median:.6} min={min:.6} max={max:.6}");
+    }
+    ensure!(
+        equal,
+        "STOP: different bytes, usage marks or triangle counts. Timings are diagnostic only"
+    );
+    let [a, b, c] = stats.map(|s| s[1]);
     ensure!(a > 0. && b > 0. && c > 0., "invalid timestamps");
     let saved = a - b;
     let cost = c - b;

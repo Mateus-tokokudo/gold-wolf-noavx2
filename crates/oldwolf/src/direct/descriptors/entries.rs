@@ -265,6 +265,8 @@ impl Tables {
         let view = match named {
             Some(Slot::Constant { address, size }) if address != 0 && size != 0 => (address, size, constant_row_stride()),
             Some(Slot::Plain { address, size, stride }) => (address, size, stride),
+            // Most likely an image view, and [`Tables::sync_image`] sees to it.
+            _ if out.writes.short_images && tag == RECORD_TAG && hi >> KIND_SHIFT == 0 => return None,
             _ => {
                 if was.is_some() {
                     bindless.let_go(native);
@@ -305,6 +307,68 @@ impl Tables {
         crate::copy_backing::note_descriptor_probe(!changed);
         let kind = if constant { OBS_KIND_CONSTANT } else { OBS_KIND_BUFFER };
         Some(((kind, OBS_FLAG_PLAIN, g), changed))
+    }
+}
+
+impl Tables {
+    /// Brings a slot up to date that the title has given another image view
+    /// shaders only sample, with the page of the native set held for the next
+    /// one. `None` for all else, which goes the long way then.
+    ///
+    /// The title goes round its heap: of each table it makes the recorders
+    /// find all slots changed, and most name one of a few hundred views that
+    /// this recorder has met in this frame.
+    fn sync_image<'a>(
+        &'a self,
+        place: Place<'_>,
+        entry: &mut Entry,
+        native: &mut Option<HeldPage<'a>>,
+        speculative: bool,
+        frame: u64,
+        out: &mut Out,
+    ) -> Option<Meta> {
+        let words @ [tag, lo, hi] = place.words();
+        if tag != RECORD_TAG || hi >> KIND_SHIFT != 0 || place.heap.kind != 0 {
+            return None;
+        }
+        let key = u64::from(hi) << 32 | u64::from(lo);
+        if entry.known.is_some_and(|known| known.key() == key) {
+            return None;
+        }
+        let bindless = self.bindless.as_ref()?;
+        let g = place.global()?;
+        // Before the slot is written: what is mapped meanwhile is newer.
+        let epoch = crate::guest::mapping_epoch();
+        let (view, record) = out.met.find_image(&self.authored, key, frame)?;
+        // The next but one: a table has its textures side by side.
+        bindless.image_ahead(g + 2);
+        place.heap.ahead(place.index + 2);
+        if let Some(Slot::Image(was)) = &entry.slot
+            && !Arc::ptr_eq(was, &view)
+            && (view.mip_handle.is_some() || hold::on())
+        {
+            bindless.let_go(native);
+            hold::take_over(was, &view);
+        }
+        if !bindless.hold(native, g) || !bindless.write_image(&mut out.writes, native.as_mut()?, g, &view, record) {
+            bindless.let_go(native);
+            return None;
+        }
+        crate::copy_backing::note_descriptor_probe(false);
+        entry.known = Some(Known::new(key, epoch));
+        entry.observed = Some(ObservedRecord {
+            words,
+            epoch: Epoch::new(epoch),
+            frame: frame as u32,
+            speculative,
+            is_guest_buffer: false,
+            slot_kind: OBS_KIND_IMAGE,
+            slot_flags: 0,
+            global_slot: g,
+        });
+        let old = entry.slot.replace(Slot::Image(view));
+        out.let_go(old);
+        Some((OBS_KIND_IMAGE, 0, g))
     }
 }
 
@@ -367,6 +431,7 @@ const MET_BITS: u32 = 12;
 #[derive(Default)]
 pub(super) struct Met {
     views: Vec<MetView>,
+    images: Vec<MetImage>,
     known: u64,
 }
 
@@ -381,7 +446,47 @@ struct MetView {
     view: Weak<BufferDescriptor>,
 }
 
+/// An image view a recorder met in this frame, and its record in the native set.
+#[derive(Default)]
+struct MetImage {
+    /// No token has the words 0.
+    key: u64,
+    frame: u64,
+    /// Nobody if the token names something else, or a view that is written.
+    view: Weak<View>,
+    record: ([u32; 4], u32),
+}
+
+const IMAGE_BITS: u32 = 11;
+
 impl Met {
+    /// The image view that `key` names if shaders only sample it.
+    #[inline]
+    fn find_image(&mut self, authored: &Authored, key: u64, frame: u64) -> Option<(Arc<View>, ([u32; 4], u32))> {
+        if self.images.is_empty() {
+            self.images.resize_with(1 << IMAGE_BITS, MetImage::default);
+        }
+        let (lo, hi) = (key as u32, (key >> 32) as u32);
+        let met = &mut self.images[(lo.wrapping_mul(0x9e37_79b9) >> (32 - IMAGE_BITS)) as usize];
+        if met.key == key && met.frame == frame {
+            return met.view.upgrade().map(|view| (view, met.record));
+        }
+        let view = match authored.value_used(lo, hi, Some(frame)) {
+            Ok(Slot::Image(view)) if !view.writable && view.depth_storage.is_none() => view,
+            _ => {
+                *met = MetImage { key, frame, ..MetImage::default() };
+                return None;
+            }
+        };
+        if met.key != key || met.view.as_ptr() != Arc::as_ptr(&view) {
+            met.record = (view.descriptor_words(), view.d16_numeric_kind());
+            met.view = Arc::downgrade(&view);
+            met.key = key;
+        }
+        met.frame = frame;
+        Some((view, met.record))
+    }
+
     /// The view that `key` names with its address, size and stride if it is
     /// plain, or else what the token names.
     #[inline]
@@ -572,6 +677,13 @@ impl<'a> Cursor<'a> {
         let frame = crate::copy_backing::frame_number();
         let refresh_records = super::super::binding_validate::refresh_buffer_records();
         let fast_fresh = crate::live::on(crate::live::Id::SyncLaneFastFresh);
+        // Every other way writes the record into the slot as well.
+        out.writes.short_images = crate::live::at_once(crate::live::AT_ONCE_IMAGES)
+            && out.spans.on()
+            && !refresh_records
+            && crate::copy_backing::enabled()
+            && super::super::bindless::handle_stale_records()
+            && tables.bindless.as_ref().is_some_and(|bindless| bindless.takes_short_images());
         Self {
             tables,
             device,
@@ -640,7 +752,22 @@ impl<'a> Cursor<'a> {
             }
             return Some((meta, None));
         }
-        let (meta, changed) = if (self.out.lane, self.out.buffers) == (Lane::Off, Lane::Off) {
+        let short = if self.out.writes.short_images {
+            let short = self.tables.sync_image(place, entry, &mut self.native, speculative, self.frame, self.out);
+            if short.is_none()
+                && self.tables.light_at(place).is_some()
+                && let Some(bindless) = &self.tables.bindless
+            {
+                bindless.let_go(&mut self.native);
+                self.tables.unlight(place, entry);
+            }
+            short
+        } else {
+            None
+        };
+        let (meta, changed) = if let Some(meta) = short {
+            (meta, true)
+        } else if (self.out.lane, self.out.buffers) == (Lane::Off, Lane::Off) {
             self.tables.sync_entry(self.device, place, entry, speculative, None, self.out)
         } else {
             let lane = (&mut self.native, &mut self.counts);

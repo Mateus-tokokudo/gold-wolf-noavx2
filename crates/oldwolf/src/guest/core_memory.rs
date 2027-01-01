@@ -1654,13 +1654,51 @@ pub(crate) fn work_counter(gpu: &Gpu) -> u64 {
 }
 
 /// The last work value handed out on this device, if any submit signalled.
-fn last_work(gpu: &Gpu) -> Option<(ash::vk::Semaphore, u64)> {
+pub(crate) fn last_work(gpu: &Gpu) -> Option<(ash::vk::Semaphore, u64)> {
     let device = gpu.device.handle();
     WORK.lock()
         .unwrap_or_else(|p| p.into_inner())
         .iter()
         .find(|(d, _, v)| *d == device && *v > 0)
         .map(|&(_, s, v)| (s, v))
+}
+
+/// Latest core work timeline value handed out on `gpu` (`0` if none).
+pub(crate) fn last_work_value(gpu: &Gpu) -> u64 {
+    last_work(gpu).map_or(0, |(_, v)| v)
+}
+
+/// Waits until `gpu.queue`'s core work timeline reaches `target`.
+/// Returns `Ok(None)` immediately when `target` is already reached or no work
+/// timeline exists, avoiding kernel waits on CPU-bound frames.
+pub(crate) fn wait_work_value(
+    gpu: &Gpu,
+    target: u64,
+) -> std::result::Result<Option<std::time::Duration>, ash::vk::Result> {
+    let Some((semaphore, _)) = last_work(gpu) else {
+        return Ok(None);
+    };
+    if target == 0 {
+        return Ok(None);
+    }
+    // SAFETY: querying our own live timeline semaphore.
+    let done = unsafe { gpu.device.get_semaphore_counter_value(semaphore) }.unwrap_or(0);
+    if done >= target {
+        return Ok(None);
+    }
+    let started = std::time::Instant::now();
+    let sems = [semaphore];
+    let vals = [target];
+    let info = ash::vk::SemaphoreWaitInfo::default()
+        .semaphores(&sems)
+        .values(&vals);
+    // Only the rhythm of the frames hangs on it: whoever is that late goes on
+    // without, and a frame that never ends is left to those who wait for it.
+    // SAFETY: waiting on our own live timeline semaphore.
+    match unsafe { gpu.device.wait_semaphores(&info, 250_000_000) } {
+        Ok(()) | Err(ash::vk::Result::TIMEOUT) => Ok(Some(started.elapsed())),
+        Err(error) => Err(error),
+    }
 }
 
 /// Makes the page binds the title's map/unmap calls asked for since the last

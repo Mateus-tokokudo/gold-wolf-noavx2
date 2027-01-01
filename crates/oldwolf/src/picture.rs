@@ -20,7 +20,43 @@ pub(crate) fn emit(w:&mut Vec<u32>,op:u32,args:&[u32]) {
 
 fn fresh(bound:&mut u32)->u32 { let id=*bound; *bound+=1; id }
 
-pub fn cascade(w:&mut Vec<u32>) {
+/// Holds the search for a shadow cascade whose last one is `count - 1`.
+pub fn cascade(w:&mut Vec<u32>) { held(w,false) }
+
+/// As [`cascade`], and also the searches that ask `count - 1 <= at`. Breakable
+/// glass has two, one behind the other. Where the title says that it has no
+/// cascade, `count - 1` is the largest number there is, and each pixel looks on
+/// until its reads leave the buffer. The console's code is the same.
+pub fn ends(w:&mut Vec<u32>) { held(w,true) }
+
+/// Where the loops of a module are, by the numbers of its instructions.
+fn loops(all:&[&[u32]])->Vec<std::ops::Range<usize>> {
+    let mut at=HashMap::new();
+    let mut found=Vec::new();
+    let mut block=0;
+    for (i,a) in all.iter().enumerate() {
+        match a[0] as u16 {
+            248=>{block=a[1]; at.insert(block,i);}
+            246=>found.push((block,a[1])),
+            _=>{}
+        }
+    }
+    found.iter().filter_map(|(head,merge)|Some(*at.get(head)?..*at.get(merge)?)).collect()
+}
+
+/// Compares inside a loop with a `count - 1` that nothing holds: a search that
+/// does not end when the count is 0.
+#[cfg(test)]
+pub(crate) fn open_searches(w:&[u32])->usize {
+    let all:Vec<_>=instructions(w).collect();
+    let minus:HashSet<u32>=all.iter().filter(|a|a[0]==(4<<16|43) && a[3]==u32::MAX).map(|a|a[2]).collect();
+    let dec:HashSet<u32>=all.iter().filter(|a|a[0] as u16==128 && (minus.contains(&a[3]) || minus.contains(&a[4]))).map(|a|a[2]).collect();
+    let loops=loops(&all);
+    all.iter().enumerate().filter(|(i,a)|matches!(a[0] as u16,172|174|176|178)
+        && (dec.contains(&a[3]) || dec.contains(&a[4])) && loops.iter().any(|l|l.contains(i))).count()
+}
+
+fn held(w:&mut Vec<u32>,all_forms:bool) {
     let mut uint=0;
     let mut glsl=0;
     let mut cap=None;
@@ -38,6 +74,12 @@ pub fn cascade(w:&mut Vec<u32>) {
             128 if minus.contains(&a[3]) || minus.contains(&a[4])=>{dec.insert(a[2]);}
             172|176=>used.extend(a[3..5].iter().copied()),
             _=>{}
+        }
+    }
+    if all_forms {
+        let all:Vec<_>=instructions(w).collect();
+        for a in loops(&all).into_iter().flat_map(|l|&all[l]) {
+            if matches!(a[0] as u16,174|178) {used.extend(a[3..5].iter().copied())}
         }
     }
     dec.retain(|id|used.contains(id));
@@ -58,6 +100,51 @@ pub fn cascade(w:&mut Vec<u32>) {
     }
     out[3]=bound;
     *w=out;
+}
+
+/// A search in both forms: `at` goes on while `count - 1 > at`, or until
+/// `count - 1 <= at`. `cascade` holds the first form, `ends` both, and a
+/// `count - 1` that no loop asks for stays as it is.
+#[test]
+fn a_search_ends_in_both_forms() {
+    let module=|compare:u32,in_loop:bool| {
+        let mut w=vec![0x0723_0203,0x0001_0300,0,40,0];
+        emit(&mut w,17,&[1]);
+        emit(&mut w,11,&[1,u32::from_le_bytes(*b"GLSL"),u32::from_le_bytes(*b".std"),u32::from_le_bytes(*b".450"),0]);
+        emit(&mut w,21,&[2,32,0]);
+        emit(&mut w,43,&[2,3,u32::MAX]);
+        emit(&mut w,54,&[4,5,0,6]);
+        emit(&mut w,248,&[7]);
+        emit(&mut w,128,&[2,20,19,3]);
+        if !in_loop { emit(&mut w,compare,&[8,21,20,18]); }
+        emit(&mut w,249,&[9]);
+        emit(&mut w,248,&[9]);
+        emit(&mut w,246,&[11,10,0]);
+        emit(&mut w,249,&[12]);
+        emit(&mut w,248,&[12]);
+        if in_loop { emit(&mut w,compare,&[8,21,20,18]); }
+        emit(&mut w,250,&[21,10,11]);
+        emit(&mut w,248,&[10]);
+        emit(&mut w,249,&[9]);
+        emit(&mut w,248,&[11]);
+        emit(&mut w,253,&[]);
+        emit(&mut w,56,&[]);
+        w
+    };
+    let held=|w:&[u32]|instructions(w).filter(|a|a[0] as u16==12 && a[4]==38).count();
+    for (compare,first) in [(172,1),(176,1),(174,0),(178,0)] {
+        let w=module(compare,true);
+        assert_eq!(open_searches(&w),1);
+        let (mut one,mut both)=(w.clone(),w);
+        cascade(&mut one);
+        ends(&mut both);
+        assert_eq!((held(&one),open_searches(&one)),(first,1-first),"{compare}");
+        assert_eq!((held(&both),open_searches(&both)),(1,0),"{compare}");
+    }
+    let outside=module(178,false);
+    let mut same=outside.clone();
+    ends(&mut same);
+    assert_eq!(same,outside);
 }
 
 fn permutation(defs:&HashMap<u32,&[u32]>,x:u32)->Option<(u32,u32)>{

@@ -593,9 +593,9 @@ fn stencil_face(w: &[u32]) -> vk::StencilOpState {
 /// One stage's push words and static table reads.
 #[derive(Clone)]
 pub(in crate::direct) struct StageUse {
-    push: Vec<crate::spirv::lower::PushWord>,
-    base: u32,
-    table_uses: Vec<(u32, u32)>,
+    pub(in crate::direct) push: Vec<crate::spirv::lower::PushWord>,
+    pub(in crate::direct) base: u32,
+    pub(in crate::direct) table_uses: Vec<(u32, u32)>,
 }
 
 /// What `vkCreateGraphicsPipelines` needs, shared between runtime and offline
@@ -794,8 +794,9 @@ enum GfxStage {
 /// swap.
 pub(in crate::direct) struct VkGraphicsHandle {
     variants: Option<Box<GraphicsVariants>>,
-    /// With the second translation of the pixel program (`programs::short`).
-    short: Option<Box<VariantSlot>>,
+    /// With the second translation of the pixel program (`programs::short`), and
+    /// whether that one draws while `SHORT_PIXEL_PROGRAMS` is on, or off.
+    short: Option<(bool, Box<VariantSlot>)>,
     gpu: Arc<Gpu>,
     recipe: GraphicsRecipe,
     cache: Option<Arc<crate::pipeline_cache::SharedPipelineCache>>,
@@ -932,6 +933,8 @@ fn create_graphics_variant(
             .collect(),
         _ => r.moved.clone(),
     };
+    let mut marks_changed = false;
+    let mut tiled_light_changed = false;
     let mut ps_words = short
         .or(r.ps.as_deref().map(|p| (p, &[][..])))
         .map(|(p, roots)| {
@@ -956,9 +959,14 @@ fn create_graphics_variant(
                 }
                 if r.direct_marks
                     && (hoisted == Some(super::super::early_z::vertex_usage::HoistOutcome::Partial)
-                        || (r.gpu_shader_cleanup && hoisted.is_none()))
+                        || ((r.gpu_shader_cleanup || variant.marks) && hoisted.is_none()))
                 {
-                    super::super::early_z::direct_marks::apply_dedup(&mut w);
+                    if variant.marks {
+                        let (d, dd) = super::super::early_z::direct_marks::apply_dedup_expanded(&mut w);
+                        marks_changed = d + dd > 0;
+                    } else {
+                        super::super::early_z::direct_marks::apply_dedup(&mut w);
+                    }
                 }
             } else if r.vertex_usage {
                 // On failure neither stage changes. No forced early execution mode.
@@ -969,8 +977,20 @@ fn create_graphics_variant(
             } else if r.early_z {
                 super::super::early_z::apply_for_pipeline(&mut w, r.vk_key, r.early_z_kill);
             }
-            if r.direct_marks && !r.vertex_usage_v2 {
-                super::super::early_z::direct_marks::apply(&mut w);
+            if !r.vertex_usage_v2 {
+                if variant.marks
+                    && !r.vertex_usage
+                    && !r.colors.is_empty()
+                    && super::super::early_z::direct_marks::enabled()
+                {
+                    let (d, dd) = super::super::early_z::direct_marks::apply_dedup_expanded(&mut w);
+                    marks_changed = d + dd > 0;
+                } else if r.direct_marks {
+                    super::super::early_z::direct_marks::apply(&mut w);
+                }
+            }
+            if variant.tiled_light {
+                tiled_light_changed = super::super::tiled_light_opt::apply(&mut w).changed();
             }
             if r.console_early {
                 super::super::early_z::force(&mut w);
@@ -1003,10 +1023,11 @@ fn create_graphics_variant(
             gpu.buffer_views.bound(words);
         }
     }
-    if (variant.uniform && !variant.packed && saved == 0)
-        || (variant.packed && !variant.uniform && forwarded == 0)
-        || (variant.uniform && variant.packed && saved == 0 && forwarded == 0)
-    {
+    let any_change = marks_changed
+        || tiled_light_changed
+        || (variant.uniform && saved > 0)
+        || (variant.packed && forwarded > 0);
+    if variant.slot_index().is_some() && !any_change {
         return Err((vk::Result::ERROR_UNKNOWN, anyhow::anyhow!("no variant changes")));
     }
     if r.gpu_shader_cleanup {
@@ -1714,7 +1735,7 @@ impl NativeGraphics {
     pub(in crate::direct) fn build_variant(&self, variant: VariantFlags) {
         let vk = &self.vk;
         let Some(slot) = vk.variants.as_deref().and_then(|v| v.slot(variant)) else { return };
-        if vk.recipe.needs_noopt() || vk.recipe.tiny.is_some() || vk.recipe.is_quarantined().unwrap_or(true) {
+        if vk.recipe.needs_noopt() || vk.recipe.is_quarantined().unwrap_or(true) {
             return;
         }
         let cache = vk.cache.as_ref().map_or(vk::PipelineCache::null(), |c| c.compile_handle());
@@ -1731,7 +1752,7 @@ impl NativeGraphics {
     /// (`programs::short`). Whatever goes wrong, the first one keeps drawing.
     pub(in crate::direct) fn build_short(&self) {
         let vk = &self.vk;
-        let Some(slot) = &vk.short else { return };
+        let Some((_, slot)) = &vk.short else { return };
         let clock = std::time::Instant::now();
         let made = || -> Result<vk::Pipeline> {
             let first = vk.recipe.ps.as_ref().context("no pixel program")?;
@@ -2481,9 +2502,11 @@ fn short_code(name: &str) -> Option<Arc<[u8]>> {
     known.iter().find(|(h, _)| h.to_hex().starts_with(ps)).map(|(_, code)| Arc::clone(code))
 }
 
-/// Whether the pixel program in a pipeline's name has a second translation.
-fn has_short(name: &str) -> bool {
-    name.split_once("ps=").is_some_and(|(_, ps)| crate::programs::short(ps).is_some())
+/// If the pixel program in a pipeline's name has a second translation: whether
+/// that is the one of the switch on.
+fn second_draws_while(name: &str) -> Option<bool> {
+    let ps = name.split_once("ps=")?.1;
+    crate::programs::short(ps).map(|_| crate::programs::was(ps).is_none())
 }
 
 /// [`program`] by its hash; without its bytes only from memory.
@@ -2522,6 +2545,10 @@ fn shared_handle(
     known
         .entry(key)
         .or_insert_with(|| {
+            let can_marks = !recipe.colors.is_empty()
+                && !recipe.vertex_usage
+                && super::super::early_z::direct_marks::enabled()
+                && super::super::early_z::direct_marks::expand_candidate(name);
             Arc::new(VkGraphicsHandle {
                 gpu: device.gpu.clone(),
                 recipe,
@@ -2538,8 +2565,8 @@ fn shared_handle(
                 upgrade_queued: AtomicBool::new(false),
                 early_z_code: std::sync::atomic::AtomicU8::new(u8::MAX),
                 pipe_break: Default::default(),
-                variants: GraphicsVariants::for_name(name),
-                short: has_short(name).then(Box::default),
+                variants: GraphicsVariants::for_graphics(name, can_marks),
+                short: second_draws_while(name).map(|on| (on, Box::default())),
                 name: name.to_owned(),
             })
         })
@@ -3757,6 +3784,206 @@ impl NativeDraw {
         Ok((program, set, layout))
     }
 
+    /// Shaders of `program` write no memory, as nearly all of the title's do.
+    #[cfg(test)]
+    pub(in crate::direct) fn test_writes_nothing(program: &NativeGraphics) {
+        let nothing = super::super::bindless::BufferEffects {
+            raw: false, typed: false, image: false, physical_stores: 0, raw_title_address: false,
+        };
+        let recipe = &program.vk.recipe;
+        for stage in std::iter::once(&recipe.vs).chain(recipe.ps.as_ref()) {
+            let _ = stage.buffer_effects.set(nothing);
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::direct) fn test_bench_program_with_stages(
+        device: &Ref<Device>,
+        target: &Attachment,
+        depth: Option<&Attachment>,
+        variant: u32,
+        cull_mode: u32,
+        stages: Vec<StageUse>,
+        dynamic: Vec<bool>,
+        push_dwords: u32,
+        slots: Vec<u32>,
+        mesh: Option<crate::spirv::mesh::vertex::MeshMeta>,
+    ) -> Result<(Arc<NativeGraphics>, vk::DescriptorSet, vk::PipelineLayout)> {
+        let (set, layout) = {
+            let mut views = device.views.lock().unwrap_or_else(|e| e.into_inner());
+            views.ensure_test_bindless(device);
+            let b = views.bindless.as_ref().context("native set unavailable")?;
+            (b.set, b.layout)
+        };
+        let spv_words = |bytes: &[u8]| -> Vec<u32> {
+            bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect()
+        };
+        let rename_entry = |words: &mut Vec<u32>| {
+            let mut at = 5;
+            while at < words.len() {
+                let (n, op) = ((words[at] >> 16) as usize, words[at] & 0xffff);
+                if n == 0 {
+                    break;
+                }
+                if op == 15 && n >= 4 {
+                    let mut out = Vec::with_capacity(words.len());
+                    out.extend_from_slice(&words[..at]);
+                    let mut k = at + 3;
+                    while k < at + n {
+                        let w = words[k];
+                        k += 1;
+                        if (w & 0xff) == 0
+                            || (w & 0xff00) == 0
+                            || (w & 0xff0000) == 0
+                            || (w & 0xff000000) == 0
+                        {
+                            break;
+                        }
+                    }
+                    let iface = &words[k..at + n];
+                    let new_len = 3 + 2 + iface.len();
+                    out.push(((new_len as u32) << 16) | 15);
+                    out.push(words[at + 1]);
+                    out.push(words[at + 2]);
+                    out.push(u32::from_le_bytes(*b"main"));
+                    out.push(0);
+                    out.extend_from_slice(iface);
+                    out.extend_from_slice(&words[at + n..]);
+                    *words = out;
+                    return;
+                }
+                at += n;
+            }
+        };
+        let mut vs_words =
+            spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/oldwolf_present_probe.vs.spv")));
+        let mut ps_words =
+            spv_words(include_bytes!(concat!(env!("OUT_DIR"), "/oldwolf_present_probe.ps.spv")));
+        rename_entry(&mut vs_words);
+        rename_entry(&mut ps_words);
+        let mk_prep = |words: Vec<u32>, stage: u32| -> Arc<Prepared> {
+            let word_count = words.len();
+            Arc::new(Prepared {
+                buffer_effects: OnceLock::new(),
+                words,
+                word_count,
+                threads: [1, 1, 1],
+                cache_path: None,
+                push: Vec::new(),
+                push_dwords,
+                table_uses: Vec::new(),
+                dynamic_tables: false,
+                stage,
+                push_base: 0,
+                io_vars: Vec::new(),
+                attributes: Vec::new(),
+                colors: 1,
+                writes_depth: depth.is_some(),
+                samplers: Vec::new(),
+                mesh,
+                mesh_replay: None,
+            })
+        };
+        let vs = mk_prep(vs_words, 0);
+        let ps = mk_prep(ps_words, 1);
+        let mut blend = [0u32; 82];
+        for rt in 0..8 {
+            let at = 2 + rt * 10;
+            blend[at + 2..at + 8].copy_from_slice(&[2, 1, 1, 2, 1, 1]);
+            blend[at + 8] = 4;
+            blend[at + 9] = 15;
+        }
+        let mut full_key = [0x6Bu8; 32];
+        full_key[0..4].copy_from_slice(&variant.to_le_bytes());
+        let dsv_dxgi = if depth.is_some() { 20 } else { 0 };
+        let depth_state = if depth.is_some() {
+            [1, 1, 2, 0, 0xffff, 1, 1, 1, 8, 1, 1, 1, 8]
+        } else {
+            [0, 0, 8, 0, 0xffff, 1, 1, 1, 8, 1, 1, 1, 8]
+        };
+        let rec = super::precompile::RecordedGraphicsPso {
+            full_key,
+            mesh: mesh.is_some(),
+            rect: false,
+            samples: 1,
+            vs_hash: [0x41u8; 32],
+            ps_hash: Some([0x42u8; 32]),
+            colors: vec![28],
+            dsv: dsv_dxgi,
+            inputs: Vec::new(),
+            vs_in_sig: Vec::new(),
+            vs_out_sig: Vec::new(),
+            ps_in_sig: Vec::new(),
+            blend,
+            sample_mask: u32::MAX,
+            raster: [3, cull_mode, 0, 0, 0, 0, 1, 0, 0, 0, 0],
+            depth: depth_state,
+            depth_bounds: false,
+        };
+        let built = build_recipe_core(
+            &device.gpu,
+            layout,
+            &rec,
+            vs,
+            Some(ps),
+            eds_enabled(&device.gpu),
+        )?;
+        let name = format!(
+            "vs={:016x} ps={:016x}",
+            0x3000_0000_0000_0000u64 + u64::from(variant),
+            0x4000_0000_0000_0000u64 + u64::from(variant)
+        );
+        let vk = Arc::new(VkGraphicsHandle {
+            gpu: device.gpu.clone(),
+            recipe: built.recipe,
+            cache: None,
+            shared: None,
+            mesh_compute: OnceLock::new(),
+            active: AtomicU64::new(0),
+            stage: Mutex::new(GfxStage::Unbuilt),
+            stage_cv: Condvar::new(),
+            retired_local: Mutex::new(Vec::new()),
+            counted: AtomicBool::new(false),
+            queued: AtomicBool::new(false),
+            demanded: AtomicBool::new(false),
+            upgrade_queued: AtomicBool::new(false),
+            early_z_code: std::sync::atomic::AtomicU8::new(u8::MAX),
+            pipe_break: Default::default(),
+            variants: None,
+            short: None,
+            name: name.clone(),
+        });
+        let program = Arc::new(NativeGraphics {
+            gpu: device.gpu.clone(),
+            mesh,
+            mesh_replay: None,
+            vk,
+            dyn_state: built.dyn_state,
+            stages,
+            title_memory: false,
+            dynamic,
+            push_dwords,
+            colors: vec![target.format],
+            depth: depth.map_or(vk::Format::UNDEFINED, |d| d.format),
+            slots,
+            instance_slots: 0,
+            depth_bounds: false,
+            stencil: false,
+            rect: false,
+            skip: super::super::skip::SkipCache::new(&name),
+            name,
+            resolve_logged: std::sync::atomic::AtomicU32::new(2),
+            fits: Fits { of: Some(Box::new(rec)), made: Mutex::default() },
+        });
+        let _ = program.build_initial(true, true);
+        assert!(program.current_pipeline().is_some(), "bench graphics PSO build failed");
+        Ok((program, set, layout))
+    }
+
     #[cfg(test)]
     pub(in crate::direct) fn test_bench_draw(
         device: &Ref<Device>,
@@ -4083,8 +4310,53 @@ impl NativeDraw {
         self._root_buffers.visit_uses(self.has_root_uav(), visit);
     }
 
+    /// Sound sync-tracking enumeration for roots and non-guest indirect/mesh inputs.
+    pub(in crate::direct) fn visit_sync_uses(&self, mut visit: impl FnMut(Option<std::ops::Range<u64>>, bool)) {
+        self._root_buffers.visit_sync_uses(self.effects().buffers, &mut visit);
+        let check_indirect = |batch: &super::super::indirect::Batch, visit: &mut dyn FnMut(Option<std::ops::Range<u64>>, bool)| {
+            if batch.arguments.guest_address().is_none() {
+                visit(None, false);
+            }
+            if let Some((counter, _)) = &batch.count
+                && counter.guest_address().is_none()
+            {
+                visit(None, false);
+            }
+        };
+        if let Some(batch) = &self.indirect {
+            check_indirect(batch, &mut visit);
+        }
+        let check_launch = |launch: &super::super::mesh::MeshLaunch, visit: &mut dyn FnMut(Option<std::ops::Range<u64>>, bool)| {
+            match launch {
+                super::super::mesh::MeshLaunch::Direct { .. } => {}
+                super::super::mesh::MeshLaunch::Indirect { arguments, .. } => {
+                    if arguments.guest_address().is_none() {
+                        visit(None, false);
+                    }
+                }
+                super::super::mesh::MeshLaunch::Batched { batch, .. } => check_indirect(batch, visit),
+            }
+        };
+        if let Some(mesh) = &self.mesh {
+            if mesh.topology.guest_address().is_none()
+                || mesh.list.as_ref().is_some_and(|l| l.descriptor.guest_address().is_none())
+            {
+                visit(None, false);
+            }
+            check_launch(&mesh.launch, &mut visit);
+        }
+        if let Some(replay) = &self.replay {
+            check_launch(&replay.launch, &mut visit);
+        }
+    }
+
     pub(in crate::direct) fn static_sync_handles(&self) -> &[u64] {
         &self.reads
+    }
+
+    #[cfg(test)]
+    pub(in crate::direct) fn test_push(&self) -> &[u32] {
+        &self.push
     }
 
     /// What it is made of but for what its descriptors name, for
@@ -4534,6 +4806,10 @@ impl NativeDraw {
             shader_stages |= Stage::COMPUTE_SHADER;
         }
         let timed_images = measure(Timed::RecordImages);
+        #[cfg(test)]
+        let _t_img = crate::direct::core2::record::bench_split::enter(
+            crate::direct::core2::record::bench_split::Part::PassPrepImages,
+        );
         let prep_res = unsafe {
             images.prepare(
                 device,
@@ -4550,6 +4826,8 @@ impl NativeDraw {
                 batch_shared,
             )
         };
+        #[cfg(test)]
+        drop(_t_img);
         drop(timed_images);
         if prep_res.is_ok() && super::super::table_image_trace::desc_race_enabled() {
             let shader = draws
@@ -4737,6 +5015,10 @@ impl NativeDraw {
                     PASS_SCRATCH.with(|s| s.borrow_mut().barriers = barriers);
                 }
                 let _timed_emit = measure(Timed::RecordDrawEmit);
+                #[cfg(test)]
+                let _t_emit = crate::direct::core2::record::bench_split::enter(
+                    crate::direct::core2::record::bench_split::Part::VkEmit,
+                );
                 if let Some(wp) = world_profile.as_deref_mut() {
                     wp.enter_scope(d, cmd);
                 }
@@ -5068,9 +5350,15 @@ impl NativeDraw {
                 .map(|draw| draw.mesh.as_ref().map(|m| (m, draw.program.name.as_str())))
                 .collect();
             let timed_mesh = measure(Timed::RecordMesh);
+            #[cfg(test)]
+            let _t_mesh_prep = crate::direct::core2::record::bench_split::enter(
+                crate::direct::core2::record::bench_split::Part::PassMeshPrep,
+            );
             let mut prep = super::super::mesh::prepare_pass(
                 device, &mesh_refs, &mut staged, frame, &mut recording.copies, draw_indices,
             )?;
+            #[cfg(test)]
+            drop(_t_mesh_prep);
             let scratch_handle = prep.scratch.handle;
             let gather = crate::live::on(crate::live::Id::ReplayBatch);
             let mut replay_items = Vec::with_capacity(draws.len());
@@ -5348,6 +5636,10 @@ impl NativeDraw {
                     }
                     unsafe {
                         let _timed_emit = measure(Timed::RecordDrawEmit);
+                #[cfg(test)]
+                let _t_emit = crate::direct::core2::record::bench_split::enter(
+                    crate::direct::core2::record::bench_split::Part::VkEmit,
+                );
                         let chunk_uniform_shader = world_profile.is_none()
                             || range.len() <= 1
                             || draws[range.clone()]
@@ -5541,10 +5833,10 @@ impl NativeDraw {
                         if let Some(cs) = chunk_stats.as_mut() {
                             cs.end_raster(d, cmd);
                         }
-                    }
-                    if CAPTURE && let Some(pending) = pending {
-                        pending.after(d, cmd, draws[range.start]);
-                        prep.keeps.push(super::super::mesh::Keep::tiny(pending));
+                        if CAPTURE && let Some(pending) = pending {
+                            pending.after(d, cmd, bound);
+                            prep.keeps.push(super::super::mesh::Keep::tiny(pending));
+                        }
                     }
                     if let Some(cs) = chunk_stats {
                         prep.keeps.push(super::super::mesh::Keep::stats(cs.finish()));
@@ -5574,6 +5866,30 @@ impl NativeDraw {
         Ok((images, mesh_keeps))
     }
 
+    #[inline]
+    fn select_draw_pipeline(&self, pipeline: vk::Pipeline) -> vk::Pipeline {
+        let p = &self.program;
+        let pipeline = match &p.vk.variants {
+            Some(variants) => {
+                let flags = variants.active();
+                match variants.slot(flags) {
+                    Some(slot) => slot.select(pipeline, || {
+                        self.device.compute_compiler.queue_uniform(p.word_count(), CompileTarget::VariantGraphics(Arc::clone(p), flags));
+                    }),
+                    None => pipeline,
+                }
+            }
+            None => pipeline,
+        };
+        let pipeline = match &p.vk.short {
+            Some((drawn_while, slot)) if crate::live::on(crate::live::Id::ShortPixelPrograms) == *drawn_while => slot.select(pipeline, || {
+                self.device.compute_compiler.queue_uniform(p.word_count(), CompileTarget::ShortGraphics(Arc::clone(p)));
+            }),
+            _ => pipeline,
+        };
+        pipeline
+    }
+
     #[allow(clippy::too_many_arguments)]
     unsafe fn emit(
         &self,
@@ -5599,24 +5915,7 @@ impl NativeDraw {
             }
             return;
         };
-        let pipeline = match &p.vk.variants {
-            Some(variants) => {
-                let flags = variants.active();
-                match variants.slot(flags) {
-                    Some(slot) => slot.select(pipeline, || {
-                        self.device.compute_compiler.queue_uniform(p.word_count(), CompileTarget::VariantGraphics(Arc::clone(p), flags));
-                    }),
-                    None => pipeline,
-                }
-            }
-            None => pipeline,
-        };
-        let pipeline = match &p.vk.short {
-            Some(slot) if crate::live::on(crate::live::Id::ShortPixelPrograms) => slot.select(pipeline, || {
-                self.device.compute_compiler.queue_uniform(p.word_count(), CompileTarget::ShortGraphics(Arc::clone(p)));
-            }),
-            _ => pipeline,
-        };
+        let pipeline = self.select_draw_pipeline(pipeline);
         if let Some(pass) = world && !indirect.is_some_and(|(_, _, max)| max == 0) {
             pass.emitted(p.vk.recipe.world_key, self.is_mesh_draw());
         }

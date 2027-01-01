@@ -4,8 +4,8 @@
 //! is open its keys do not reach the title.
 //!
 //! Pages: QUALITY (how far things are drawn, how many people and cars; every
-//! row starts at what the console does, and three presets set them all),
-//! STATUS (what holds the frame back, in one sentence), DEVELOPER (every live
+//! row starts at what the console does, and three presets set them all), LOOK
+//! (the ready looks of `look.rs` and the player's own values on top), STATUS (what holds the frame back, in one sentence), DEVELOPER (every live
 //! switch, skip groups, presets; F2 runs the built-in A/B on the selected
 //! switch, F5 logs a mark). After a change the frame time before and after it
 //! is shown.
@@ -84,13 +84,14 @@ static PRESETS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Page {
     Quality,
+    Look,
     Status,
     Developer,
 }
 
-const PAGES: [Page; 3] = [Page::Quality, Page::Status, Page::Developer];
-const PAGE_NAMES: [Words; 3] =
-    [w("KALİTE", "QUALITY"), w("DURUM", "STATUS"), w("GELİŞTİRİCİ", "DEVELOPER")];
+const PAGES: [Page; 4] = [Page::Quality, Page::Look, Page::Status, Page::Developer];
+const PAGE_NAMES: [Words; 4] =
+    [w("KALİTE", "QUALITY"), w("GÖRÜNÜM", "LOOK"), w("DURUM", "STATUS"), w("GELİŞTİRİCİ", "DEVELOPER")];
 
 // ---- Languages ----
 
@@ -212,9 +213,10 @@ const CUSTOM: Words = w("Özel", "Custom");
 /// Rows of QUALITY: the preset, the values, the language.
 const QUALITY_ROWS: usize = LOOKS.len() + 2;
 
-/// Whether `id` is a value of the QUALITY page: what a player picks.
+/// Whether `id` is a value of the QUALITY or the LOOK page: what a player picks.
 pub(crate) fn on_quality_page(id: Id) -> bool {
-    id == Id::MenuLanguage || LOOKS.iter().any(|l| l.id == id)
+    id == Id::MenuLanguage || LOOKS.iter().any(|l| l.id == id) || OWN_ROWS.iter().any(|r| r.0 == id)
+        || matches!(id, Id::LookStyle | Id::LookStylePower)
 }
 
 impl Look {
@@ -329,6 +331,74 @@ fn frame_gen_note() -> Option<Words> {
 
 const NO_ROOM: Words =
     w("Bu açılışta yeri yok (VICTORY_RENDER_ROOM=1 ile açılır).", "No room for it in this run (start with VICTORY_RENDER_ROOM=1).");
+
+// ---- The LOOK page ----
+
+/// By `LOOK_STYLE`.
+const STYLES: [(Words, Words); 6] = [
+    (w("Konsol", "Console"), w("Oyunun kendi görüntüsü, hiç dokunulmadan.", "The game's own picture, not touched.")),
+    (w("Cinema", "Cinema"), w("Film gibi: derin gölgeler, soğuk karanlıklar, sıcak ışıklar.", "Like a film: deep shadows, cold darks, warm lights.")),
+    (w("Vivid", "Vivid"), w("Canlı ve parlak: gökyüzü, deniz ve palmiyeler öne çıkar.", "Bright and full of colour: sky, sea and palms stand out.")),
+    (w("Vice", "Vice"), w("Pembe ve mor Vice City havası. Gün batımında ve neonlarda en güzeli.", "Pink and purple Vice City mood. Best at sunset and near neon.")),
+    (w("Clear", "Clear"), w("Sarı pus kalkar: net, temiz ve keskin.", "Takes the yellow haze away: clear, clean and sharp.")),
+    (w("Night", "Night"), w("Karanlık yerler açılır, siyah siyah kalır. Gece ve iç mekanlar için.", "Opens the dark places while black stays black. For nights and rooms.")),
+];
+
+/// The player's own values, -100 to 100 on top of the look.
+const OWN_ROWS: [(Id, Words, Words); 9] = [
+    (Id::LookBrightness, w("Parlaklık", "Brightness"), w("Bütün resmin parlaklığı.", "Of the whole picture.")),
+    (Id::LookContrast, w("Kontrast", "Contrast"), w("Karanlık ile aydınlık arasındaki fark.", "The distance between dark and light.")),
+    (Id::LookShadows, w("Karanlık yerler", "Dark places"), w("Artı: gölgelerin içi görünür. Eksi: gölgeler koyulaşır.", "Plus: you see into shadows. Minus: they get darker.")),
+    (Id::LookColour, w("Renk", "Colour"), w("Renklerin gücü. En solda resim siyah beyaz olur.", "How strong colours are. All the way left is black and white.")),
+    (Id::LookClarity, w("Derinlik", "Depth"), w("Yüzeylerin ve şekillerin belirginliği. Eksi: yumuşak, puslu.", "How much surfaces and shapes stand out. Minus: soft and hazy.")),
+    (Id::LookSharpness, w("Keskinlik", "Sharpness"), w("İnce çizgilerin ve kenarların netliği.", "Of fine lines and edges.")),
+    (Id::LookWarmth, w("Sıcaklık", "Warmth"), w("Artı: akşam güneşi gibi sıcak. Eksi: mavi ve soğuk.", "Plus: warm as the evening sun. Minus: blue and cold.")),
+    (Id::LookTint, w("Renk tonu", "Tint"), w("Artı: pembeye, eksi: yeşile kayar.", "Plus: towards pink. Minus: towards green.")),
+    (Id::LookVignette, w("Köşe karartma", "Dark corners"), w("Artı: köşeler kararır. Eksi: görünümün kendi karartmasını azaltır.", "Plus: corners get darker. Minus: takes away what the look has of it.")),
+];
+
+/// The looks, their strength, the own values, back to 0.
+const LOOK_ROWS: usize = OWN_ROWS.len() + 3;
+
+fn change_style(row: usize, dir: i64) {
+    let set = |id, v| live::request(id, v, Source::Menu).is_ok();
+    let mut v = Line::new();
+    match row {
+        0 => {
+            let next = (live::int(Id::LookStyle) + dir).rem_euclid(STYLES.len() as i64);
+            set(Id::LookStyle, next);
+            note_change(STYLES[next as usize].0, None);
+        }
+        1 => {
+            let now = live::int(Id::LookStylePower);
+            let next = step_value(live::def(Id::LookStylePower).kind, now, dir);
+            if next != now && set(Id::LookStylePower, next) {
+                percent(&mut v, next as f32);
+                note_change(w("Güç", "Strength"), Some(v));
+            }
+        }
+        _ => match OWN_ROWS.get(row - 2) {
+            Some(&(id, name, _)) => {
+                let now = live::int(id);
+                let next = step_value(live::def(id).kind, now, dir);
+                if next != now && set(id, next) {
+                    signed(&mut v, next);
+                    note_change(name, Some(v));
+                }
+            }
+            None => {
+                OWN_ROWS.iter().for_each(|r| drop(set(r.0, 0)));
+                set(Id::LookStylePower, 100);
+                toast(COL_GOLD, format_args!("{}", w2("Kendi ayarların sıfırlandı", "Your own values are back at 0")));
+            }
+        },
+    }
+}
+
+fn signed(line: &mut Line, v: i64) {
+    line.clear();
+    let _ = if v == 0 { line.write_str("0") } else { write!(line, "{v:+}") };
+}
 
 // ---- What the last change did ----
 
@@ -609,6 +679,8 @@ pub(crate) static META: [Meta; live::COUNT] = [
         "The card waits less before it reads textures.", "New textures get sharp later."),
     m(Id::MeshOrder, "Triangles in a good order", G_BATCH,
         "Meshlets a frame. The card works out fewer corners.", "0: the title's order. Thin pieces flicker."),
+    m(Id::MeshListsGrow, "Room for long lists", G_BATCH,
+        "All copies of a small object are drawn, also in its shadow.", "Off: at most 1024 to 2048 of them."),
     m(Id::MeshCountLanes, "Mesh counts together", G_BATCH,
         "The card checks the sizes of a pass's mesh draws side by side.", "Missing or broken objects."),
     m(Id::ReplayBatch, "Ground pieces together", G_BATCH,
@@ -766,6 +838,10 @@ pub(crate) static META: [Meta; live::COUNT] = [
         "New memory is bound while the card goes on working.", "The card stands for every such bind."),
     m(Id::HotRestGrows, "Geometry in VRAM: longer rests", G_BATCH,
         "What the processor keeps fetching back stays out longer.", "Off: tried again after 2,048 frames each time."),
+    m(Id::HotBesideTextures, "Geometry in VRAM: by textures", G_BATCH,
+        "Pages that hold a texture and geometry move into VRAM too.", "Off: cars are read over PCIe."),
+    m(Id::FogStepsTogether, "Fog steps side by side", G_BATCH,
+        "The 36 fog dispatches of a frame overlap on the card.", "Off: the card drains before each."),
     m(Id::SwapchainImages, "Pictures of the window", G_BATCH,
         "3: the next picture need not wait for the one on the screen.", "0: two."),
     m(Id::HotRoomRest, "Pages come back after", G_BATCH,
@@ -776,6 +852,8 @@ pub(crate) static META: [Meta; live::COUNT] = [
         "Even frames in a window.", "Off: they wait in line."),
     m(Id::BatchAfterPresent, "Window: empty batch after", G_BATCH,
         "Trial against uneven frames in a window or a shared screen.", "Off: none."),
+    m(Id::WindowPaced, "Window: even frames", G_BATCH,
+        "Even frames in a window while the camera turns.", "Off: two pictures may be on their way."),
     m(Id::ScreenShared, "Share the full screen", G_BATCH,
         "May keep card memory free in full screen, but brings the small hitches of a window with it.", "The driver takes the screen: the picture runs evenly."),
     m(Id::ReadPagesBeside, "Pages in use go beside", G_BATCH,
@@ -784,6 +862,8 @@ pub(crate) static META: [Meta; live::COUNT] = [
         "Stage depth UAV copies in one graphics queue buffer.", "Keeps 8 MiB until shutdown."),
     m(Id::DepthScratchTrace, "Time depth copies", G_DIAG,
         "Split depth work and log buffers in frame dumps.", "Named compute time covers only the final copy."),
+    m(Id::DepthUavDirect, "Direct depth UAV copies", G_BATCH,
+        "Draw depth UAV aliases straight into depth targets without a linear staging buffer, and skip dead pre-copies.", "Off: copy through a linear staging buffer."),
     m(Id::CompactGuards, "Compact indirect guards", G_BATCH,
         "Size command slot memory to the indirect work.", "First use and growth allocate buffers."),
     m(Id::VramLedger, "Report VRAM breakdown", G_DIAG,
@@ -808,6 +888,8 @@ pub(crate) static META: [Meta; live::COUNT] = [
         "Other memory for a page that nobody reads does not wait for the card.", "The card stands for every such bind."),
     m(Id::LoadReaders, "Loads: readers at once", G_BATCH,
         "How many of the loading threads work at once. The start decides how many there are (VICTORY_DSTORAGE_WORKERS).", "0: all of them, as before."),
+    m(Id::HddMode, "Hard disk mode", G_BATCH,
+        "For a game on a hard disk: loads come in the order they lie on the disk.", "0: as the launcher says, 1: on, 2: off."),
     m(Id::FastDispatchPrep, "Fast dispatch prep", G_BATCH,
         "Direct table lookup and skip no-op native dispatch records.", "Off: linear search and push every dispatch."),
     m(Id::CopyStagingSlice, "Copy staging slices", G_DISC,
@@ -839,7 +921,7 @@ pub(crate) static META: [Meta; live::COUNT] = [
     m(Id::LoadsAdaptiveReserve, "Loads: adaptive reserve", G_BATCH,
         "With at least 24 GiB RAM, grow the cache gradually and aim to leave 2304 MiB free.", "Off or below 24 GiB, keep the original 3 GiB reserve."),
     m(Id::TinyCapture, "Capture one G-buffer job", G_DIAG,
-        "Save one 0a2ea81c / 19acd330 draw, then switch off.", "Can stall while collecting up to 512 MiB."),
+        "0 off, 1 0a2ea81c, 2 adc5c689, 3 321d411b, 4 b7a81f5b, 5 adb3ace5.", "Can stall while collecting up to 512 MiB."),
     m(Id::BindJoinZeros, "Join empty zero binds", G_BATCH,
         "Merge adjacent empty sparse pages up to the 16 MiB zero block and join contiguous beside_new binds.", "Off: each CORE_ZERO_PAGES unbind and beside_new piece stays separate."),
     m(Id::BesideMainOffload, "Offload main binds beside", G_BATCH,
@@ -865,15 +947,35 @@ pub(crate) static META: [Meta; live::COUNT] = [
     m(Id::Core2LightSlots, "Light buffer slots", G_BATCH,
         "Recorders keep plain buffer views as two words, not as a counted object.",
         "2 also compares every slot, slow. Off: every slot is a full entry."),
+    m(Id::DrawTablesAtOnce, "Draw tables at once", G_BATCH,
+        "Recorders put image views into descriptor slots without waiting for each other.",
+        "Off: each slot goes through locked lists. Above 1: parts of it, for tests."),
     m(Id::UniformTables, "Uniform descriptor indices", G_BATCH,
         "Avoid broadcasting indices that are identical in every lane. Pipelines are prepared in the background.",
-        "Off: use the original pipelines immediately."),
+        "Off: use the original pipelines immediately. Always off on the RX 5000 series."),
     m(Id::PackedFields, "Packed half forwarding", G_BATCH,
         "Forward proven 16-bit packed-register halves directly while keeping all float conversions. Pipelines are prepared in the background.",
         "Off: use pipelines without packed-field forwarding."),
+    m(Id::DirectMarksExpand, "Expanded direct marks", G_BATCH,
+        "Fix swapped LogicalNot/Elect mark matching, deduplicate dominated same-slot marks, and cover hot world PSes across all five dumps.",
+        "Off: use original build-243 direct marks immediately."),
+    m(Id::LightHistoryOpt, "Light history 13-fetch", G_BATCH,
+        "Use card-proven 62-VGPR 13-fetch bit-exact 7dc3d9d5 pack64 pipeline (3 -> 4 waves/SIMD on RX 580).",
+        "Off: use standard build-243 clean4 pack64 pipeline."),
+    m(Id::TiledLightOpt, "Tiled lighting opts", G_BATCH,
+        "Drop unreachable inner 32-bit bitmask 1024 loop guard and simplify dominated EXEC tautologies in tiled lighting PSes.",
+        "Off: use original tiled lighting PS pipelines immediately."),
+    m(Id::BoundBaseClamp, "Compute table base clamp", G_BATCH,
+        "Clamp each proven push-constant descriptor table base once to LIMIT - K_max instead of per-slot UMin on compute programs.",
+        "Off: use original per-slot descriptor bounds immediately."),
+    m(Id::QuadShuffleOpt, "Compute quad/XOR shuffle opt", G_BATCH,
+        "Lower proven quad-exchange LUT and intra-half XOR (1..=31) shuffles to native QuadSwap / ShuffleXor on compute programs.",
+        "Off: use original emulated OpGroupNonUniformShuffle immediately."),
     m(Id::FsrTile, "FSR color tile", G_BATCH,
         "Share source colors in FSR accumulation up to 70 percent render scale.",
         "Off: each output pixel reads its own nine colors."),
+    m(Id::FsrShort, "FSR in fewer steps", G_BATCH,
+        "The same picture for less of the card's time.", "Off: AMD's own order of steps."),
     m(Id::Upscaler, "Upscaler", G_LOOK, "1: FSR 3.1. 0: the title's own.", "Row of the QUALITY page."),
     m(Id::ShaderNotice, "Shader notice", G_LOOK, "A line at the top while shaders or pipelines are made.", "None."),
     m(Id::FrameGen, "Frame generation", G_LOOK, "2: a made picture between each two. 0: off.", "Row of the QUALITY page."),
@@ -911,10 +1013,33 @@ pub(crate) static META: [Meta; live::COUNT] = [
     m(Id::LoadingScreen, "Loading screen", G_LOOK,
         "A gold bar with the progress in place of the black window at the start.",
         "Counts from the next start."),
+    m(Id::LookStyle, "Look", G_LOOK, "0 console, 1 Cinema, 2 Vivid, 3 Vice, 4 Clear, 5 Night.", "Row of the LOOK page."),
+    m(Id::LookStylePower, "Strength of the look", G_LOOK, "In percent.", "Row of the LOOK page."),
+    m(Id::LookBrightness, "Look: brightness", G_LOOK, "-100 to 100, on top of the look.", "Row of the LOOK page."),
+    m(Id::LookContrast, "Look: contrast", G_LOOK, "-100 to 100, on top of the look.", "Row of the LOOK page."),
+    m(Id::LookShadows, "Look: dark places", G_LOOK, "-100 to 100, on top of the look.", "Row of the LOOK page."),
+    m(Id::LookColour, "Look: colour", G_LOOK, "-100 to 100, on top of the look.", "Row of the LOOK page."),
+    m(Id::LookClarity, "Look: depth", G_LOOK, "-100 to 100, on top of the look.", "Row of the LOOK page."),
+    m(Id::LookSharpness, "Look: sharpness", G_LOOK, "-100 to 100, on top of the look.", "Row of the LOOK page."),
+    m(Id::LookWarmth, "Look: warmth", G_LOOK, "-100 to 100, on top of the look.", "Row of the LOOK page."),
+    m(Id::LookTint, "Look: tint", G_LOOK, "-100 to 100, on top of the look.", "Row of the LOOK page."),
+    m(Id::LookVignette, "Look: dark corners", G_LOOK, "-100 to 100, on top of the look.", "Row of the LOOK page."),
+    m(Id::ScreenshotKey, "Screenshot on F7", G_LOOK, "A PNG on the desktop and on the clipboard.", "None known."),
     m(Id::WhiteBalance, "Auto white balance", G_LOOK, "1: the title's own. 0: off.", "Row of the QUALITY page."),
     m(Id::MemoryByRoom, "Remembered light by room", G_LOOK,
         "The street's light does not count in a room.",
         "Off: rooms are too bright after coming in."),
+    m(Id::RootSpansRo, "Read-only roots from spans", G_DISC,
+        "Resolve read-only root SRVs and owned CBVs from recorder spans.",
+        "Off: uses RO_ROOT_CACHE and global buffer lookup."),
+    m(Id::GroupDrawsFast, "Fast draw pass grouping", G_BATCH,
+        "Zero-allocation, hash-free GROUP_DRAWS reordering with identical order.",
+        "Off: allocates per-pass Vecs and SipHash maps."),
+    m(Id::OpusReuseMib, "Sound decoded before, MiB", G_BATCH,
+        "Repeated sounds are copied, not decoded again.", "0: each sound is decoded every time."),
+    m(Id::PresentReady, "Finish frame at present", G_WAITS,
+        "Keep sparse binds off the blit and retire this frame's fence at present to prevent double-frame jumps.",
+        "Off: return after waiting on the previous frame as before."),
 ];
 
 fn meta_of(id: Id) -> &'static Meta {
@@ -1095,6 +1220,7 @@ fn stop_ab() {
 fn row_count(page: Page) -> usize {
     match page {
         Page::Quality => QUALITY_ROWS,
+        Page::Look => LOOK_ROWS,
         Page::Status => 0,
         Page::Developer => items().1,
     }
@@ -1157,6 +1283,7 @@ fn write_value(line: &mut Line, kind: Kind, v: i64) {
 fn act(page: Page, row: usize, dir: i64) {
     match page {
         Page::Quality => change_look(row, dir),
+        Page::Look => change_style(row, dir),
         Page::Status => {}
         Page::Developer => {
             let (items, n) = items();
@@ -1270,6 +1397,19 @@ fn toast(color: u32, args: fmt::Arguments) {
     TOAST_UNTIL.store(uptime_ms() + TOAST_MS, Relaxed);
 }
 
+/// The last second's mean frame time.
+pub(crate) fn wall_ms() -> f32 {
+    STATS.lock().unwrap_or_else(|e| e.into_inner()).avg[W_WALL]
+}
+
+/// After F7: the file's name, or that there is none.
+pub(crate) fn say_screenshot(name: Option<&str>) {
+    match name {
+        Some(name) => toast(COL_GOLD, format_args!("{}: {name}", w2("Resim masaüstünde", "Picture on the desktop"))),
+        None => toast(COL_RED, format_args!("{}", w2("Resim kaydedilemedi", "The picture could not be saved"))),
+    }
+}
+
 /// The line that says shaders or pipelines are being made (`SHADER_NOTICE`).
 struct Notice {
     /// How many were done at the last look.
@@ -1371,8 +1511,8 @@ fn draw_toast(q: &mut QuadWriter, width: u32, height: u32) -> Option<[f32; 4]> {
 
 /// A line at the top in the middle; `row` 1 is under row 0.
 fn draw_line(q: &mut QuadWriter, width: u32, height: u32, row: u32, color: u32, text: &str) -> [f32; 4] {
-    let k = scale_for(height);
-    let text = font::fit(Face::Body, text, 900.0);
+    let k = scale_for(width, height);
+    let text = font::fit(Face::Body, text, (width as f32 * 0.94 / k - 58.0).min(900.0));
     let w = (font::width(Face::Body, text) + 58.0) * k;
     let h = 44.0 * k;
     let x = ((width as f32 - w) * 0.5).floor();
@@ -1548,9 +1688,13 @@ impl fmt::Write for Line {
     }
 }
 
-/// The menu is laid out for 1080 lines; other outputs scale it.
-pub(crate) fn scale_for(height: u32) -> f32 {
-    height as f32 / 1080.0
+/// The menu is laid out for 1080 lines; other outputs scale it. Under about 900
+/// lines it shrinks no further, so that it can be read, and shows fewer rows at
+/// once. It stays in the right half; only a very small window gives it more.
+pub(crate) fn scale_for(width: u32, height: u32) -> f32 {
+    let (w, h) = (width as f32, height as f32);
+    let room = |part: f32| (w * part / (WIDTH + 2.0 * MARGIN)).max(0.1);
+    (h / 1080.0).max(0.85).min(room(0.5).max(0.7)).min(room(1.0))
 }
 
 /// Row height of the QUALITY and the DEVELOPER page.
@@ -1676,10 +1820,10 @@ type AbView = (Id, [i64; 2], usize, live::AbStats, live::AbStats);
 /// Draws the open menu on the right, never over the screen's centre.
 /// Returns its bounds `(x0, y0, x1, y1)`.
 pub(super) fn draw(q: &mut QuadWriter, width: u32, height: u32, vitals: &Vitals) -> [f32; 4] {
-    let k = scale_for(height);
+    let k = scale_for(width, height);
     let (wp, hp) = (width as f32, height as f32);
     let margin = (MARGIN * k).floor();
-    let pw = (WIDTH * k).min(wp * 0.5 - 2.0 * margin).floor();
+    let pw = (WIDTH * k).min(wp - 2.0 * margin).floor();
     let x0 = (wp - margin - pw).floor();
     let y0 = margin;
     let x = x0 + PAD * k;
@@ -1723,7 +1867,8 @@ pub(super) fn draw(q: &mut QuadWriter, width: u32, height: u32, vitals: &Vitals)
     let cur = cursor();
     y = match page {
         Page::Quality => draw_quality(q, k, x, w, y, list_bottom, cur, wall),
-        Page::Status => draw_status(q, k, x, w, y, wall, &avg, vitals),
+        Page::Look => draw_looks(q, k, x, w, y, list_bottom, cur, wall),
+        Page::Status => draw_status(q, k, x, w, y, bottom, wall, &avg, vitals),
         Page::Developer => draw_developer(q, k, x, w, y, list_bottom, cur),
     };
 
@@ -1732,7 +1877,7 @@ pub(super) fn draw(q: &mut QuadWriter, width: u32, height: u32, vitals: &Vitals)
     q.rect(x, y, w, 1.0, COL_GOLD_LINE);
     y += 8.0 * k;
     let keys: &[(&str, Words)] = match page {
-        Page::Quality => &[("↑↓", self::w("Seç", "Select")), ("←→", self::w("Değiştir", "Change")), ("Tab", self::w("Sayfa", "Page")), ("F1", self::w("Kapat", "Close"))],
+        Page::Quality | Page::Look => &[("↑↓", self::w("Seç", "Select")), ("←→", self::w("Değiştir", "Change")), ("Tab", self::w("Sayfa", "Page")), ("F1", self::w("Kapat", "Close"))],
         Page::Status => &[("Tab", self::w("Sayfa", "Page")), ("F1", self::w("Kapat", "Close"))],
         Page::Developer => &[("↑↓", self::w("Seç", "Select")), ("←→", self::w("Değiştir", "Change")), ("F2", self::w("A/B", "A/B")), ("F5", self::w("İşaret", "Mark")), ("Tab", self::w("Sayfa", "Page")), ("F1", self::w("Kapat", "Close"))],
     };
@@ -1823,13 +1968,39 @@ fn draw_quality(q: &mut QuadWriter, k: f32, x: f32, w: f32, y: f32, bottom: f32,
         }
     });
 
-    // What the last change did to the frame time.
-    let mut y = end + 6.0 * k;
+    let y = draw_change(q, k, x, w, end + 6.0 * k, wall);
+    let (title, text) = match cur {
+        0 => (w2("Hazır ayar", "Preset"), w2(
+            "Konsol: oyunun kendi görüntüsü. Potato: her şey en düşükte, ne kadar hızlanabildiğini görmek için.",
+            "Console: the title's own picture. Potato: everything at its lowest, to see how fast it can get.")),
+        i => match LOOKS.get(i - 1) {
+            Some(look) if !look.works() => (look.name.get(), OFF_THIS_RUN.get()),
+            Some(look) if look.id == Id::FrameGen => (look.name.get(), frame_gen_note().unwrap_or(look.what).get()),
+            Some(look) if look.id == Id::RenderScale && title_look::rescale_now() => (
+                look.name.get(),
+                w2("Düşük = hızlı ama bulanık. Değişince ekran bir an kararır, hemen uygulanır.",
+                   "Lower = faster, less sharp. Screen blanks briefly and applies live."),
+            ),
+            Some(look) if look.id == Id::Upscaler && title_look::rescale_now() => (
+                look.name.get(),
+                w2("Resmi ekrana büyüten yöntem. Değişince ekran bir an kararır, hemen uygulanır.",
+                   "What scales the picture up. Screen blanks briefly and applies live."),
+            ),
+            Some(look) => (look.name.get(), look.what.get()),
+            None => ("Dil · Language", "Türkçe / English"),
+        },
+    };
+    note(q, k, x, y, w, (title, COL_GOLD), "", text);
+    y + NOTE_H * k
+}
+
+/// What the last change did to the frame time. Returns the end y.
+fn draw_change(q: &mut QuadWriter, k: f32, x: f32, w: f32, y: f32, wall: f32) -> f32 {
+    let mut line = Line::new();
     if let Some(c) = CHANGE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         if c.after == 0.0 && uptime_ms() >= c.at_ms + SETTLE_MS {
             c.after = wall;
         }
-        line.clear();
         let _ = line.write_str(c.name.get());
         if let Some(v) = &c.value {
             let _ = write!(line, " {}", v.as_str());
@@ -1853,30 +2024,74 @@ fn draw_quality(q: &mut QuadWriter, k: f32, x: f32, w: f32, y: f32, bottom: f32,
     } else {
         q.say(Face::Small, x, y, k, COL_MUTED, w2("Bir ayarı değiştir, kaç ms kazandırdığı burada yazar.", "Change a row to see here how many ms it gives."));
     }
-    y += 34.0 * k;
+    y + 34.0 * k
+}
 
+/// A row of the player's own values: a bar from the middle to where it is.
+fn slider(q: &mut QuadWriter, k: f32, right: f32, y: f32, v: i64, text: &str) {
+    const BAR: f32 = 190.0;
+    const VALUE: f32 = 62.0;
+    let ty = middle(Face::Bold, y, ROW, k);
+    let color = if v == 0 { COL_TEXT } else { COL_GOLD };
+    let arrow = |on: bool| if on { COL_GOLD } else { COL_STEP_OFF };
+    say_right(q, Face::Bold, right, ty, k, arrow(v < 100), "›");
+    let vx = right - (14.0 + VALUE) * k;
+    let tw = font::width(Face::Bold, text) * k;
+    q.say(Face::Bold, vx + (VALUE * k - tw) * 0.5, ty, k, color, text);
+    q.say(Face::Bold, vx - 12.0 * k, ty, k, arrow(v > -100), "‹");
+    let bx = vx - (26.0 + BAR) * k;
+    let (half, by) = (BAR * 0.5 * k, y + 18.0 * k);
+    rrect(q, bx, by, 2.0 * half, 5.0 * k, 2.0 * k, COL_STEP_OFF);
+    let at = bx + half + half * (v as f32 / 100.0).clamp(-1.0, 1.0);
+    let (from, to) = (at.min(bx + half), at.max(bx + half));
+    q.rect(from, by, to - from, 5.0 * k, COL_GOLD);
+    q.rect(bx + half - k, by - 4.0 * k, 2.0 * k, 13.0 * k, COL_MUTED);
+    rrect(q, at - 6.0 * k, by - 4.0 * k, 12.0 * k, 13.0 * k, 4.0 * k, color);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_looks(q: &mut QuadWriter, k: f32, x: f32, w: f32, y: f32, bottom: f32, cur: usize, wall: f32) -> f32 {
+    let mut line = Line::new();
+    let style = usize::try_from(live::int(Id::LookStyle)).unwrap_or(0).min(STYLES.len() - 1);
+    let end = draw_list(q, k, x, w, y, bottom - 40.0 * k, ROW, LOOK_ROWS, cur, |q, i, yy| {
+        let ty = middle(Face::Body, yy, ROW, k);
+        if i == 0 {
+            // All looks side by side, the one that is on lit.
+            let gap = 6.0 * k;
+            let cw = (w + gap) / STYLES.len() as f32 - gap;
+            for (s, (name, _)) in STYLES.iter().enumerate() {
+                let (fill, ink) = if s == style { (COL_GOLD, rgba(12, 14, 20, 255)) } else { (COL_STEP_OFF, COL_TEXT) };
+                let cx = x + s as f32 * (cw + gap);
+                rrect(q, cx, yy + 5.0 * k, cw, 30.0 * k, 7.0 * k, fill);
+                let tw = font::width(Face::Bold, name.get()) * k;
+                q.say(Face::Bold, cx + (cw - tw) * 0.5, middle(Face::Bold, yy, ROW - 2.0, k), k, ink, name.get());
+            }
+        } else if i == 1 {
+            let v = live::int(Id::LookStylePower);
+            let ink = if style == 0 { COL_MUTED } else { COL_TEXT };
+            q.say(Face::Body, x, ty, k, ink, w2("Görünümün gücü", "Strength of the look"));
+            percent(&mut line, v as f32);
+            let color = if style == 0 { COL_STEP_OFF } else if v == 100 { COL_TEXT } else { COL_GOLD };
+            stepper(q, k, x + w, yy, (v / 10) as usize, 16, 10, line.as_str(), color);
+        } else if let Some(&(id, name, _)) = OWN_ROWS.get(i - 2) {
+            let v = live::int(id);
+            q.say(Face::Body, x, ty, k, COL_TEXT, name.get());
+            signed(&mut line, v);
+            slider(q, k, x + w, yy, v, line.as_str());
+        } else {
+            let on = OWN_ROWS.iter().any(|r| live::int(r.0) != 0) || live::int(Id::LookStylePower) != 100;
+            q.say(Face::Body, x, ty, k, if on { COL_LABEL } else { COL_MUTED }, w2("Kendi ayarlarımı sıfırla", "Put my own values back to 0"));
+        }
+    });
+    let y = draw_change(q, k, x, w, end + 6.0 * k, wall);
     let (title, text) = match cur {
-        0 => (w2("Hazır ayar", "Preset"), w2(
-            "Konsol: oyunun kendi görüntüsü. Potato: her şey en düşükte, ne kadar hızlanabildiğini görmek için.",
-            "Console: the title's own picture. Potato: everything at its lowest, to see how fast it can get.")),
-        i => match LOOKS.get(i - 1) {
-            Some(look) if !look.works() => (look.name.get(), OFF_THIS_RUN.get()),
-            Some(look) if look.id == Id::FrameGen => (look.name.get(), frame_gen_note().unwrap_or(look.what).get()),
-            Some(look) if look.id == Id::RenderScale && title_look::rescale_now() => (
-                look.name.get(),
-                w2("Düşük = hızlı ama bulanık. Değişince ekran bir an kararır, hemen uygulanır.",
-                   "Lower = faster, less sharp. Screen blanks briefly and applies live."),
-            ),
-            Some(look) if look.id == Id::Upscaler && title_look::rescale_now() => (
-                look.name.get(),
-                w2("Resmi ekrana büyüten yöntem. Değişince ekran bir an kararır, hemen uygulanır.",
-                   "What scales the picture up. Screen blanks briefly and applies live."),
-            ),
-            Some(look) => (look.name.get(), look.what.get()),
-            None => ("Dil · Language", "Türkçe / English"),
-        },
+        0 => STYLES[style],
+        1 => (self::w("Görünümün gücü", "Strength of the look"), self::w("Seçtiğin görünüm ne kadar belli olsun. Konsol'da bir etkisi yok.",
+            "How much of the look you picked there is. Does nothing with Console.")),
+        i => OWN_ROWS.get(i - 2).map_or((self::w("Sıfırla", "Back to 0"),
+            self::w("Kendi ayarlarını 0, gücü %100 yapar. Seçtiğin görünüm kalır.", "Your own values to 0 and the strength to 100%. The look you picked stays.")), |r| (r.1, r.2)),
     };
-    note(q, k, x, y, w, (title, COL_GOLD), "", text);
+    note(q, k, x, y, w, (title.get(), COL_GOLD), "", text.get());
     y + NOTE_H * k
 }
 
@@ -1922,7 +2137,7 @@ fn meter(q: &mut QuadWriter, k: f32, x: f32, y: f32, w: f32, name: &str, part: f
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_status(q: &mut QuadWriter, k: f32, x: f32, w: f32, mut y: f32, wall: f32, avg: &[f32; 5], v: &Vitals) -> f32 {
+fn draw_status(q: &mut QuadWriter, k: f32, x: f32, w: f32, mut y: f32, bottom: f32, wall: f32, avg: &[f32; 5], v: &Vitals) -> f32 {
     let mut line = Line::new();
     let (title, text, color) = limit(v.gpu_pct, crate::gpu::memory_refused_lately());
     note(q, k, x, y, w, (title.get(), color), "", text.get());
@@ -1943,17 +2158,18 @@ fn draw_status(q: &mut QuadWriter, k: f32, x: f32, w: f32, mut y: f32, wall: f32
     meter(q, k, x, y, w, w2("RAM", "Memory"), part(v.ram, v.ram_total), line.as_str(), fullness(part(v.ram, v.ram_total)));
     y += 44.0 * k;
 
-    // The last 120 frames against 33.3 ms.
+    // The last 120 frames against 33.3 ms, as high as the window leaves room for.
+    let gh = (bottom - y - 102.0 * k).min(120.0 * k);
     let (graph, head, filled, top, top_n) = {
         let st = STATS.lock().unwrap_or_else(|e| e.into_inner());
         (st.graph, st.head, st.filled, st.top, st.top_n)
     };
+    if gh >= 40.0 * k {
     let peak = graph.iter().fold(50.0f32, |m, v| m.max(v[3]));
     q.say(Face::Small, x, y, k, COL_MUTED, w2("Son 120 kare · yeşil çizgi 30 fps", "Last 120 frames · green line 30 fps"));
     let _ = write!(line.clear(), "{} {peak:.0} ms", w2("en yavaş", "slowest"));
     say_right(q, Face::Small, x + w, y, k, COL_MUTED, line.as_str());
     y += 28.0 * k;
-    let gh = 120.0 * k;
     rrect(q, x, y, w, gh, 4.0 * k, COL_BG_WELL);
     let bw = w / GRAPH as f32;
     for i in GRAPH - filled..GRAPH {
@@ -1964,6 +2180,7 @@ fn draw_status(q: &mut QuadWriter, k: f32, x: f32, w: f32, mut y: f32, wall: f32
     }
     q.rect(x, (y + gh - 33.33 / peak * gh).floor(), w, (2.0 * k).max(1.0), COL_GREEN);
     y += gh + 14.0 * k;
+    }
 
     let half = w * 0.5;
     let mut fact = |q: &mut QuadWriter, col: f32, y: f32, name: &str, args: fmt::Arguments| {
@@ -1971,12 +2188,19 @@ fn draw_status(q: &mut QuadWriter, k: f32, x: f32, w: f32, mut y: f32, wall: f32
         q.say(Face::Small, x + col * half, y, k, COL_MUTED, name);
         say_right(q, Face::Small, x + (col + 1.0) * half - 14.0 * k * (1.0 - col), y, k, COL_TEXT, line.as_str());
     };
+    let fits = |y: f32| y + 24.0 * k <= bottom;
+    if !fits(y) {
+        return y;
+    }
     fact(q, 0.0, y, w2("Kare", "Frame"), format_args!("{wall:.1} ms"));
     fact(q, 1.0, y, w2("Kartın işi", "Card's work"), format_args!("{:.1} ms", avg[W_GPU]));
     y += 26.0 * k;
+    if !fits(y) {
+        return y;
+    }
     fact(q, 0.0, y, w2("Çizim sayısı", "Draws"), format_args!("{}", v.draws));
     fact(q, 1.0, y, w2("Hazırlanan shader", "Shaders in work"), format_args!("{}", v.compiling));
-    if let Some((held, room)) = victory_hle::modules::kept::holds() {
+    if let Some((held, room)) = victory_hle::modules::kept::holds().filter(|_| fits(y + 26.0 * k)) {
         y += 26.0 * k;
         fact(q, 0.0, y, w2("Yükleme önbelleği", "Loads kept"), format_args!("{:.1} GB", gib(held)));
         fact(q, 1.0, y, w2("Kendi seçtiği sınır", "Limit it chose"), format_args!("{:.1} GB", gib(room)));
@@ -1985,10 +2209,13 @@ fn draw_status(q: &mut QuadWriter, k: f32, x: f32, w: f32, mut y: f32, wall: f32
 
     // Wait causes (only while WAIT_DIAG is on).
     for &(name, _, ms) in top.iter().take(top_n.min(TOP_SHOWN)) {
+        if !fits(y) {
+            return y;
+        }
         fact(q, 0.0, y, name, format_args!("{ms:.0} ms"));
         y += 24.0 * k;
     }
-    if let Some(ab) = live::ab_stats() {
+    if let Some(ab) = live::ab_stats().filter(|_| y + NOTE_H * k <= bottom) {
         y = draw_ab(q, k, x, w, y, &ab);
     }
     y
@@ -2144,7 +2371,7 @@ mod tests {
     /// Opens DEVELOPER with every group open and the cursor on `id`.
     fn select(id: Id) {
         COLLAPSED.store(0, Relaxed);
-        PAGE.store(2, Relaxed);
+        PAGE.store(3, Relaxed);
         let (items, n) = items();
         let i = (0..n)
             .find(|&i| matches!(items[i], Item::Switch(k) if META[k].id == id))
@@ -2212,6 +2439,8 @@ mod tests {
         handle(K_UP);
         assert_eq!(cursor(), QUALITY_ROWS - 1, "up from the top wraps");
         handle(K_TAB);
+        assert_eq!(page(), Page::Look);
+        handle(K_TAB);
         assert_eq!(page(), Page::Status);
         handle(K_TAB);
         assert_eq!(page(), Page::Developer);
@@ -2269,6 +2498,36 @@ mod tests {
         live::frame_boundary();
         assert_eq!(preset(), Some(2));
         assert!(LOOKS.iter().all(|l| live::is_default(l.id)));
+        close();
+    }
+
+    #[test]
+    fn live_menu_looks_and_own_values() {
+        let _g = guard();
+        close();
+        handle(K_TOGGLE);
+        handle(K_TAB);
+        let press = |k| {
+            handle(k);
+            live::frame_boundary();
+        };
+        press(K_LEFT);
+        assert_eq!(live::int(Id::LookStyle), 5, "left of the console's is the last");
+        press(K_RIGHT);
+        press(K_RIGHT);
+        assert_eq!((live::int(Id::LookStyle), preset()), (1, Some(2)), "no part of a preset");
+        CURSOR.store(5, Relaxed);
+        (0..12).for_each(|_| press(K_LEFT));
+        assert_eq!(live::int(Id::LookColour), -100);
+        CURSOR.store(LOOK_ROWS - 1, Relaxed);
+        press(K_ENTER);
+        assert!(OWN_ROWS.iter().all(|r| live::int(r.0) == 0) && live::int(Id::LookStyle) == 1, "the look stays");
+        assert!(OWN_ROWS.iter().map(|r| r.0).eq(crate::look::OWN));
+        for id in crate::look::OWN.into_iter().chain([Id::LookStyle, Id::LookStylePower]) {
+            assert!(on_quality_page(id), "the next start has it");
+        }
+        live::undo_menu();
+        live::frame_boundary();
         close();
     }
 
@@ -2382,6 +2641,8 @@ mod tests {
     }
 
     const RESOLUTIONS: [(u32, u32); 3] = [(1280, 720), (1920, 1080), (2560, 1440)];
+    /// Where the menu may cover the middle: the letters have to stay readable.
+    const SMALL: [(u32, u32); 5] = [(1366, 768), (1024, 768), (1024, 600), (800, 600), (640, 360)];
 
     #[test]
     fn live_menu_draws_inside_screen_and_off_centre() {
@@ -2389,18 +2650,18 @@ mod tests {
         close();
         handle(K_TOGGLE);
         let mut out = quads();
-        for (w, h) in RESOLUTIONS {
+        for (w, h) in RESOLUTIONS.into_iter().chain(SMALL) {
             for language in [1, 2] {
                 live::set_for_test(Id::MenuLanguage, language);
                 for collapsed in [COLLAPSED_DEFAULT, 0] {
                     COLLAPSED.store(collapsed, Relaxed);
-                    for p in 0..3u8 {
+                    for p in 0..PAGES.len() as u8 {
                         for cur in [0usize, 7, 40] {
                             CURSOR.store(cur, Relaxed);
                             let b = draw_page(p, &mut out, w, h);
                             let tag = format!("{w}x{h} page {p} cursor {cur} collapsed {collapsed} language {language}");
                             assert!(!out.is_empty() && out.len() < super::super::MAX_QUADS, "{tag}: {}", out.len());
-                            assert!(b[0] > w as f32 * 0.5, "{tag} covers the centre: {b:?}");
+                            assert!(b[0] > w as f32 * 0.5 || w < 1000, "{tag} covers the centre: {b:?}");
                             assert!(b[2] <= w as f32 && b[3] <= h as f32 && b[1] >= 0.0, "{tag} off screen: {b:?}");
                             for q in &out {
                                 let r = q.rect;
@@ -2487,15 +2748,29 @@ mod tests {
         LOOKS.iter().take(3).for_each(|l| live::request(l.id, l.balanced, Source::Menu).unwrap());
         live::frame_boundary();
         *CHANGE.lock().unwrap() = Some(Change { name: LOOKS[1].name, value: None, before: 61.8, at_ms: 0, after: 57.4 });
+        if std::env::var_os("OLDWOLF_MENU_SHOTS_EN").is_some() {
+            live::set_for_test(Id::MenuLanguage, 2);
+            *CHANGE.lock().unwrap() = None;
+        }
         let (w, h) = (720i32, 1080i32);
         let mut out = quads();
-        for (name, p, cur, collapsed) in [("quality", 0, 2, 0xFF), ("status", 1, 0, 0xFF), ("developer", 2, 4, 0xF7)] {
+        live::request(Id::LookStyle, 3, Source::Menu).unwrap();
+        live::request(Id::LookColour, 30, Source::Menu).unwrap();
+        live::request(Id::LookWarmth, -40, Source::Menu).unwrap();
+        live::frame_boundary();
+        for (name, p, cur, collapsed) in [("quality", 0, 2, 0xFF), ("look", 1, 0, 0xFF), ("status", 2, 0, 0xFF), ("developer", 3, 4, 0xF7)] {
             CURSOR.store(cur, Relaxed);
             COLLAPSED.store(collapsed, Relaxed);
             draw_page(p, &mut out, 1920, 1080);
             let mut picture = vec![0u8; (w * h * 4) as usize];
             super::super::rasterize_quads_bgra(&out, 1920 - w, 0, w, h, &mut picture);
             std::fs::write(dir.join(format!("menu-{name}.bgra")), picture).unwrap();
+            for (w, h) in [(1280, 720), (800, 600), (640, 360)] {
+                draw_page(p, &mut out, w, h);
+                let mut picture = vec![0u8; (w * h * 4) as usize];
+                super::super::rasterize_quads_bgra(&out, 0, 0, w as i32, h as i32, &mut picture);
+                std::fs::write(dir.join(format!("menu-{name}-{w}x{h}.bgra")), picture).unwrap();
+            }
         }
         live::reset_all(Source::Menu);
         live::frame_boundary();
@@ -2521,7 +2796,7 @@ mod tests {
         assert!(out.is_empty());
         KEY_DOWN.store(0, Relaxed);
         handle(K_TOGGLE);
-        let mut open = [(0.0f64, 0usize); 3];
+        let mut open = [(0.0f64, 0usize); PAGES.len()];
         for (p, slot) in open.iter_mut().enumerate() {
             let t = Instant::now();
             for _ in 0..500 {
@@ -2529,7 +2804,7 @@ mod tests {
             }
             *slot = (t.elapsed().as_secs_f64() * 1e6 / 500.0, out.len());
         }
-        println!("live menu cpu | closed_us_per_frame={closed_us:.3} open (us, quads) quality, status, developer: {open:.1?}");
+        println!("live menu cpu | closed_us_per_frame={closed_us:.3} open (us, quads) quality, look, status, developer: {open:.1?}");
         assert!(closed_us < 100.0, "closed menu costs {closed_us} us/frame");
         close();
     }

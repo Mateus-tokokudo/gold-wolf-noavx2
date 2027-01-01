@@ -723,6 +723,33 @@ pub(crate) unsafe fn submit_infos(
     unsafe { submit_to(gpu, infos, fence, None) }
 }
 
+/// Submits a swapchain present/blit batch on the main queue without attaching
+/// sparse page binds, core work timeline signals, or host flushes. The blit
+/// only touches dedicated Vulkan images and non-sparse buffers, so flushing
+/// pending sparse binds onto it only causes the driver to stall the present
+/// submit behind all unfinished render batches.
+///
+/// # Safety
+/// Same requirements as `vkQueueSubmit2` on `gpu.queue`; caller ensures the
+/// submitted commands do not access sparse `core_memory` buffers.
+pub(crate) unsafe fn submit_present(
+    gpu: &Gpu,
+    infos: &[vk::SubmitInfo2<'_>],
+    fence: vk::Fence,
+) -> std::result::Result<(), vk::Result> {
+    let at = std::time::Instant::now();
+    let _core_submit = crate::guest::core_memory::enabled().then(crate::guest::core_memory::submit_lock);
+    let at = submit_part(0, at);
+    let result = unsafe { gpu.device.queue_submit2(gpu.queue, infos, fence) };
+    let took = submit_part(5, at) - at;
+    let first = PRESENTED.swap(false, Relaxed);
+    if took >= std::time::Duration::from_millis(1) {
+        SUBMIT_PARTS[8].fetch_add(1, Relaxed);
+        long_submit(took, false, false, infos.len(), (0, 0), first);
+    }
+    result
+}
+
 /// The same for the title's compute queue beside the main one; `value` of
 /// `timeline` ends the last of `infos`.
 pub(crate) unsafe fn submit_aside(

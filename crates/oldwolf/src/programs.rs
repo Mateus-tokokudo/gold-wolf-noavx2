@@ -1,6 +1,7 @@
 //! Hash policy shared by offline translation, live loads and PSO replay.
 //! programs.txt: prefix, comma-separated lowering options, compute/pixel
-//! loop bounds, then 1819 word count (zero means cold).
+//! loop bounds, then 1819 word count (zero means cold). `was=` and the options
+//! before (`-` for none), if `SHORT_PIXEL_PROGRAMS` off is to bring them back.
 use std::{collections::HashMap, sync::OnceLock};
 
 #[cfg(not(test))]
@@ -23,9 +24,10 @@ type Step = (&'static str, fn(&mut Vec<u32>));
 /// made (`GraphicsRecipe`), so its pipeline for RGBA16F writes a colour.
 /// `again` is none either: older packages left another translation of the
 /// program under the usual name, so its file has another one.
-const STEPS: [Step; 7] = [
+const STEPS: [Step; 8] = [
     ("quad", crate::picture::quad),
     ("cap", crate::picture::cascade),
+    ("ends", crate::picture::ends),
     ("hiz", crate::picture::overread),
     ("fog", |words| crate::picture::fog(words)),
     ("fognan", crate::picture::fog_nan),
@@ -94,6 +96,8 @@ pub struct Program {
     pub loops: u32,
     pub pixel: u32,
     pub words: u32,
+    /// The options it had before those it has now.
+    pub was: Option<&'static str>,
 }
 
 impl Program {
@@ -130,7 +134,9 @@ pub fn table() -> &'static HashMap<u64, Program> {
         let id = u64::from_str_radix(fields.next().unwrap(), 16).unwrap();
         let options = fields.next().unwrap();
         let mut number = || fields.next().unwrap().parse().unwrap();
-        (id, Program { options, loops: number(), pixel: number(), words: number() })
+        let (loops, pixel, words) = (number(), number(), number());
+        let was = fields.next().map(|f| f.strip_prefix("was=").expect("was=").trim_matches('-'));
+        (id, Program { options, loops, pixel, words, was })
     }).collect())
 }
 
@@ -182,7 +188,15 @@ const SHORT_PROGRAMS: [(&str, &str); 2] = [("624563dd4b610b6c", "v4,wave,cap"), 
 
 /// The options of the second translation of this program, if it has one.
 pub fn short(hash: &str) -> Option<&'static str> {
-    SHORT_PROGRAMS.iter().find(|(program, _)| hash.starts_with(program)).map(|(_, options)| *options)
+    SHORT_PROGRAMS.iter().find(|(program, _)| hash.starts_with(program)).map(|(_, options)| *options).or_else(|| was(hash))
+}
+
+/// The options of before of a program whose first translation is the shorter
+/// one: its second translation is the older one, and draws while
+/// `SHORT_PIXEL_PROGRAMS` is off.
+pub fn was(hash: &str) -> Option<&'static str> {
+    let id = u64::from_str_radix(hash.get(..16)?, 16).ok()?;
+    table().get(&id)?.was
 }
 
 /// `run` with the second translation of the programs that have one.
@@ -245,6 +259,22 @@ fn a_second_translation_has_its_own_file_and_options() {
     });
     assert_eq!(Program::filename(&glass), first);
     assert!(get(&glass).has("plain"));
+}
+
+/// Every program of breakable glass that looks for a shadow cascade has the step
+/// that ends the search, and its form of before for the switch.
+#[test]
+fn the_searches_of_breakable_glass_end() {
+    let changed: Vec<_> = table().values().filter(|p| p.was.is_some()).collect();
+    assert_eq!(changed.len(), 45);
+    assert!(changed.iter().all(|p| (p.has("ends") || p.has("cap")) && p.has("again")));
+    // Of the jewelry shop's case.
+    let glass = format!("{:0<64}", "b1f75fcb8397674f");
+    assert!(get(&glass).has("ends"));
+    assert_eq!((short(&glass), was(&glass)), (Some(""), Some("")));
+    with_short(|| assert_eq!(get(&glass).options, ""));
+    // The decal's glass runs its first one while the switch is off.
+    assert!(was(&format!("{:0<64}", "624563dd4b610b6c")).is_none());
 }
 
 #[test]

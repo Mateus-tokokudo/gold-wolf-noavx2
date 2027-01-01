@@ -229,10 +229,13 @@ pub(crate) enum Id {
     LongFrames,
     NewPagesBeside,
     HotRestGrows,
+    HotBesideTextures,
+    FogStepsTogether,
     SwapchainImages,
     ReadPagesBeside,
     DepthScratch,
     DepthScratchTrace,
+    DepthUavDirect,
     CompactGuards,
     VramLedger,
     RayDiag,
@@ -245,6 +248,7 @@ pub(crate) enum Id {
     AheadFirst,
     UnreadPagesBeside,
     LoadReaders,
+    HddMode,
     FastDispatchPrep,
     CopyStagingSlice,
     TailWatchOnce,
@@ -303,9 +307,35 @@ pub(crate) enum Id {
     PackedFields,
     WindowAtOnce,
     BatchAfterPresent,
+    WindowPaced,
+    FsrShort,
+    DirectMarksExpand,
+    LightHistoryOpt,
+    TiledLightOpt,
+    /// The looks of `look.rs` and the player's own values.
+    LookStyle,
+    LookStylePower,
+    LookBrightness,
+    LookContrast,
+    LookShadows,
+    LookColour,
+    LookClarity,
+    LookSharpness,
+    LookWarmth,
+    LookTint,
+    LookVignette,
+    ScreenshotKey,
+    BoundBaseClamp,
+    QuadShuffleOpt,
+    MeshListsGrow,
+    RootSpansRo,
+    GroupDrawsFast,
+    OpusReuseMib,
+    PresentReady,
+    DrawTablesAtOnce,
 }
 
-pub(crate) const COUNT: usize = 268;
+pub(crate) const COUNT: usize = 297;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Kind {
@@ -601,9 +631,9 @@ pub(crate) static DEFS: [Def; COUNT] = [
     Def {
         id: Id::MeshCacheMib,
         name: "MESH_CACHE_MIB",
-        kind: Kind::Int { default: 0, min: 0, max: 512, step: 64, trim: true, clamp: true },
+        kind: Kind::Int { default: 0, min: 0, max: 1024, step: 64, trim: true, clamp: true },
         startup_only: false,
-        desc: "VRAM for the index lists made from meshes, 64 to 512 MiB: when it is full the oldest go, a sixteenth at a time, looked for once a frame at most. 0 as before: 128, a quarter goes at once, and each new mesh looks for old ones as long as there is too much.",
+        desc: "VRAM for the index lists made from meshes, 64 to 1024 MiB: when it is full the oldest go, a sixteenth at a time, looked for once a frame at most. 0 as before: 128, a quarter goes at once, and each new mesh looks for old ones as long as there is too much.",
     },
     b(Id::Core2TablesOnce, "CORE2_TABLES_ONCE", false,
         "Core 2: the new textures of a segment go into the descriptor tables together, and which textures shaders reached is looked up next to the recorders. Off: the recorders stop twice for each new texture, and for that lookup."),
@@ -958,6 +988,10 @@ pub(crate) static DEFS: [Def; COUNT] = [
         "With CORE_NULL_PAGES, with or without CORE_ZERO_PAGES: a page that gets memory where no work can read anything yet is bound on a second queue of the card. A bind of the main queue stands behind all work before it, so the card runs dry at each one and then waits for it, 1 to 2.5 ms and 0.03 ms for each piece. Beside, it is made while the card still works, and only what comes after waits for it. Never on before its card test has passed (`gpu_binds_beside_under_load`). Off: they go with the other binds."),
     b(Id::HotRestGrows, "HOT_REST_GROWS", false,
         "With HOT_VRAM_REST: a page the processor fetched out of video memory rests twice as long each time it does so again, 2,048 to 20,000 frames. Each way in or out is a bind the card runs dry at. Off: it is taken again after 2,048 frames, however often that went wrong."),
+    b(Id::HotBesideTextures, "HOT_BESIDE_TEXTURES", false,
+        "With HOT_VRAM, HOT_VRAM_TOLD and WATCH_SHARED=2: a page in which a watched texture lies may be held in VRAM as well. A model keeps its textures and its geometry side by side, so the geometry of cars was read over PCIe, some 2,400 pages in a city. What a texture's watch has read-only stays so, and before it closes or opens pages the one in VRAM goes home. Off: such pages stay in system memory."),
+    b(Id::FogStepsTogether, "FOG_STEPS_TOGETHER", false,
+        "The title shades fog and lit air in 36 dispatches by class of tile, one behind the other without a barrier, each with its size from the card. On: all those sizes are checked at once in front, and the 36 overlap as on the console. Off: each is checked by itself and the card drains before it, four times some 2 ms for a few waves."),
     Def {
         id: Id::SwapchainImages,
         name: "SWAPCHAIN_IMAGES",
@@ -971,6 +1005,8 @@ pub(crate) static DEFS: [Def; COUNT] = [
         "Core 2 reuses one 8 MiB device-local buffer on the graphics queue for depth UAV copies. It stays allocated after switching off. Larger planes keep the usual staging path."),
     b(Id::DepthScratchTrace, "DEPTH_SCRATCH_TRACE", false,
         "In a Core 2 frame dump, log depth plane staging and time preparation and dispatch separately. The named compute row then measures the final copy."),
+    b(Id::DepthUavDirect, "DEPTH_UAV_DIRECT", false,
+        "Copy depth-storage UAV aliases directly between tiled images via push descriptors with LoadOp::DONT_CARE and skip pre-copy on provably write-only full-coverage compute passes. Off: use the linear staging buffer path."),
     b(Id::CompactGuards, "COMPACT_GUARDS", false,
         "Core 2 allocates indirect guard buffers only when used and grows them by demand. Their own small blocks get high priority with PAGEABLE. Off reserves 5 MiB per command slot."),
     b(Id::VramLedger, "VRAM_LEDGER", false,
@@ -1010,6 +1046,13 @@ pub(crate) static DEFS: [Def; COUNT] = [
         startup_only: false,
         desc: "How many of the threads that load what the title asks for work at once. There are as many as VICTORY_DSTORAGE_WORKERS says at the start (without it, one for each processor core), so more than that changes nothing. To compare 6 and 12 in one drive: start with 12. 0: all of them, as before.",
     },
+    Def {
+        id: Id::HddMode,
+        name: "HDD_MODE",
+        kind: Kind::Int { default: 0, min: 0, max: 2, step: 1, trim: true, clamp: true },
+        startup_only: false,
+        desc: "For a game on a hard disk: what the title waits for is fetched in the order it lies on the disk, neighbours in one go, into the file cache of Windows, and only then unpacked. 0: as the start says (VICTORY_HDD_MODE=1 is on), 1: on, 2: off. Leave it off on a solid state disk.",
+    },
     b(Id::FastDispatchPrep, "FAST_DISPATCH_PREP", false,
         "Use a direct stack lookup table for compute table_uses, skip sorting already-ordered read lists, and omit no-op RecordedNative entries from segment vectors while preserving usage tracking."),
     b(Id::CopyStagingSlice, "COPY_STAGING_SLICE", false,
@@ -1037,8 +1080,11 @@ pub(crate) static DEFS: [Def; COUNT] = [
     },
     b(Id::LoadsAdaptiveReserve, "LOADS_ADAPTIVE_RESERVE", true,
         "On PCs with at least 24 GiB, grow LOADS_KEPT gradually, aiming to leave 2304 MiB of physical and commit headroom. Release the cache below 2048 MiB. Off or on smaller PCs, keep the original 3 GiB reserve."),
-    b(Id::TinyCapture, "TINY_CAPTURE", false,
-        "Capture one large indexed 0a2ea81c / 19acd330 draw for the offline triangle test. May pause rendering. Disarms on completion or failure."),
+    Def {
+        id: Id::TinyCapture, name: "TINY_CAPTURE", startup_only: false,
+        kind: Kind::Int { default: 0, min: 0, max: 5, step: 1, trim: true, clamp: false },
+        desc: "Capture one indexed G-buffer draw. 0 off, 1 0a2ea81c, 2 adc5c689, 3 321d411b, 4 b7a81f5b, 5 adb3ace5. Can pause rendering. Disarms after capture.",
+    },
     b(Id::BindJoinZeros, "BIND_JOIN_ZEROS", false,
         "With CORE_ZERO_PAGES and BIND_JOINED: merge adjacent empty sparse-buffer pieces up to the 16 MiB shared zero block and join contiguous same-section beside_new binds so unmapped and new runs collapse into fewer VAD entries."),
     Def {
@@ -1141,7 +1187,7 @@ pub(crate) static DEFS: [Def; COUNT] = [
     b(Id::SaveBehind, "SAVE_BEHIND", true,
         "The title submits a save as an asynchronous call and holds a lock while it does. On: the call returns at once and the save goes to disk on a thread of ours, in the order of submission; the title hears when it is on disk, and a later read, delete or the end of the game waits for it. Off: the title waits inside the call for the disk, as before, which stopped the picture for 0.6 s. The log line 'oldwolf save written' says how long each took."),
     b(Id::ShortPixelPrograms, "SHORT_PIXEL_PROGRAMS", true,
-        "Broken glass runs a second translation of its program, half as long, once that is built beside the game: it goes over every light near a pixel, for each pane behind the other. Nothing is left out of the picture. Off: the first translation, which also draws until the second is there. The log line 'oldwolf short program' says when it is ready."),
+        "Broken glass runs a second translation of its program, half as long, once that is built beside the game: it goes over every light near a pixel, for each pane behind the other. Breakable panes, like a jeweller's, run the shorter one from the start, and their search for a shadow cascade ends when the game says that it has none. Nothing is left out of the picture. Off: the longer translations. The log line 'oldwolf short program' says when the second one is ready."),
     b(Id::QuadCorners, "QUAD_CORNERS", true,
         "Quads and fans without indices, like the glow of the lamps, are drawn by the native draws with the engine's own corner indices. Off: the engine's own code draws them, slower and with the same picture."),
     Def {
@@ -1157,6 +1203,66 @@ pub(crate) static DEFS: [Def; COUNT] = [
         "A window that does not cover its monitor gives its pictures to the desktop as soon as they are ready, and the desktop shows each whole with its own next one. Meant for the frame of 74 ms and the one of 21 ms behind it, about each 9th in a window (2026-12-31): there the driver holds a submit behind a page bind until the card is empty, with the screen alone it does not. Played in a window for 45,765 frames: 16 long submits, all in the one span that had frame generation on, where it was one in 9 to 22 frames before ('long=' in the log line 'oldwolf binds and the window'). A change makes the window's pictures anew. Off: they wait in line."),
     b(Id::BatchAfterPresent, "BATCH_AFTER_PRESENT", false,
         "A batch of no work goes to the card right behind each picture for the window, so that no page bind is the first thing after it. For the same uneven frames as WINDOW_AT_ONCE. In a test on the card it did not help. Off: none."),
+    b(Id::WindowPaced, "WINDOW_PACED", true,
+        "Unless the driver has the screen alone, a picture goes to the window only when the card is done with the one before it. With the screen alone the driver waits there at each frame and the frames are even. In a window it lets that wait pile up and takes it at once in whatever call comes next, which with WINDOW_AT_ONCE is the present itself: frames of 2 ms and of 180 ms while the camera turns and pages are bound (2026-12-31: p95 2.4 times the mean with binds, 1.1 without, 1.26 with the screen alone). Not played yet: compare p95-ms with the mean in the log line 'oldwolf title frame timing'. Off: two pictures may be on their way."),
+    b(Id::FsrShort, "FSR_SHORT", true,
+        "FSR's two dearest passes in fewer steps, with the same picture bit by bit in a test on the card. The four weights of a row of its history filter are found once instead of anew in each of the four rows (1.24 to 1.04 ms on an RX 580 at 1920x1080), and the lights it compares with the last frame's stay in registers instead of the card's memory (1.04 to 0.18 ms). Off: AMD's modules."),
+    b(Id::DirectMarksExpand, "DIRECT_MARKS_EXPAND", true,
+        "Match swapped OpLogicalNot/OpGroupNonUniformElect residency-mark sequences (fixing 94 world_marks PSes), deduplicate dominated same-slot marks on mesh/draw PSes, and extend direct marks to hot world PSes from dumps 2-5 and 7817. Off: use original build-243 direct marks."),
+    b(Id::LightHistoryOpt, "LIGHT_HISTORY_OPT", true,
+        "Use the RX 580 card-proven 13-fetch bit-exact 7dc3d9d5da33c639 pack64 pipeline (62 VGPRs, 4 waves/SIMD vs 79 VGPRs, 3 waves/SIMD; +5.2% on RX 580, 0 byte diffs) with full buffer_views bounds. Off: use the standard build-243 clean4 pack64 pipeline."),
+    b(Id::TiledLightOpt, "TILED_LIGHT_OPT", true,
+        "On tiled lighting pixel shaders (vs=25ebc92075b62822), remove the mathematically unreachable 1024-iteration guard on the 32-bit bitmask inner light loop and simplify dominated compound EXEC-mask boolean tautologies inside the inner loop. Off: keep original tiled lighting SPIR-V."),
+    Def { id: Id::LookStyle, name: "LOOK_STYLE", kind: Kind::Int { default: 0, min: 0, max: 5, step: 1, trim: true, clamp: true }, startup_only: false,
+        desc: "A ready look for the finished picture of the world, drawn in place of the copy to the window; the interface stays as it is. 0: the console's picture, 1: Cinema, 2: Vivid, 3: Vice, 4: Clear, 5: Night. Page LOOK of the menu." },
+    Def { id: Id::LookStylePower, name: "LOOK_STYLE_POWER", kind: Kind::Int { default: 100, min: 0, max: 150, step: 10, trim: true, clamp: true }, startup_only: false,
+        desc: "How much of LOOK_STYLE there is, in percent." },
+    Def { id: Id::LookBrightness, name: "LOOK_BRIGHTNESS", kind: Kind::Int { default: 0, min: -100, max: 100, step: 10, trim: true, clamp: true }, startup_only: false,
+        desc: "Brightness of the whole picture. On top of LOOK_STYLE; 0: as the look has it." },
+    Def { id: Id::LookContrast, name: "LOOK_CONTRAST", kind: Kind::Int { default: 0, min: -100, max: 100, step: 10, trim: true, clamp: true }, startup_only: false,
+        desc: "Distance between dark and light. On top of LOOK_STYLE; 0: as the look has it." },
+    Def { id: Id::LookShadows, name: "LOOK_SHADOWS", kind: Kind::Int { default: 0, min: -100, max: 100, step: 10, trim: true, clamp: true }, startup_only: false,
+        desc: "Opens the dark places; under 0 they get darker. Black stays black. On top of LOOK_STYLE; 0: as the look has it." },
+    Def { id: Id::LookColour, name: "LOOK_COLOUR", kind: Kind::Int { default: 0, min: -100, max: 100, step: 10, trim: true, clamp: true }, startup_only: false,
+        desc: "Strength of colours, pale ones most and skin little. -100: black and white. On top of LOOK_STYLE; 0: as the look has it." },
+    Def { id: Id::LookClarity, name: "LOOK_CLARITY", kind: Kind::Int { default: 0, min: -100, max: 100, step: 10, trim: true, clamp: true }, startup_only: false,
+        desc: "Depth of surfaces and shapes, without halos at edges. On top of LOOK_STYLE; 0: as the look has it." },
+    Def { id: Id::LookSharpness, name: "LOOK_SHARPNESS", kind: Kind::Int { default: 0, min: -100, max: 100, step: 10, trim: true, clamp: true }, startup_only: false,
+        desc: "Sharpness of edges; under 0 they get softer. On top of LOOK_STYLE; 0: as the look has it." },
+    Def { id: Id::LookWarmth, name: "LOOK_WARMTH", kind: Kind::Int { default: 0, min: -100, max: 100, step: 10, trim: true, clamp: true }, startup_only: false,
+        desc: "Over 0 towards the evening sun, under 0 towards blue. On top of LOOK_STYLE; 0: as the look has it." },
+    Def { id: Id::LookTint, name: "LOOK_TINT", kind: Kind::Int { default: 0, min: -100, max: 100, step: 10, trim: true, clamp: true }, startup_only: false,
+        desc: "Over 0 towards pink, under 0 towards green. On top of LOOK_STYLE; 0: as the look has it." },
+    Def { id: Id::LookVignette, name: "LOOK_VIGNETTE", kind: Kind::Int { default: 0, min: -100, max: 100, step: 10, trim: true, clamp: true }, startup_only: false,
+        desc: "Over 0 the corners get darker; under 0 it takes away what the look has of it. On top of LOOK_STYLE; 0: as the look has it." },
+    b(Id::ScreenshotKey, "SCREENSHOT_KEY", true,
+        "F7 in the game keeps the picture in the window as a PNG on the desktop and on the clipboard, with the interface and our displays. Off: F7 does nothing here."),
+    b(Id::BoundBaseClamp, "BOUND_BASE_CLAMP", true,
+        "On compute programs with set 1 (no PhysicalStorageBuffer), clamp each proven push-constant descriptor table base once to LIMIT - K_max instead of clamping every base + K individually, using 512 reserved null guard slots at the top of each descriptor table. Off: byte-for-byte build-245 bounds."),
+    b(Id::QuadShuffleOpt, "QUAD_SHUFFLE_OPT", false,
+        "Off by default: the RX 580 driver (25.8.1) makes the same code from both forms. On compute programs, lower proven quad-exchange LUT and intra-half XOR (1..=31) OpGroupNonUniformShuffle sites to native OpGroupNonUniformQuadSwap and OpGroupNonUniformShuffleXor. Off: keep emulated OpGroupNonUniformShuffle."),
+    b(Id::MeshListsGrow, "MESH_LISTS_GROW", false,
+        "Room for the commands of a list of meshlets whose length only the card knows is guessed from the mesh, 1,024 to 16 for each of its meshlets. Of a small mesh in many copies the rest was not drawn: on a roof in the city the shadow pass asked for 2,652 and got 2,048. On: a shader of which the card cut a list short has room for the next power of two from the next frame on. Off: the guess stays."),
+    b(Id::RootSpansRo, "ROOT_SPANS_RO", false,
+        "Extend the per-recorder Spans fast path in resolve_push_with_spans to read-only root SRVs and device-owned root CBVs/SRVs, avoiding per-draw exact-address RO_ROOT_CACHE misses and global buffer/ViewMap locks."),
+    b(Id::GroupDrawsFast, "GROUP_DRAWS_FAST", false,
+        "Reuse thread-local scratch buffers and avoid per-pass SipHash HashMaps in GROUP_DRAWS pass reordering. Produces the exact same draw permutation."),
+    Def {
+        id: Id::OpusReuseMib,
+        name: "OPUS_REUSE_MIB",
+        kind: Kind::Int { default: 0, min: 0, max: 512, step: 32, trim: true, clamp: true },
+        startup_only: false,
+        desc: "Memory for sound that was decoded a moment ago. The title plays the same loops and shots over and over: a third to two thirds of all sound packets were decoded just before, and while driving the decoder takes a third of a core. On: such a packet is copied. 0: every packet is decoded.",
+    },
+    b(Id::PresentReady, "PRESENT_READY", false,
+        "Submit the window blit without sparse page binds, use immediate presentation when fullscreen is shared with the desktop, and return from present when seven eighths of the frame's batches are done. Keeps every frame on the same GPU completion phase (eliminating 2x/3ms double-frame jumps caused by WDDM draining waiting sparse binds in submit or present) and cuts one frame of GPU queue latency. Off: return after waiting on the previous frame as before."),
+    Def {
+        id: Id::DrawTablesAtOnce,
+        name: "DRAW_TABLES_AT_ONCE",
+        kind: Kind::Int { default: 0, min: 0, max: 127, step: 1, trim: true, clamp: true },
+        startup_only: false,
+        desc: "Core 2, with CORE2_DEFER_DRAWS: an image view says itself which descriptor slots it may be in, so that recorders do not wait for the locks of lists, image views go into slots in a row with their page held, and the maps of a segment start with the room the last one needed. Measured in a bench of a city drive only, not in the game. 0: as before. 1: all of it. 16, 32 (with 16) and 64: these parts alone, for tests.",
+    },
 ];
 
 pub(crate) const fn def(id: Id) -> &'static Def {
@@ -1229,6 +1335,19 @@ pub(crate) fn on(id: Id) -> bool {
 pub(crate) fn int(id: Id) -> i64 {
     VALUES[id as usize].load(Relaxed)
 }
+
+/// `DRAW_TABLES_AT_ONCE`: all of it, or some of the parts below.
+pub(crate) fn at_once(part: i64) -> bool {
+    let value = int(Id::DrawTablesAtOnce);
+    value == 1 || value & part != 0
+}
+
+/// An image view says itself which slots it may be in, and no list does.
+pub(crate) const AT_ONCE_LISTS: i64 = 16;
+/// Image views of slots in a row are written with their page held. Only with [`AT_ONCE_LISTS`].
+pub(crate) const AT_ONCE_IMAGES: i64 = 32;
+/// What a segment keeps of its images has the room the last one needed.
+pub(crate) const AT_ONCE_ROOM: i64 = 64;
 
 pub(crate) fn source(id: Id) -> Source {
     Source::from_u8(SOURCES[id as usize].load(Relaxed))
@@ -1321,6 +1440,7 @@ pub(crate) fn snapshot() -> [i64; COUNT] {
 // Changes, frame boundary, trail
 
 struct Pending {
+    disarm_capture: bool,
     id: Id,
     value: i64,
     source: Source,
@@ -1350,7 +1470,7 @@ pub(crate) fn request(id: Id, value: i64, source: Source) -> Result<(), Refused>
     }
     let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     pending.retain(|p| p.id != id);
-    pending.push(Pending { id, value, source });
+    pending.push(Pending { id, value, source, disarm_capture: false });
     HAS_PENDING.store(true, Relaxed);
     Ok(())
 }
@@ -1462,12 +1582,15 @@ fn tell() {
     victory_hle::modules::kept::ADAPTIVE_RESERVE.store(on(Id::LoadsAdaptiveReserve), Relaxed);
     victory_hle::modules::kept::MIB.store(int(Id::LoadsKept).clamp(0, i64::from(victory_hle::modules::kept::MOST_MIB)) as u32, Relaxed);
     victory_hle::modules::dstorage::READERS_AT_ONCE.store(int(Id::LoadReaders).clamp(0, 32) as u8, Relaxed);
+    #[cfg(windows)]
+    victory_hle::modules::hdd::MODE.store(int(Id::HddMode).clamp(0, 2) as u8, Relaxed);
     victory_hle::modules::xmem::MAP_SHORT.store(int(Id::MapShort).clamp(0, 3) as u8, Relaxed);
     victory_hle::modules::dstorage::BEHIND_TITLE.store(
         dstorage_behind_level(int(Id::TitleFirst), int(Id::LoadsBehind), on(Id::PrioritySafe)),
         Relaxed,
     );
     victory_hle::modules::apu::PRIORITY.store(int(Id::OpusPriority).clamp(0, 3) as u8, Relaxed);
+    victory_hle::modules::apu::ROOM_MIB.store(int(Id::OpusReuseMib).clamp(0, 512) as u32, Relaxed);
     victory_hle::modules::xgamesave::BEHIND.store(on(Id::SaveBehind), Relaxed);
     victory_loader::recomp::turn::SLEEPS.store(u8::from(on(Id::TurnSleeps)), Relaxed);
     crate::title_look::tell();
@@ -1498,6 +1621,16 @@ fn game_first(want: bool) {
     }
 }
 
+// A queued user selection takes precedence over the previous worker.
+pub(crate) fn disarm_tiny_capture() {
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if !pending.iter().any(|p| p.id == Id::TinyCapture && p.value != int(Id::TinyCapture)) {
+        pending.retain(|p| p.id != Id::TinyCapture);
+        pending.push(Pending { id: Id::TinyCapture, value: 0, source: Source::Code, disarm_capture: true });
+        HAS_PENDING.store(true, Relaxed);
+    }
+}
+
 fn apply_pending(frame: u64) {
     let changes = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
     let mut changed = false;
@@ -1507,7 +1640,9 @@ fn apply_pending(frame: u64) {
             continue;
         }
         if p.id == Id::TinyCapture {
-            crate::direct::graphics::native::tiny_capture::reset();
+            if !crate::direct::graphics::native::tiny_capture::reset(p.disarm_capture) {
+                continue;
+            }
         }
         slot.store(p.value, Relaxed);
         SOURCES[p.id as usize].store(p.source as u8, Relaxed);
@@ -1992,6 +2127,29 @@ fn ab_tick(now: Instant) {
 #[cfg(test)]
 pub(crate) fn set_for_test(id: Id, value: i64) {
     VALUES[id as usize].store(value, Relaxed);
+}
+
+/// `OLDWOLF_TEST_SWITCHES=NAME=VALUE,...`: all tests of a run start with these,
+/// and not at the defaults. Most tests never read the environment ([`init`]).
+#[cfg(all(test, windows))]
+mod for_all_tests {
+    extern "C" fn start() {
+        let Ok(text) = std::env::var("OLDWOLF_TEST_SWITCHES") else { return };
+        for one in text.split(',') {
+            let pair = one.split_once('=').and_then(|(name, value)| Some((super::find(name)?, value.parse().ok()?)));
+            let Some((id, value)) = pair else {
+                eprintln!("OLDWOLF_TEST_SWITCHES: no switch {one}");
+                std::process::exit(3);
+            };
+            super::set_for_test(id, value);
+            println!("all tests with {one}");
+        }
+    }
+
+    /// The system runs it before the first test.
+    #[used]
+    #[unsafe(link_section = ".CRT$XCU")]
+    static START: extern "C" fn() = start;
 }
 
 #[cfg(test)]

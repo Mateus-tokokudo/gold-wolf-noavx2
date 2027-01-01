@@ -56,6 +56,7 @@ mod image;
 mod image_memory;
 #[cfg(windows)]
 mod live;
+mod look;
 #[cfg(windows)]
 mod loading;
 mod log;
@@ -83,6 +84,7 @@ mod record;
 mod safe_read;
 #[cfg(windows)]
 mod shader_layout;
+mod shot;
 #[cfg(windows)]
 mod signature;
 #[cfg(windows)]

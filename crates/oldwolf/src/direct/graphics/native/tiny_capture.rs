@@ -19,14 +19,54 @@ mod publish;
 #[path = "tiny_trace.rs"]
 mod trace;
 
-const DEST: &str = r"C:\gold-wolf\.ow-shrink-stage\tiny-0a2ea81c";
 const LIMIT: u64 = 512 << 20;
-const VS: &str = "0a2ea81ca59d6510";
-const PS: &str = "19acd330dacc8f32";
-const PAIR: &str = "vs=0a2ea81ca59d6510 ps=19acd330dacc8f32";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::direct) struct Pair {
+    pub vs: u64,
+    pub ps: u64,
+}
+pub(in crate::direct) const PAIRS: [Pair; 5] = [
+    Pair {
+        vs: 0x0a2ea81ca59d6510,
+        ps: 0x19acd330dacc8f32,
+    },
+    Pair {
+        vs: 0xadc5c689b0552cc2,
+        ps: 0x64ea0f3428db6a24,
+    },
+    Pair {
+        vs: 0x321d411b20a35ef9,
+        ps: 0x4e1ca5001eccbd27,
+    },
+    Pair {
+        vs: 0xb7a81f5b96f4ca93,
+        ps: 0x43e24028d4a1faef,
+    },
+    Pair {
+        vs: 0xadb3ace598f95ee2,
+        ps: 0x84fa3f0e36ec63f4,
+    },
+];
+impl Pair {
+    fn selected(row: i64) -> Option<Self> {
+        PAIRS
+            .get(usize::try_from(row).ok()?.checked_sub(1)?)
+            .copied()
+    }
+    pub(in crate::direct) fn name(self) -> String {
+        format!("vs={:016x} ps={:016x}", self.vs, self.ps)
+    }
+    fn dest(self) -> std::path::PathBuf {
+        Path::new(r"C:\gold-wolf\.ow-shrink-stage")
+            .join(format!("tiny-{:016x}-{:016x}", self.vs, self.ps))
+    }
+}
+
 const PIXELS: u64 = 1280 * 720;
 const FRAME: u64 = PIXELS * 29;
-const MAX_TRIES: usize = 12;
+/// Most jobs of a pair are under 1,024 triangles, and their size is only known afterwards.
+const MAX_TRIES: usize = 80;
 const MAX_FRAMES: u64 = 600;
 type Slots = Vec<(u32, u32)>;
 type Chunk = (Span<usize>, u64, Vec<u64>);
@@ -61,9 +101,11 @@ struct Code {
 #[derive(Default)]
 pub(super) struct Binaries(Mutex<BTreeMap<u64, Arc<Code>>>);
 pub(super) fn binaries(vs: &[u8; 32], ps: Option<&[u8; 32]>) -> Option<Box<Binaries>> {
-    (vs.starts_with(&0x0a2ea81ca59d6510u64.to_be_bytes())
-        && ps.is_some_and(|h| h.starts_with(&0x19acd330dacc8f32u64.to_be_bytes())))
-    .then(Box::default)
+    let ps = ps?;
+    PAIRS
+        .iter()
+        .any(|p| vs.starts_with(&p.vs.to_be_bytes()) && ps.starts_with(&p.ps.to_be_bytes()))
+        .then(Box::default)
 }
 impl Binaries {
     pub(super) fn remember(
@@ -195,6 +237,7 @@ fn state(draw: &NativeDraw) -> Result<[u32; 23]> {
 
 #[derive(Default)]
 struct Session {
+    target: Option<Arc<Pair>>,
     stopped: bool,
     started: Option<u64>,
     last: Option<u64>,
@@ -209,22 +252,41 @@ struct Learned {
     code: Arc<Code>,
     trace: Arc<trace::Trace>,
     slots: Slots,
-    window: u32,
+    windows: Vec<u32>,
     state: [u32; 23],
 }
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
-pub(crate) fn reset() {
-    *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = None;
+pub(crate) fn reset(automatic: bool) -> bool {
+    let mut slot = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    if automatic && !slot.as_ref().is_some_and(|s| s.stopped) {
+        return false;
+    }
+    *slot = None;
+    true
 }
 static BUSY: AtomicBool = AtomicBool::new(false);
 
-fn stop(reason: &str) {
-    *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(Session {
-        stopped: true,
-        ..Session::default()
-    });
+impl Session {
+    // Pointer identity distinguishes even a quick off/on of the same row.
+    fn active(&self, target: &Arc<Pair>) -> bool {
+        !self.stopped && self.target.as_ref().is_some_and(|t| Arc::ptr_eq(t, target))
+    }
+}
+fn current(target: &Arc<Pair>) -> bool {
+    SESSION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|s| s.active(target))
+}
+fn stop(target: &Arc<Pair>, reason: &str) {
+    let mut slot = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = slot.as_mut().filter(|s| s.active(target)) else {
+        return;
+    };
+    s.stopped = true;
     eprintln!("oldwolf tiny capture | {reason} | TINY_CAPTURE=0");
-    let _ = live::request(Id::TinyCapture, 0, live::Source::Code);
+    live::disarm_tiny_capture();
 }
 
 struct Claim;
@@ -237,6 +299,7 @@ impl Drop for Claim {
 pub(super) struct Request {
     pub(super) index: usize,
     claim: Claim,
+    target: Arc<Pair>,
     learned: Option<Learned>,
 }
 
@@ -277,27 +340,33 @@ pub(super) fn select(
     let claim = Claim;
     let mut session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     let s = session.get_or_insert_with(Session::default);
+    let pair = Pair::selected(live::int(Id::TinyCapture))?;
+    let target = s.target.get_or_insert_with(|| Arc::new(pair)).clone();
+    if *target != pair {
+        return None;
+    }
     let start = *s.started.get_or_insert(frame);
     if s.stopped || s.last == Some(frame) {
         return None;
     }
     if frame.saturating_sub(start) >= MAX_FRAMES
         || s.attempt >= MAX_TRIES
-        || (s.attempt == 0 && Path::new(DEST).exists())
+        || (s.attempt == 0 && target.dest().exists())
     {
         let message = format!(
             "no publication, no complete matching indexed job, attempts={}, elapsed frames={}, destination exists={}",
             s.attempt,
             frame.saturating_sub(start),
-            Path::new(DEST).exists()
+            target.dest().exists()
         );
         drop(session);
-        stop(&message);
+        stop(&target, &message);
         return None;
     }
+    let name = target.name();
     let mut candidates = Vec::new();
     for (i, d) in draws.iter().enumerate() {
-        if d.program.name != PAIR || prep.skipped[i] {
+        if d.program.name != name.as_str() || prep.skipped[i] {
             continue;
         }
         let (Some(m), Some(job)) = (&d.mesh, &prep.items[i]) else {
@@ -331,7 +400,7 @@ pub(super) fn select(
     s.attempt += 1;
     s.last = Some(frame);
     eprintln!(
-        "oldwolf tiny capture | frame={frame} attempt={} index={index} candidates={} learned={}",
+        "oldwolf tiny capture | {name} frame={frame} attempt={} index={index} candidates={} learned={}",
         s.attempt,
         candidates.len(),
         s.learned.is_some()
@@ -339,21 +408,24 @@ pub(super) fn select(
     Some(Request {
         index,
         claim,
+        target,
         learned: s.learned.take(),
     })
 }
 
-fn retry(why: &str, learned: Option<Learned>) {
+fn retry(target: &Arc<Pair>, why: &str, learned: Option<Learned>) {
     eprintln!("oldwolf tiny capture | no files published | {why}");
     let mut slot = SESSION.lock().unwrap_or_else(|e| e.into_inner());
-    let s = slot.get_or_insert_with(Session::default);
+    let Some(s) = slot.as_mut().filter(|s| s.active(target)) else {
+        return;
+    };
     if learned.is_none() {
         s.skip += 1;
     }
     s.learned = learned;
     if s.attempt >= MAX_TRIES {
         drop(slot);
-        stop("attempt limit");
+        stop(target, "attempt limit");
     }
 }
 
@@ -447,15 +519,20 @@ impl Copies {
         let spec = view.spec;
         let installed = view.installed_view().context("no resident sampled view")?;
         ensure!(
-            installed.handle == view.handle() && !view.writable && view.is_resident(),
+            installed.handle == view.handle() && view.is_resident(),
             "unresolved fallback, tail or stand-in"
         );
         let image = &installed.image;
         let r = spec.range;
         let array = spec.kind == vk::ImageViewType::TYPE_2D_ARRAY;
+        let one = spec.kind == vk::ImageViewType::TYPE_1D;
+        let writable = view.writable;
         ensure!(
-            (array || spec.kind == vk::ImageViewType::TYPE_2D)
-                && image.kind == vk::ImageType::TYPE_2D
+            ((one && image.kind == vk::ImageType::TYPE_1D)
+                || ((array || spec.kind == vk::ImageViewType::TYPE_2D)
+                    && image.kind == vk::ImageType::TYPE_2D))
+                && (!writable
+                    || (!one && !array && image.usage.contains(vk::ImageUsageFlags::STORAGE)))
                 && image.samples == vk::SampleCountFlags::TYPE_1
                 && r.aspect_mask == Aspect::COLOR
                 && image.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC),
@@ -548,12 +625,31 @@ impl Copies {
         for region in &mut regions {
             region.buffer_offset += data.start as u64;
         }
+        if writable {
+            ensure!(
+                levels == 1 && image.format == spec.format,
+                "unsupported storage image"
+            );
+            let after = self.reserve(length)?;
+            let mut post = regions.clone();
+            post[0].buffer_offset = after.start as u64;
+            self.images.push((image.clone(), post, true));
+            self.files.insert(format!("after-image-{slot}.bin"), after);
+        }
         self.images.push((image.clone(), regions, false));
         self.files.insert(format!("image-{slot}.bin"), data);
-        Ok([slot, dxgi, width, height, levels, layers, array as u32])
+        Ok([
+            slot,
+            dxgi,
+            width,
+            height,
+            levels,
+            layers,
+            array as u32 | ((one as u32) << 1) | ((writable as u32) << 2),
+        ])
     }
 
-    fn resources(&mut self, draw: &NativeDraw, learned: &Learned, window: u32) -> Result<()> {
+    fn resources(&mut self, draw: &NativeDraw, learned: &Learned, windows: &[u32]) -> Result<()> {
         let device = &draw.device;
         let tables = device.views.read().unwrap_or_else(|e| e.into_inner());
         let b = tables.bindless.as_ref().context("missing set 0")?;
@@ -566,17 +662,23 @@ impl Copies {
         let table = self.buffer(records.handle, 0, records.size)?;
         self.files.insert("records.bin".into(), table);
         let (mut texels, mut textures, mut samplers) = (Vec::new(), Vec::new(), Vec::new());
+        let mut seen_images = BTreeMap::new();
         for &(old, mask) in &learned.slots {
-            // This pair has exactly one push window. Its number may change.
-            let slot = if old >= slots && old == learned.window {
-                window
+            // Root windows can move between the probe and capture.
+            let slot = if old >= slots {
+                let i = learned
+                    .windows
+                    .iter()
+                    .position(|&v| v == old)
+                    .context("unmapped root window")?;
+                *windows.get(i).context("changed push layout")?
             } else {
                 old
             };
             if mask & trace::STORAGE != 0 {
                 let (info, record) = if slot >= slots {
                     ensure!(
-                        slot == window && slot != slots,
+                        windows.contains(&slot) && slot > slots,
                         "unavailable root window {slot}"
                     );
                     let info = device
@@ -631,10 +733,27 @@ impl Copies {
                 self.files.insert(format!("texel-{slot}.bin"), r);
                 texels.extend([slot, fmt.as_raw() as u32]);
             }
-            if mask & trace::TEXTURE != 0 {
+            if mask & (trace::TEXTURE | trace::UAV) != 0 {
                 let view = b
                     .image_at(slot)
                     .with_context(|| format!("missing image {slot}"))?;
+                let write = mask & trace::UAV != 0;
+                ensure!(
+                    view.writable == write && (!write || mask & trace::TEXTURE == 0),
+                    "ambiguous view {slot}"
+                );
+                let image = view.installed_view().context("missing view")?.image.image;
+                ensure!(
+                    !draw
+                        .colors
+                        .iter()
+                        .chain(draw.depth.iter())
+                        .any(|a| a.image_arc().image == image),
+                    "attachment alias"
+                );
+                if let Some(previous) = seen_images.insert(image, write) {
+                    ensure!(!write && !previous, "storage image alias");
+                }
                 self.sampled_records.push((slot, view.descriptor_words()));
                 textures.extend(
                     self.texture(slot, &view)
@@ -717,6 +836,7 @@ fn region(
 }
 
 struct Snapshot {
+    target: Arc<Pair>,
     copies: Copies,
     staging: Buffer,
     cap: u32,
@@ -727,7 +847,7 @@ struct Snapshot {
     code: Arc<Code>,
     layout: vk::PipelineLayout,
     key: u64,
-    window: u32,
+    windows: Vec<u32>,
     pipe: vk::Pipeline,
     valid: bool,
     push: [u32; 32],
@@ -752,7 +872,7 @@ impl Request {
                 inner: Mutex::new(Some((self.claim, snapshot))),
             })),
             Err(e) => {
-                retry(&format!("frame={frame} prepare {e:#}"), None);
+                retry(&self.target, &format!("frame={frame} prepare {e:#}"), None);
                 None
             }
         }
@@ -776,7 +896,7 @@ impl Request {
             .context("missing prepared mesh")?;
         let p = &draw.program;
         let r = &p.vk.recipe;
-        let pipe = p.current_pipeline().context("pipeline pending")?;
+        let pipe = draw.select_draw_pipeline(p.current_pipeline().context("pipeline pending")?);
         let code = r
             .tiny
             .as_ref()
@@ -794,17 +914,20 @@ impl Request {
             .context("missing set 1")?;
         let mut push = [0; 32];
         push[..draw.push.len()].copy_from_slice(&draw.push);
-        let mut windows = draw.program.stages.iter().flat_map(|s| {
-            s.push
-                .iter()
-                .filter(|w| w.root == victory_shader::native::RootType::Descriptor && w.dword == 2)
-                .map(move |w| (w.index + s.base) as usize)
-        });
-        let window = windows
-            .next()
-            .and_then(|i| push.get(i).copied())
-            .unwrap_or(0);
-        ensure!(windows.next().is_none(), "more than one root window");
+        let windows: Vec<u32> = draw
+            .program
+            .stages
+            .iter()
+            .flat_map(|s| {
+                s.push
+                    .iter()
+                    .filter(|w| {
+                        w.root == victory_shader::native::RootType::Descriptor && w.dword == 2
+                    })
+                    .map(move |w| (w.index + s.base) as usize)
+            })
+            .map(|i| push.get(i).copied().context("window push index"))
+            .collect::<Result<_>>()?;
         let key = topology_key(draw.mesh.as_ref().unwrap()).context("topology has no address")?;
         let scratch = prep.scratch.handle;
         let guard = prep
@@ -821,10 +944,12 @@ impl Request {
             .map(|(buf, off)| copies.buffer(buf, off, 4))
             .transpose()?;
         let commands = copies.buffer(commands, at, u64::from(cap.min(65535)) * 20)?;
-        let previous = self
-            .learned
-            .as_ref()
-            .filter(|l| l.layout == draw.layout && l.state == state && Arc::ptr_eq(&l.code, &code));
+        let previous = self.learned.as_ref().filter(|l| {
+            l.trace.groups >= cap.min(65535)
+                && l.layout == draw.layout
+                && l.state == state
+                && Arc::ptr_eq(&l.code, &code)
+        });
         let slots = draw
             .device
             .views
@@ -845,10 +970,10 @@ impl Request {
         let trace = if let Some(l) = previous {
             l.trace.clone()
         } else {
-            trace::Trace::new(draw, &code, slots)?
+            trace::Trace::new(draw, &code, slots, cap.min(65535))?
         };
         let indices = if let Some(l) = previous {
-            copies.resources(draw, l, window)?;
+            copies.resources(draw, l, &windows)?;
             copies.attachments(draw, false)?;
             copies.attachments(draw, true)?;
             Some(copies.buffer(indices.handle, 0, indices.size)?)
@@ -864,8 +989,9 @@ impl Request {
         let vs_marks = trace::instructions(&code.vs[5..])
             .filter(|w| w[0] as u16 == 241)
             .count();
+        let name = self.target.name();
         let info = format!(
-            "frame={frame}\njob={}\nprogram={PAIR}\npipeline={:x}\nvk_key={}\nflags={:#x}\nvs_source={:?}\nps_source={:?}\nvertex_usage={}\nvertex_usage_v2={}\nvs_atomic_or={vs_marks}\ndirect_marks={}\nearly_z={}\ndepth_hiz={}\nv4_bound={}\nviews={slots}\nguard_bytes={}\npush_words={}\n",
+            "frame={frame}\njob={}\nprogram={name}\npipeline={:x}\nvk_key={}\nflags={:#x}\nvs_source={:?}\nps_source={:?}\nvertex_usage={}\nvertex_usage_v2={}\nvs_atomic_or={vs_marks}\ndirect_marks={}\nearly_z={}\ndepth_hiz={}\nv4_bound={}\nviews={slots}\nguard_bytes={}\npush_words={}\n",
             self.index,
             pipe.as_raw(),
             blake3::Hash::from_bytes(r.vk_key),
@@ -893,6 +1019,7 @@ impl Request {
         copies.emit(&gpu.device, cmd, &staging, false);
         trace.record(cmd, draw, mesh, scratch, guard, set1);
         Ok(Snapshot {
+            target: self.target.clone(),
             pipe,
             valid: false,
             copies,
@@ -905,7 +1032,7 @@ impl Request {
             code,
             layout: draw.layout,
             key,
-            window,
+            windows,
             push,
             state,
             info,
@@ -914,14 +1041,14 @@ impl Request {
 }
 
 impl Pending {
-    pub(super) fn after(&self, d: &ash::Device, cmd: vk::CommandBuffer, draw: &NativeDraw) {
+    pub(super) fn after(&self, d: &ash::Device, cmd: vk::CommandBuffer, bound: vk::Pipeline) {
         if let Some((_, s)) = self
             .inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_mut()
         {
-            s.valid = draw.program.current_pipeline() == Some(s.pipe);
+            s.valid = bound == s.pipe;
             if s.indices.is_some() {
                 s.copies.emit(d, cmd, &s.staging, true);
             }
@@ -931,12 +1058,13 @@ impl Pending {
         let Some((claim, s)) = self.inner.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
         };
+        let target = s.target.clone();
         if !gpu_done {
-            stop("GPU work not completed");
+            stop(&target, "GPU work not completed");
             return;
         }
         if !s.valid {
-            retry("pipeline changed during recording", None);
+            retry(&target, "pipeline changed during recording", None);
             return;
         }
         // Keep retirement independent of hashing, disk writes and NTFS commit.
@@ -944,15 +1072,15 @@ impl Pending {
             .name("tiny-snapshot".into())
             .spawn(move || {
                 let _claim = claim;
-                if !live::on(Id::TinyCapture) {
+                if !current(&s.target) {
                     return;
                 }
                 if let Err(e) = s.finish() {
-                    retry(&format!("{e:#}"), None);
+                    retry(&s.target, &format!("{e:#}"), None);
                 }
             })
         {
-            stop(&format!("worker unavailable {e}"))
+            stop(&target, &format!("worker unavailable {e}"))
         }
     }
 }
@@ -1027,6 +1155,7 @@ impl Snapshot {
                 format!("new descriptor slot={slot} mask={mask:#x}, taking a fresh snapshot")
             };
             retry(
+                &self.target,
                 &why,
                 Some(Learned {
                     key: self.key,
@@ -1034,7 +1163,7 @@ impl Snapshot {
                     code: self.code.clone(),
                     trace: self.trace.clone(),
                     slots,
-                    window: self.window,
+                    windows: self.windows.clone(),
                     state: self.state,
                 }),
             );
@@ -1088,7 +1217,7 @@ impl Snapshot {
         }
         // Indexed jobs have no replay vertex stream.
         let capture = MeshInputCapture {
-            shader_hash: VS.to_owned(),
+            shader_hash: format!("{:016x}", self.target.vs),
             replay: Replay {
                 vertices: 128,
                 primitives: 128,
@@ -1099,12 +1228,20 @@ impl Snapshot {
             buffers,
         }
         .encode();
-        files.insert(format!("{VS}.owmc"), &capture);
+        files.insert(format!("{:016x}.owmc", self.target.vs), &capture);
+        let positions = self.trace.positions(groups)?;
+        for (g, cmd) in draws.chunks_exact(20).enumerate() {
+            for &v in &indices[g * 384..g * 384 + word(cmd) as usize] {
+                let at = (128 * g + v as usize) * 20;
+                ensure!(word(&positions[at + 16..]) == 1, "missing vertex {g}/{v}");
+            }
+        }
+        files.insert("positions.bin".into(), positions);
         files.insert("draws.bin".into(), &draws);
         files.insert("indices.bin".into(), &indices);
         files.insert("state.bin".into(), raw(&self.state));
         files.insert("vs.spv".into(), raw(&self.code.vs));
-        files.insert(format!("{PS}.spv"), raw(&self.code.ps));
+        files.insert(format!("{:016x}.spv", self.target.ps), raw(&self.code.ps));
         files.insert("driver-vs.spv".into(), raw(&self.code.driver_vs));
         files.insert("driver-ps.spv".into(), raw(&self.code.driver_ps));
         let mut manifest = format!(
@@ -1121,14 +1258,19 @@ impl Snapshot {
             )?;
         }
         files.insert("manifest.txt".into(), manifest.as_bytes());
-        if !live::on(Id::TinyCapture) {
+        if !current(&self.target) {
             return Ok(());
         }
-        match publish::write(&files) {
-            Ok(bytes) => stop(&format!(
-                "saved {DEST} bytes={bytes} groups={groups} triangles={tris}"
-            )),
-            Err(e) => stop(&format!("no package {e:#}")),
+        let dest = self.target.dest();
+        match publish::write(&dest, &files) {
+            Ok(bytes) => stop(
+                &self.target,
+                &format!(
+                    "saved {} bytes={bytes} groups={groups} triangles={tris}",
+                    dest.display()
+                ),
+            ),
+            Err(e) => stop(&self.target, &format!("no package {e:#}")),
         }
         Ok(())
     }
@@ -1137,6 +1279,34 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiny_capture_cpu_selection() {
+        let mut dirs = std::collections::HashSet::new();
+        assert!(Pair::selected(0).is_none() && Pair::selected(6).is_none());
+        for (i, pair) in PAIRS.into_iter().enumerate() {
+            let row = i as i64 + 1;
+            assert_eq!(
+                live::parse_value(live::def(Id::TinyCapture).kind, &row.to_string()),
+                Some(row)
+            );
+            assert_eq!(Pair::selected(row), Some(pair));
+            assert!(dirs.insert(pair.dest()));
+            let (mut vs, mut ps) = ([0; 32], [0; 32]);
+            vs[..8].copy_from_slice(&pair.vs.to_be_bytes());
+            ps[..8].copy_from_slice(&pair.ps.to_be_bytes());
+            assert!(binaries(&vs, Some(&ps)).is_some());
+            ps[7] ^= 1;
+            assert!(binaries(&vs, Some(&ps)).is_none());
+            let target = Arc::new(pair);
+            let s = Session {
+                target: Some(target.clone()),
+                ..Session::default()
+            };
+            assert!(s.active(&target));
+            assert!(!s.active(&Arc::new(pair)));
+        }
+    }
 
     #[test]
     fn tiny_capture_cpu_contract() -> Result<()> {
@@ -1183,43 +1353,65 @@ mod tests {
             let bytes = std::fs::read(Path::new(&path).join(format!("{name}.spv")))?;
             Ok(bytes.chunks_exact(4).map(word).collect())
         };
-        let (vs, ps) = (module(VS)?, module(PS)?);
-        let mut variants = vec![("raw", vs.clone(), ps.clone())];
-        let (mut a, mut b) = (vs.clone(), ps.clone());
-        if vertex_usage::apply(&mut a, &mut b).is_some() {
-            variants.push(("usage", a, b));
-        }
-        let (mut a, mut b) = (vs, ps);
-        if vertex_usage::apply_v2(&mut a, &mut b).is_some() {
-            variants.push(("usage-v2", a, b));
-        }
-        for (variant, vs, ps) in variants {
-            for (name, mut w) in [(VS, vs), (PS, ps)] {
-                for bound in [false, true] {
-                    if bound {
-                        crate::buffer_views::bound_tables(
-                            &mut w,
-                            crate::direct::bindless::CANONICAL_VIEWS,
-                            crate::direct::bindless::SAMPLER_SLOTS,
+        for pair in PAIRS {
+            let (v, p) = (format!("{:016x}", pair.vs), format!("{:016x}", pair.ps));
+            let (vs, ps) = (module(&v)?, module(&p)?);
+            let mut variants = vec![("raw", vs.clone(), ps.clone())];
+            let (mut a, mut b) = (vs.clone(), ps.clone());
+            if vertex_usage::apply(&mut a, &mut b).is_some() {
+                variants.push(("usage", a, b));
+            }
+            let (mut a, mut b) = (vs, ps);
+            if vertex_usage::apply_v2(&mut a, &mut b).is_some() {
+                variants.push(("usage-v2", a, b));
+            }
+            for (variant, vs, ps) in variants {
+                for (name, mut w) in [(&v, vs), (&p, ps)] {
+                    for bound in [false, true] {
+                        if bound {
+                            crate::buffer_views::bound_tables(
+                                &mut w,
+                                crate::direct::bindless::CANONICAL_VIEWS,
+                                crate::direct::bindless::SAMPLER_SLOTS,
+                            );
+                        }
+                        if name == &v && bound {
+                            let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+                                .join("src/direct/mesh/tiny_slice.py");
+                            for count in [false, true] {
+                                let mut cmd = Command::new("py");
+                                cmd.arg("-3").arg(&script).arg("-");
+                                if count {
+                                    cmd.arg("--count");
+                                }
+                                let mut child =
+                                    cmd.stdin(Stdio::piped()).stdout(Stdio::null()).spawn()?;
+                                child.stdin.take().unwrap().write_all(raw(&w))?;
+                                ensure!(
+                                    child.wait()?.success(),
+                                    "invalid slice {name} {variant} count={count}"
+                                );
+                            }
+                        }
+                        let output =
+                            trace::traced(&w, crate::direct::bindless::CANONICAL_VIEWS, 64)?;
+                        let mut child = Command::new("spirv-val")
+                            .args(["--target-env", "vulkan1.3", "--skip-block-layout", "-"])
+                            .stdin(Stdio::piped())
+                            .spawn()?;
+                        child.stdin.take().unwrap().write_all(raw(&output))?;
+                        ensure!(
+                            child.wait()?.success(),
+                            "invalid probe {name} bound={bound}"
+                        );
+                        eprintln!(
+                            "validated probe {variant} {name} bound={bound} atomic_or={} bytes={}",
+                            trace::instructions(&w[5..])
+                                .filter(|i| i[0] as u16 == 241)
+                                .count(),
+                            output.len() * 4
                         );
                     }
-                    let output = trace::traced(&w, crate::direct::bindless::CANONICAL_VIEWS)?;
-                    let mut child = Command::new("spirv-val")
-                        .args(["--target-env", "vulkan1.3", "--skip-block-layout", "-"])
-                        .stdin(Stdio::piped())
-                        .spawn()?;
-                    child.stdin.take().unwrap().write_all(raw(&output))?;
-                    ensure!(
-                        child.wait()?.success(),
-                        "invalid probe {name} bound={bound}"
-                    );
-                    eprintln!(
-                        "validated probe {variant} {name} bound={bound} atomic_or={} bytes={}",
-                        trace::instructions(&w[5..])
-                            .filter(|i| i[0] as u16 == 241)
-                            .count(),
-                        output.len() * 4
-                    );
                 }
             }
         }

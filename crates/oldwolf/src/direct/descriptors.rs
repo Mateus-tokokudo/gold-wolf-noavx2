@@ -222,6 +222,14 @@ impl BatchImages {
         Self { views: FastMap::default(), ready: reuse.then(Default::default) }
     }
 
+    /// Room for so many: the maps grow from nothing in every segment otherwise.
+    pub(super) fn reserve(&mut self, images: usize) {
+        self.views.reserve(images);
+        if let Some(ready) = &self.ready {
+            ready.borrow_mut().handles.reserve(images);
+        }
+    }
+
     /// The views of `reads` this command still has to prepare, each once.
     pub(super) fn pending(&self, device: &Device, reads: &[u64]) -> Vec<(u64, Arc<View>)> {
         let mut ready = self.ready.as_ref().map(|ready| ready.borrow_mut());
@@ -845,6 +853,8 @@ pub(super) struct View {
     waits_for: AtomicU64,
     stand_in: AtomicU64,
     hold: Mutex<hold::Hold>,
+    /// The slots it may be in.
+    pub(super) marks: super::bindless::Marks,
 }
 
 /// The view of a small picture that is there when the image is not, see
@@ -1207,6 +1217,11 @@ impl Attachment {
     #[cfg(test)]
     pub(super) fn test_color(resource: Ref<Resource>) -> Result<Arc<Self>> {
         Ok(Arc::new(attachment(resource, std::ptr::null(), false)?))
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_depth(resource: Ref<Resource>) -> Result<Arc<Self>> {
+        Ok(Arc::new(attachment(resource, std::ptr::null(), true)?))
     }
 
     fn clear_color_value(&self, color: [f32; 4]) -> vk::ClearColorValue {
@@ -1722,6 +1737,10 @@ impl BufferDescriptor {
 
     pub(super) fn is_writable(&self) -> bool {
         self.writable
+    }
+
+    pub(super) fn has_counter(&self) -> bool {
+        self.counter.is_some()
     }
 
     pub(super) fn counter_guest_range(&self) -> Option<(u64, u64)> {
@@ -3219,6 +3238,7 @@ fn image_view(
         waits_for: AtomicU64::new(0),
         stand_in: AtomicU64::new(0),
         hold: Mutex::default(),
+        marks: Default::default(),
     });
     image_views.insert(key, Arc::downgrade(&view));
     Ok(view)
@@ -3339,6 +3359,7 @@ pub(super) fn create_mip_view(
         waits_for: AtomicU64::new(0),
         stand_in: AtomicU64::new(0),
         hold: Mutex::default(),
+        marks: Default::default(),
     }))
 }
 

@@ -25,14 +25,18 @@ const SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/oldwolf_missed_refl
 /// `CS_ResolveScreenSpace`, by the first digits of its container's hash.
 pub(super) const PROGRAM: &str = "130d3d04172e5456";
 const ROOM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/oldwolf_missed_reflections_room.spv"));
-/// The light of the room, a color for each of the two pictures of light.
-const ROOM_BYTES: u64 = 32;
+/// The light of the room, a color for each of the two pictures of light, the
+/// camera's side, and what was seen through glass: 64 x 36 bits for two kinds.
+const ROOM_BYTES: u64 = 48 + 2 * 64 * 8;
+#[cfg(test)]
+const SIDE_AT: u64 = 32;
 const SETS: usize = 64;
 const SAMPLED: usize = 6;
 const BINDINGS: usize = SAMPLED + 2;
 /// Per kind of rays: followed, without a camera, found, written. Then the rays
-/// that got the light of the room, and that light.
-const COUNTS: usize = 14;
+/// that got the light of the room, that light, the rays of glass, those of them
+/// on the room's side, and the rays of no glass for kind 0 and 1.
+const COUNTS: usize = 18;
 /// Every so many dispatches one is counted.
 const COUNTED: u64 = 61;
 
@@ -377,12 +381,12 @@ impl State {
                 "oldwolf missed reflections | followed {times} times, kind {}, {}x{} rays, distances {:?} {}x{}, light {:?}, result {:?} | of one in {COUNTED}, per kind [followed, no camera, found, written]: {:?}",
                 at.kind, rays.width, rays.height, sampled[3].0, sampled[3].1.image.extent.width,
                 sampled[3].1.image.extent.height, sampled[4].0, result.0,
-                pass.counted().as_chunks::<4>().0
+                &pass.counted().as_chunks::<4>().0[..3]
             );
             let counts = pass.counted();
             println!(
-                "oldwolf room reflections | indoors known={} rays that got the room's light={} light={:.4}",
-                interior_bda != 0, counts[12], f32::from_bits(counts[13])
+                "oldwolf room reflections | indoors known={} rays that got the room's light={} light={:.4} | of glass={} in a room={} | of no glass={:?}",
+                interior_bda != 0, counts[12], f32::from_bits(counts[13]), counts[14], counts[15], &counts[16..]
             );
         }
     }
@@ -421,10 +425,13 @@ mod tests {
         kind: u32,
         indoor: bool,
     ) -> Result<(Vec<[f32; 4]>, [u32; COUNTS])> {
-        scene_to(gpu, normal, top, beam, kind, indoor, WALL)
+        scene_to(gpu, normal, top, beam, kind, indoor, WALL, None, None)
     }
 
-    /// The same with the wall `far` metres ahead.
+    /// The same with the wall `far` metres ahead. `glass`: the rays start at a
+    /// pane half as far as the picture, and how much of what is beside it is
+    /// indoors. All that is seen through it says the contrary. `was`: the side
+    /// the camera was on before.
     fn scene_to(
         gpu: &Arc<Gpu>,
         normal: u32,
@@ -433,6 +440,8 @@ mod tests {
         kind: u32,
         indoor: bool,
         far: f32,
+        glass: Option<f32>,
+        was: Option<f32>,
     ) -> Result<(Vec<[f32; 4]>, [u32; COUNTS])> {
         let d = &gpu.device;
         let pass = Pass::new(gpu)?;
@@ -485,9 +494,13 @@ mod tests {
             (water, ahead, color)
         };
         for i in 0..160 * 90 {
-            let (_, ahead, _) = there(1.0 - (i / 160) as f32 * 2.0 / 90.0 - 1.0 / 90.0);
+            let (water, ahead, _) = there(1.0 - (i / 160) as f32 * 2.0 / 90.0 - 1.0 / 90.0);
             words[PART * 9 / 4 + i * 2] = ahead.to_bits();
             words[PART * 9 / 4 + i * 2 + 1] = if ahead > far { 0.0f32 } else { 1.0 }.to_bits();
+            if let Some(beside) = glass {
+                let inside = if water < far { 1.0 - beside } else { beside };
+                words[PART * 9 / 4 + i * 2 + 1] = inside.to_bits();
+            }
         }
         for i in 0..W * H {
             let (water, ahead, color) = there(1.0 - (i / W) as f32 * 2.0 / H as f32 - 1.0 / H as f32);
@@ -499,7 +512,7 @@ mod tests {
                 }
             };
             words[i] = if water < far { word } else { u32::MAX };
-            put(words, 1, 1, &[ahead]);
+            put(words, 1, 1, &[if glass.is_some() { ahead.min(100.0) * 0.5 } else { ahead }]);
             put(words, 2, 1, &[if i % W == 1 { 3.0 } else { -1.0 }]);
             put(words, 3, 1, &[if i % 2 == 0 { ahead } else { -ahead }]);
             put(words, 4, 4, &[color[0], color[1], color[2], 1.0]);
@@ -566,6 +579,14 @@ mod tests {
                 d.cmd_copy_buffer_to_image(cmd, data.handle, image.image, general, &region(i));
             }
             d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&full));
+            if let Some(was) = was {
+                pass.room_clear.store(true, Ordering::Relaxed);
+                d.cmd_fill_buffer(cmd, pass.room.handle, 0, ROOM_BYTES, 0);
+                d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&full));
+                let side: Vec<u8> = [was, 1.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+                d.cmd_update_buffer(cmd, pass.room.handle, SIDE_AT, &side);
+                d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&full));
+            }
             pass.record(cmd, std::array::from_fn(|i| images[i].1), vk::Extent2D { width: W as u32, height: H as u32 }, &push);
             d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&full));
             d.cmd_copy_image_to_buffer(cmd, images[SAMPLED].0.image, general, data.handle, &region(8));
@@ -617,7 +638,7 @@ mod tests {
         let gpu = Gpu::open()?;
         let red = |v: &[f32; 4]| v[0] == 2.0 && v[1] == 0.0 && v[2] == 0.0;
         for far in [600.0f32, 1500.0, 5000.0] {
-            let (got, _) = scene_to(&gpu, 2047 | 2047 << 12, far * 0.4, 0.0..0.0, 2, false, far)?;
+            let (got, _) = scene_to(&gpu, 2047 | 2047 << 12, far * 0.4, 0.0..0.0, 2, false, far, None, None)?;
             let shore = got[row(-0.4) * W..][2..W].iter().filter(|v| red(v)).count();
             assert!(shore >= W - 6, "the shore {far} m away is seen in {shore} of {} rays", W - 2);
             let over = got[row(-0.95) * W..][..W].iter().filter(|v| **v != SKY_SEEN).count();
@@ -649,6 +670,49 @@ mod tests {
         let red = |v: &[f32; 4]| v[0] == 2.0 && v[1] == 0.0;
         assert_eq!(water[row(-0.95) * W + 9], SKY_SEEN);
         assert!(water[row(-0.4) * W..][2..W].iter().filter(|v| red(v)).count() >= W - 4);
+        Ok(())
+    }
+
+    /// A pane before a room: from the street it has the sky whole, and in a
+    /// room the room's light whole, whatever is seen through it.
+    #[test]
+    fn glass_goes_by_the_cameras_side_of_it() -> Result<()> {
+        let gpu = Gpu::open()?;
+        let up = 2047 | 2047 << 12;
+        let (street, counts) = scene_to(&gpu, up, 5.0, 0.0..0.0, 1, true, WALL, Some(0.0), None)?;
+        assert_eq!(counts[12], 0, "no ray of the pane takes the room's light in the street");
+        assert!(street.iter().any(|v| *v == SKY_SEEN));
+        let (hall, counts) = scene_to(&gpu, up, 5.0, 0.0..0.0, 1, true, WALL, Some(1.0), None)?;
+        assert!(counts[12] > 0 && counts[14] > 0 && counts[15] == counts[14], "{counts:?}");
+        let sky = (0..W * H).filter(|i| i % W >= 2 && hall[*i] == SKY_SEEN && street[*i] == SKY_SEEN).filter(|i| i / W > row(-0.2)).count();
+        assert_eq!(sky, 0, "no piece of the pane keeps the sky in a room");
+        // Close to a door from the street: the frame is the room's, the rest is
+        // seen through the pane. And no single picture takes the camera out.
+        let (door, counts) = scene_to(&gpu, up, 5.0, 0.0..0.0, 1, true, WALL, Some(1.0), Some(0.0))?;
+        assert!(counts[12] == 0 && counts[14] > 0 && counts[15] == 0, "{counts:?}");
+        assert!(door == street, "the whole pane has the sky");
+        let (_, counts) = scene_to(&gpu, up, 5.0, 0.0..0.0, 1, true, WALL, Some(0.0), Some(1.0))?;
+        assert!(counts[14] > 0 && counts[15] == counts[14], "{counts:?}");
+        Ok(())
+    }
+
+    /// A door's pane that is itself in the picture of distances is no glass by
+    /// that, and the map has it in the room: seen from the street it has the sky
+    /// all the same, the floor behind it the room's light, and so both inside.
+    #[test]
+    fn what_stands_upright_before_a_room_mirrors_the_street() -> Result<()> {
+        let gpu = Gpu::open()?;
+        let (up, to_camera) = (2047 | 2047 << 12, 2047);
+        for kind in [0, 1] {
+            let lit = |normal, was| -> Result<u32> {
+                let (_, counts) = scene_to(&gpu, normal, 5.0, 0.0..0.0, kind, true, WALL, None, Some(was))?;
+                assert_eq!(counts[14], 0, "none of them counts as glass");
+                Ok(counts[12])
+            };
+            assert_eq!(lit(to_camera, 0.0)?, 0, "kind {kind}: the door from the street");
+            assert!(lit(up, 0.0)? > 0, "kind {kind}: the floor from the street");
+            assert!(lit(to_camera, 1.0)? > 0, "kind {kind}: a wall in the room");
+        }
         Ok(())
     }
 

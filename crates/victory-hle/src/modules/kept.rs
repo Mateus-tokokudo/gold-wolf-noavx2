@@ -387,6 +387,11 @@ pub(super) fn look(key: Key) -> Look {
     if times > 1 && key.size != 0 && room(key.size) <= limit / LARGEST { Look::LoadAndKeep(times) } else { Look::Load }
 }
 
+/// Whether `key` is here now; counts for nothing.
+pub(super) fn has(key: &Key) -> bool {
+    MIB.load(Relaxed) != 0 && store().entries.contains_key(key)
+}
+
 /// Keeps `bytes`, all of what `key` names, which was asked for `times`.
 pub(super) fn keep(key: Key, bytes: &[u8], times: u32) {
     let limit = LIMIT.load(Relaxed);

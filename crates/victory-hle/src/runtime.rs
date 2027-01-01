@@ -271,6 +271,7 @@ pub fn use_console_timers() {
         timeBeginPeriod(1);
     }
     ahead_of_other_programs();
+    use_reserved_cores();
 }
 
 /// The title's streaming thread runs below normal priority (on the console
@@ -291,9 +292,75 @@ fn ahead_of_other_programs() {
     tracing::info!(set, "the process runs above normal priority (VICTORY_PROCESS_PRIORITY=normal: not)");
 }
 
+/// The system can set a processor aside for this process's real-time work
+/// (sound): nothing else of it runs there then unless it names that processor.
+/// On a six-core PC one stood at 2 % for a whole run, with the other five full
+/// (run 20270101-180241); named, it went to 80 %. Looks every 5 s, for it
+/// happens in the middle of a run. `VICTORY_RESERVED_CORE=1`: left as it is.
+#[cfg(windows)]
+fn use_reserved_cores() {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessDefaultCpuSets};
+    if std::env::var_os("VICTORY_RESERVED_CORE").is_some_and(|v| v == "1") {
+        return;
+    }
+    let look = || {
+        let mut named = false;
+        loop {
+            let (all, reserved) = processors();
+            if (reserved != 0) != named && !all.is_empty() {
+                named = reserved != 0;
+                let at = if named { all.as_ptr() } else { std::ptr::null() };
+                // SAFETY: our own process and the system's own set ids (none: its choice).
+                let set = unsafe {
+                    SetProcessDefaultCpuSets(GetCurrentProcess(), at, if named { all.len() as u32 } else { 0 })
+                } != 0;
+                println!("oldwolf processors | set aside for real-time work: {reserved} of {} | used all the same: {}", all.len(), named && set);
+            }
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        }
+    };
+    let _ = std::thread::Builder::new().name("oldwolf-processors".into()).spawn(look);
+}
+
+/// The ids of the system's processors, and how many of them are set aside for this process.
+#[cfg(windows)]
+fn processors() -> (Vec<u32>, usize) {
+    use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    const ASIDE_FOR_US: u8 = 2 | 4; // Allocated, AllocatedToTargetProcess
+    let (mut bytes, mut all, mut reserved) = (0u32, Vec::new(), 0);
+    // SAFETY: a size query, then the call into a buffer of that size, aligned for the records.
+    unsafe { GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut bytes, GetCurrentProcess(), 0) };
+    let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
+    let ok = unsafe { GetSystemCpuSetInformation(buffer.as_mut_ptr().cast(), bytes, &mut bytes, GetCurrentProcess(), 0) };
+    let mut at = 0usize;
+    while ok != 0 && at + size_of::<SYSTEM_CPU_SET_INFORMATION>() <= (bytes as usize).min(buffer.len() * 8) {
+        // SAFETY: a record inside the buffer, each of which says its own size; CpuSet is the only type.
+        let (size, set) = unsafe {
+            let info = &*buffer.as_ptr().cast::<u8>().add(at).cast::<SYSTEM_CPU_SET_INFORMATION>();
+            (info.Size as usize, info.Anonymous.CpuSet)
+        };
+        if size == 0 {
+            break;
+        }
+        all.push(set.Id);
+        // SAFETY: plain bits either way.
+        reserved += usize::from(unsafe { set.Anonymous1.AllFlags } & ASIDE_FOR_US == ASIDE_FOR_US);
+        at += size;
+    }
+    (all, reserved)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn the_systems_processors_are_known() {
+        let (all, reserved) = processors();
+        assert!(all.len() >= std::thread::available_parallelism().unwrap().get().min(64) && reserved <= all.len());
+    }
 
     #[test]
     fn a_quoted_angle_bracket_does_not_end_its_tag() {

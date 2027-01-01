@@ -36,6 +36,14 @@ pub(crate) const NOWHERE: u32 = 0xFFFF_0000;
 const WINDOWS: u32 = 65_536;
 /// Window 0 reads 0.
 const NO_WINDOW: u32 = 0;
+/// Reserved null guard slots at the top of each dynamically indexed descriptor
+/// table (views, set-1 windows, and heap samplers). Never allocated, so
+/// `UMin(base, LIMIT - K_max) + K` (`0 <= K <= K_max < GUARD_SLOTS`) lands
+/// strictly on a null descriptor for any out-of-bounds/garbage base while
+/// preserving every live slot index bit-for-bit.
+pub(crate) const GUARD_SLOTS: u32 = 512;
+/// Exclusive upper bound on live root-buffer window indices (`1..MAX_LIVE_WINDOWS`).
+pub(crate) const MAX_LIVE_WINDOWS: u32 = WINDOWS - GUARD_SLOTS;
 const CHUNK_BITS: u32 = 31;
 /// Of the offsets in a window's first row.
 const PHASES: usize = 4;
@@ -209,7 +217,7 @@ impl BufferViews {
         }
         let window = match state.free.pop() {
             Some(window) => window,
-            None if state.next < WINDOWS - 1 => {
+            None if state.next < MAX_LIVE_WINDOWS => {
                 state.next += 1;
                 state.next - 1
             }
@@ -282,6 +290,399 @@ pub(crate) fn used_by(words: &[u32]) -> bool {
 /// The last descriptor of set 1 is never a window's.
 pub(crate) fn bound_tables(words: &mut Vec<u32>, slots: u32, samplers: u32) -> usize {
     bound_impl(words, slots, samplers, false).0
+}
+
+pub(crate) fn bound_uniform_tables(words: &mut Vec<u32>, slots: u32, samplers: u32) -> usize {
+    bound_impl(words, slots, samplers, true).1
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+enum BaseClampGroup {
+    Set0Views,
+    Set1Buffers,
+    SharedViews,
+    Samplers,
+}
+
+/// Compute-only table-base clamping (`BOUND_BASE_CLAMP`).
+///
+/// For each proven push-constant-uniform descriptor table base accessed at
+/// `>= 2` distinct constant offsets `0 <= K <= K_max < GUARD_SLOTS` (including
+/// untaken branches), emits a single `safe_base = UMin(base, LIMIT - K_max)` at
+/// `base`'s definition and replaces each `base + K` with `safe_base + K`.
+///
+/// Rules:
+/// - Skips modules containing `OpConvertUToPtr` (hybrid 64-bit PSB + Set 1
+///   shaders whose SGPRs are already saturated, keeping zero new scratch).
+/// - Shares one clamp against `slots - 1` when a base indexes both Set 0 views
+///   and Set 1 buffers (valid because a Set 0 base is always a global view
+///   table `< slots - GUARD_SLOTS`, never a root window `>= slots`, and
+///   `[slots - GUARD_SLOTS .. slots)` is null in both sets).
+/// - Dynamic samplers clamp against `samplers - constant_samplers - 1`, keeping
+///   live constant samplers `[samplers - constant_samplers .. samplers)` and
+///   live heap samplers `[0 .. samplers - constant_samplers - GUARD_SLOTS)`
+///   strictly disjoint from the 512-slot null guard zone.
+/// - Any site with `K >= GUARD_SLOTS`, non-constant offset, `NonUniform`
+///   decoration, or unproven base is left on the exact `build-245` path.
+///
+/// Returns `(total_sites, saved_broadcasts, base_clamped_sites)`.
+pub(crate) fn bound_base_clamp_tables(
+    words: &mut Vec<u32>,
+    slots: u32,
+    samplers: u32,
+    constant_samplers: u32,
+    prove_uniform: bool,
+) -> (usize, usize, usize) {
+    const EXT_INST_IMPORT: u16 = 11;
+    const BROADCAST: u32 = 337;
+    const BALLOT: u32 = 339;
+    const BALLOT_FIND_LSB: u32 = 343;
+    const UMIN: u32 = 38;
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("OLDWOLF_V4_BOUND").is_none_or(|v| v != "0")) || !used_by(words) {
+        return (0, 0, 0);
+    }
+    if slots <= GUARD_SLOTS || samplers <= constant_samplers + GUARD_SLOTS {
+        let (sites, saved) = bound_impl(words, slots, samplers, prove_uniform);
+        return (sites, saved, 0);
+    }
+    let all: Vec<&[u32]> = {
+        let mut rest = &words[5..];
+        std::iter::from_fn(|| {
+            let len = (*rest.first()? >> 16).max(1) as usize;
+            let (one, more) = rest.split_at_checked(len)?;
+            rest = more;
+            Some(one)
+        })
+        .collect()
+    };
+    let code = |one: &[u32]| one[0] as u16;
+    // General structural rule: leave hybrid PhysicalStorageBuffer (OpConvertUToPtr)
+    // shaders on the standard path to avoid SGPR/scratch pressure.
+    if all.iter().any(|one| code(one) == op::CONVERT_U_TO_PTR) {
+        let (sites, saved) = bound_impl(words, slots, samplers, prove_uniform);
+        return (sites, saved, 0);
+    }
+
+    let (mut set, mut binding) = (BTreeMap::new(), BTreeMap::new());
+    let mut apart = std::collections::HashSet::new();
+    let mut fixed = std::collections::HashSet::new();
+    let mut const_u: HashMap<u32, u32> = HashMap::new();
+    let mut cval_u: HashMap<u32, u32> = HashMap::new();
+    let mut defs: HashMap<u32, &[u32]> = HashMap::new();
+    let (mut uint, mut glsl, mut boolean, mut yes, mut mask) = (None, None, None, None, None);
+    let mut ballot = false;
+
+    for &one in &all {
+        match (code(one), &one[1..]) {
+            (op::DECORATE, [id, 34, value]) => { set.insert(*id, *value); }
+            (op::DECORATE, [id, 33, value]) => { binding.insert(*id, *value); }
+            (op::DECORATE, [id, 5300]) => { apart.insert(*id); }
+            (17, [64]) => ballot = true,
+            (20, [id]) => boolean = Some(*id),
+            (21, [id, 32, 0]) => uint = Some(*id),
+            (23, [id, of, 4]) if Some(*of) == uint => mask = Some(*id),
+            (41, [_, id]) => yes = Some(*id),
+            (EXT_INST_IMPORT, [id, name @ ..]) if name.first() == Some(&u32::from_le_bytes(*b"GLSL")) => glsl = Some(*id),
+            (43, [ty, id, value]) if Some(*ty) == uint => {
+                fixed.insert(*id);
+                const_u.insert(*id, *value);
+                cval_u.insert(*id, *value);
+            }
+            (43 | 44, [_, id, ..]) => { fixed.insert(*id); }
+            _ => {}
+        }
+        if let Some(u) = uint
+            && let [ty, id, a, b] = &one[1..]
+            && *ty == u
+            && let (Some(&x), Some(&y)) = (cval_u.get(a), cval_u.get(b))
+        {
+            let folded = match code(one) {
+                op::SHIFT_RIGHT_LOGICAL if y < 32 => Some(x >> y),
+                op::SHIFT_LEFT_LOGICAL if y < 32 => Some(x << y),
+                op::I_ADD => Some(x.wrapping_add(y)),
+                op::I_SUB => Some(x.wrapping_sub(y)),
+                _ => None,
+            };
+            if let Some(v) = folded {
+                cval_u.insert(*id, v);
+            }
+        }
+        if one.len() >= 3
+            && !matches!(
+                code(one),
+                5 | 6 | 7 | 15 | 16 | 17 | 56 | 62 | 71 | 72 | 224 | 225 | 246 | 247 | 248 | 249 | 250 | 253
+            )
+        {
+            defs.insert(one[2], one);
+        }
+    }
+    let (Some(uint), Some(glsl)) = (uint, glsl) else { return (0, 0, 0) };
+
+    let mut uniform = UniformIndices::default();
+    for &one in &all {
+        uniform.observe(one, uint, &fixed);
+    }
+
+    let table_kind = |variable: &u32| -> Option<(u8, u32)> {
+        match (set.get(variable)?, binding.get(variable)?) {
+            (1, 0) => Some((1, slots + WINDOWS - 1)),
+            (0, 3) => Some((2, samplers - 1)),
+            (0, 1 | 2 | 4 | 5) => Some((0, slots - 1)),
+            _ => None,
+        }
+    };
+
+    let split_base_k = |index: u32| -> Option<(u32, u32)> {
+        if !uniform.values.contains(&index) || cval_u.contains_key(&index) {
+            return None;
+        }
+        if let Some(&w) = defs.get(&index)
+            && code(w) == op::I_ADD
+            && let [_, _, a, b] = &w[1..]
+        {
+            if let Some(&k) = cval_u.get(b)
+                && uniform.values.contains(a)
+                && !cval_u.contains_key(a)
+            {
+                return Some((*a, k));
+            }
+            if let Some(&k) = cval_u.get(a)
+                && uniform.values.contains(b)
+                && !cval_u.contains_key(b)
+            {
+                return Some((*b, k));
+            }
+        }
+        Some((index, 0))
+    };
+
+    // Pass 1: record which tables each uniform base touches across ALL blocks
+    // (including branches that may not execute at run time).
+    let mut base_tables: HashMap<u32, u8> = HashMap::new();
+    let mut in_body = false;
+    for &one in &all {
+        in_body |= code(one) == op::FUNCTION;
+        if !in_body { continue; }
+        if let (op::ACCESS_CHAIN | 66, [_, chain, base, index, ..]) = (code(one), &one[1..])
+            && let Some((tk, _)) = table_kind(base)
+            && !fixed.contains(index)
+            && !apart.contains(index)
+            && !apart.contains(chain)
+            && let Some((b_id, k_val)) = split_base_k(*index)
+            && k_val < GUARD_SLOTS
+        {
+            *base_tables.entry(b_id).or_default() |= 1 << tk;
+        }
+    }
+
+    let sampler_base_limit = samplers - constant_samplers - 1;
+    let group_for = |b_id: u32, tk: u8| -> (BaseClampGroup, u32) {
+        if tk == 2 {
+            return (BaseClampGroup::Samplers, sampler_base_limit);
+        }
+        let mask_bits = base_tables.get(&b_id).copied().unwrap_or(0);
+        if (mask_bits & 0b011) == 0b011 {
+            (BaseClampGroup::SharedViews, slots - 1)
+        } else if tk == 0 {
+            (BaseClampGroup::Set0Views, slots - 1)
+        } else {
+            (BaseClampGroup::Set1Buffers, slots + WINDOWS - 1)
+        }
+    };
+
+    // Pass 2: collect all distinct eligible constant offsets K (< GUARD_SLOTS)
+    // and K_max per (base_id, group_kind, limit) over the entire function.
+    let mut group_ks: BTreeMap<(u32, BaseClampGroup, u32), std::collections::HashSet<u32>> = BTreeMap::new();
+    in_body = false;
+    for &one in &all {
+        in_body |= code(one) == op::FUNCTION;
+        if !in_body { continue; }
+        if let (op::ACCESS_CHAIN | 66, [_, chain, base, index, ..]) = (code(one), &one[1..])
+            && let Some((tk, _)) = table_kind(base)
+            && !fixed.contains(index)
+            && !apart.contains(index)
+            && !apart.contains(chain)
+            && let Some((b_id, k_val)) = split_base_k(*index)
+            && k_val < GUARD_SLOTS
+        {
+            let (grp, lim) = group_for(b_id, tk);
+            group_ks.entry((b_id, grp, lim)).or_default().insert(k_val);
+        }
+    }
+
+    let mut active_groups: BTreeMap<(u32, BaseClampGroup, u32), u32> = BTreeMap::new();
+    for (gkey, ks) in group_ks {
+        let k_max = ks.iter().copied().max().unwrap_or(0);
+        if k_max > 0 && ks.len() >= 2 && k_max < GUARD_SLOTS {
+            active_groups.insert(gkey, k_max);
+        }
+    }
+    if active_groups.is_empty() {
+        let (sites, saved) = bound_impl(words, slots, samplers, prove_uniform);
+        return (sites, saved, 0);
+    }
+
+    let mut next = words[3];
+    let mut alloc_id = || { next += 1; next - 1 };
+    let mut val_to_const: HashMap<u32, u32> = const_u.iter().map(|(&id, &v)| (v, id)).collect();
+    let mut new_consts: Vec<(u32, u32)> = Vec::new();
+    let mut get_const = |val: u32, alloc: &mut dyn FnMut() -> u32| -> u32 {
+        if let Some(&cid) = val_to_const.get(&val) {
+            return cid;
+        }
+        let cid = alloc();
+        val_to_const.insert(val, cid);
+        new_consts.push((val, cid));
+        cid
+    };
+
+    let mut safe_bases: HashMap<(u32, BaseClampGroup, u32), u32> = HashMap::new();
+    let mut need_at_def: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
+    for (&(b_id, grp, lim), &k_max) in &active_groups {
+        let lim_cid = get_const(lim - k_max, &mut alloc_id);
+        let sb = alloc_id();
+        safe_bases.insert((b_id, grp, lim), sb);
+        need_at_def.entry(b_id).or_default().push((lim_cid, sb));
+    }
+
+    let scope = alloc_id();
+    let mut types = Vec::new();
+    let mask = mask.unwrap_or_else(|| { let m = alloc_id(); types.extend([4 << 16 | 23, m, uint, 4]); m });
+    let yes = yes.unwrap_or_else(|| {
+        let b = boolean.unwrap_or_else(|| { let b = alloc_id(); types.extend([2 << 16 | 20, b]); b });
+        let y = alloc_id();
+        types.extend([3 << 16 | 41, b, y]);
+        y
+    });
+
+    let (mut body, mut marks) = (Vec::new(), Vec::new());
+    let (mut sites, mut saved, mut base_clamped) = (0usize, 0usize, 0usize);
+    let mut emitted_bases = 0usize;
+    let total_bases = safe_bases.len();
+    let mut lane = None;
+    let mut known_fallback: HashMap<(u32, u32, bool), u32> = HashMap::new();
+    let mut known_base_k: HashMap<((u32, BaseClampGroup, u32), u32), u32> = HashMap::new();
+    let mut pending_after_phi: Vec<[u32; 7]> = Vec::new();
+    in_body = false;
+
+    for &one in &all {
+        in_body |= code(one) == op::FUNCTION;
+        if !in_body { continue; }
+        let c = code(one);
+        if !matches!(c, 245 | 248 | 59) && !pending_after_phi.is_empty() {
+            for em in pending_after_phi.drain(..) {
+                body.extend(em);
+            }
+        }
+        if c == 248 {
+            known_fallback.clear();
+            known_base_k.clear();
+            lane = None;
+        }
+        if let (op::ACCESS_CHAIN | 66, [ty, chain, base, index, more @ ..]) = (c, &one[1..])
+            && let Some((tk, fallback_lim)) = table_kind(base)
+            && !fixed.contains(index)
+        {
+            let lanes = apart.contains(index) || apart.contains(chain);
+            let matched = if !lanes
+                && let Some((b_id, k_val)) = split_base_k(*index)
+                && k_val < GUARD_SLOTS
+            {
+                let (grp, lim) = group_for(b_id, tk);
+                let gkey = (b_id, grp, lim);
+                safe_bases.get(&gkey).copied().map(|sb| (gkey, sb, k_val))
+            } else {
+                None
+            };
+            if let Some((gkey, sb, k_val)) = matched {
+                let bounded = *known_base_k.entry((gkey, k_val)).or_insert_with(|| {
+                    if k_val == 0 {
+                        sb
+                    } else {
+                        let k_cid = get_const(k_val, &mut alloc_id);
+                        let res = alloc_id();
+                        body.extend([5 << 16 | u32::from(op::I_ADD), uint, res, sb, k_cid]);
+                        res
+                    }
+                });
+                body.extend([one[0], *ty, *chain, *base, bounded]);
+                body.extend(more);
+                sites += 1;
+                base_clamped += 1;
+                continue;
+            }
+            // Fallback: exact build-245 per-site bound.
+            let lim_cid = get_const(fallback_lim, &mut alloc_id);
+            let bounded = *known_fallback.entry((*index, fallback_lim, lanes)).or_insert_with(|| {
+                let mut from = *index;
+                if !lanes && prove_uniform && uniform.values.contains(index) {
+                    saved += 1;
+                } else if !lanes {
+                    let lane = *lane.get_or_insert_with(|| {
+                        let (running, lane) = (alloc_id(), alloc_id());
+                        body.extend([5 << 16 | BALLOT, mask, running, scope, yes]);
+                        body.extend([5 << 16 | BALLOT_FIND_LSB, uint, lane, scope, running]);
+                        lane
+                    });
+                    from = alloc_id();
+                    body.extend([6 << 16 | BROADCAST, uint, from, scope, *index, lane]);
+                }
+                let bounded = alloc_id();
+                body.extend([7 << 16 | 12, uint, bounded, glsl, UMIN, from, lim_cid]);
+                if lanes {
+                    marks.extend([3 << 16 | u32::from(op::DECORATE), bounded, 5300]);
+                }
+                bounded
+            });
+            body.extend([one[0], *ty, *chain, *base, bounded]);
+            body.extend(more);
+            sites += 1;
+            continue;
+        }
+        body.extend(one);
+        if one.len() >= 3
+            && !matches!(c, 5 | 6 | 7 | 15 | 16 | 17 | 56 | 62 | 71 | 72 | 224 | 225 | 246 | 247 | 248 | 249 | 250 | 253)
+            && let Some(emits) = need_at_def.get(&one[2])
+        {
+            for &(lim_cid, sb) in emits {
+                let em = [7 << 16 | 12, uint, sb, glsl, UMIN, one[2], lim_cid];
+                emitted_bases += 1;
+                if c == 245 {
+                    pending_after_phi.push(em);
+                } else {
+                    body.extend(em);
+                }
+            }
+        }
+    }
+    if sites == 0 || emitted_bases != total_bases {
+        let (sites, saved) = bound_impl(words, slots, samplers, prove_uniform);
+        return (sites, saved, 0);
+    }
+
+    let mut out = words[..5].to_vec();
+    out.extend([2 << 16 | 17, 61]);
+    if !ballot {
+        out.extend([2 << 16 | 17, 64]);
+    }
+    let mut marked = false;
+    for &one in all.iter().take_while(|one| code(one) != op::FUNCTION) {
+        if code(one) == op::DECORATE && !marked {
+            marked = true;
+            out.append(&mut marks);
+        }
+        out.extend(one);
+    }
+    out.append(&mut types);
+    out.extend([4 << 16 | 43, uint, scope, 3]);
+    for (val, cid) in new_consts {
+        out.extend([4 << 16 | 43, uint, cid, val]);
+    }
+    out.append(&mut body);
+    out[3] = next;
+    *words = out;
+    (sites, saved, base_clamped)
 }
 
 // Only a uint at a constant path into the push block, constants and pure
@@ -471,6 +872,21 @@ impl BufferViews {
     /// Same tables and clamps, returning the number of broadcasts removed.
     pub(crate) fn bound_uniform(&self, words: &mut Vec<u32>) -> usize {
         bound_impl(words, self.slots(), crate::direct::bindless::SAMPLER_SLOTS, true).1
+    }
+
+    /// Compute-only table-base clamping (`BOUND_BASE_CLAMP`): clamps each proven
+    /// push-constant table base once to `LIMIT - K_max` instead of per-slot
+    /// `UMin(base + K, LIMIT)`, sharing one clamp when a base indexes both set 0
+    /// views and set 1 buffers. Returns `(saved_bcasts, base_clamped_sites)`.
+    pub(crate) fn bound_compute_base_clamp(&self, words: &mut Vec<u32>, prove_uniform: bool) -> (usize, usize) {
+        let (_, saved, clamped) = bound_base_clamp_tables(
+            words,
+            self.slots(),
+            crate::direct::bindless::SAMPLER_SLOTS,
+            crate::direct::bindless::CONSTANT_SAMPLERS,
+            prove_uniform,
+        );
+        (saved, clamped)
     }
 
     /// [`bound_tables`] for the sets of this device.
@@ -837,5 +1253,168 @@ mod tests {
             let bytes: Vec<u8> = module.iter().flat_map(|word| word.to_le_bytes()).collect();
             std::fs::write(dir("OW_BOUND_OUT").join(path.file_name().unwrap()), bytes).unwrap();
         }
+    }
+
+    fn umin_limits(words: &[u32]) -> Vec<u32> {
+        let mut consts = HashMap::new();
+        let mut out = Vec::new();
+        let mut rest = &words[5..];
+        while let Some(&header) = rest.first() {
+            let len = (header >> 16) as usize;
+            let inst = &rest[..len];
+            match (header as u16, &inst[1..]) {
+                (43, [_, id, val]) => { consts.insert(*id, *val); }
+                (12, [_, _, _, 38, _, lim]) => {
+                    if let Some(&v) = consts.get(lim) {
+                        out.push(v);
+                    }
+                }
+                _ => {}
+            }
+            rest = &rest[len..];
+        }
+        out
+    }
+
+    #[test]
+    fn base_clamp_guard_math_valid_last_garbage_and_max_u32() {
+        // Check all three descriptor tables: Set 0 views, Set 1 windows, and Set 0 samplers.
+        let samplers = crate::direct::bindless::SAMPLER_SLOTS;
+        let const_samplers = crate::direct::bindless::CONSTANT_SAMPLERS;
+        let tables: [(&str, u32, u32); 3] = [
+            ("set0_views", CANONICAL_VIEWS - 1, CANONICAL_VIEWS - GUARD_SLOTS - 1),
+            ("set1_windows", CANONICAL_VIEWS + WINDOWS - 1, CANONICAL_VIEWS + MAX_LIVE_WINDOWS - 1),
+            ("set0_samplers", samplers - const_samplers - 1, samplers - const_samplers - GUARD_SLOTS - 1),
+        ];
+        for (name, limit, last_live) in tables {
+            let guard_lo = limit - (GUARD_SLOTS - 1);
+            assert_eq!(last_live + 1, guard_lo, "{name}: live slots must end right before guard zone");
+            for k_max in [1u32, 7, 125, 255, GUARD_SLOTS - 1] {
+                let clamp_val = limit - k_max;
+                // 1. Valid base near 0
+                for k in [0, 1, k_max / 2, k_max] {
+                    let b = 42u32;
+                    assert_eq!(b.min(clamp_val) + k, b + k, "{name} valid base");
+                }
+                // 2. Base at the VERY LAST allowed live slot (even when K_max == 511 in a dead branch)
+                assert_eq!(last_live.min(clamp_val), last_live, "{name} last_live preserved");
+                assert_eq!(last_live.min(clamp_val) + 0, last_live, "{name} last_live + 0 exact");
+                for k in [1, k_max] {
+                    let slot = last_live.min(clamp_val) + k;
+                    assert!((guard_lo..=limit).contains(&slot), "{name} dead offset from last_live must land in null guard, got {slot}");
+                }
+                // 3. Garbage bases & u32::MAX must NEVER hit a live slot and NEVER exceed limit
+                for garbage in [guard_lo, limit, limit + 1, 0xDEAD_BEEF, u32::MAX - 10, u32::MAX] {
+                    for k in [0, 1, k_max / 2, k_max] {
+                        let slot = garbage.min(clamp_val).checked_add(k).expect("no u32 overflow");
+                        assert!(
+                            (guard_lo..=limit).contains(&slot),
+                            "{name} garbage {garbage:#x} + {k} landed at {slot}, outside null guard [{guard_lo}..={limit}]"
+                        );
+                        assert!(slot > last_live, "{name} garbage hit live slot");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn base_clamp_respects_k_gt_511_nonconst_nonuniform_unproven_and_dead_branches() {
+        // Build a SPIR-V module with:
+        // - Push-constant base %12 (proven uniform)
+        // - Dead branch (OpBranchConditional %false) accessing base + 400
+        // - Live branch accessing:
+        //   * base + 4 (via Shr(128, 5) == 4, v4 style!) on Set 0 binding 1
+        //   * base + 8 on Set 1 binding 0 (shared Set0+Set1 clamp!)
+        //   * base + 600 (> 511 -> MUST stay on old per-site clamp!)
+        //   * base + %99 (non-constant var -> MUST stay on old per-site clamp!)
+        //   * unproven %98 (not from push constant -> MUST stay on old per-site clamp!)
+        //   * NonUniform decorated chain with base + 4 (-> MUST stay on old per-site clamp!)
+        let mut m = vec![0x0723_0203, 0x10500, 0, 120, 0];
+        let mut emit = |code: u16, args: &[u32]| {
+            m.push((((args.len() + 1) as u32) << 16) | u32::from(code));
+            m.extend(args);
+        };
+        emit(11, &[2, u32::from_le_bytes(*b"GLSL")]);
+        // Set 0 binding 1 (%10) and Set 1 binding 0 (%11)
+        emit(71, &[10, 34, 0]);
+        emit(71, &[10, 33, 1]);
+        emit(71, &[11, 34, 1]);
+        emit(71, &[11, 33, 0]);
+        // NonUniform chain %55
+        emit(71, &[55, 5300]);
+        // Types
+        emit(20, &[19]); // bool
+        emit(21, &[1, 32, 0]); // uint
+        // Constants
+        emit(42, &[19, 20]); // false
+        emit(43, &[1, 3, 0]); // 0
+        emit(43, &[1, 4, 128]); // 128
+        emit(43, &[1, 5, 5]); // 5
+        emit(43, &[1, 6, 8]); // 8
+        emit(43, &[1, 7, 400]); // 400 (in dead branch)
+        emit(43, &[1, 8, 600]); // 600 (> 511)
+        // PushConstant var %15
+        emit(59, &[9, 15, 9]);
+        // Function
+        emit(54, &[1, 30, 0, 31]);
+        emit(248, &[32]);
+        emit(65, &[9, 16, 15, 3, 3]);
+        emit(61, &[1, 12, 16]); // base %12 (proven uniform)
+        emit(194, &[1, 40, 4, 5]); // 128 >> 5 == 4
+        emit(128, &[1, 41, 12, 40]); // base + 4
+        emit(128, &[1, 42, 12, 6]);  // base + 8
+        emit(128, &[1, 43, 12, 7]);  // base + 400
+        emit(128, &[1, 44, 12, 8]);  // base + 600
+        emit(128, &[1, 45, 12, 99]); // base + nonconst
+        // Live accesses:
+        emit(65, &[9, 50, 10, 41, 3]); // Set 0: base + 4 (base-clamped)
+        emit(65, &[9, 51, 11, 42, 3]); // Set 1: base + 8 (shared Set0+Set1 clamp!)
+        emit(65, &[9, 52, 11, 44, 3]); // Set 1: base + 600 (> 511 -> fallback!)
+        emit(65, &[9, 53, 11, 45, 3]); // Set 1: base + nonconst -> fallback!
+        emit(65, &[9, 54, 11, 98, 3]); // Set 1: unproven %98 -> fallback!
+        emit(65, &[9, 55, 10, 41, 3]); // Set 0: NonUniform chain -> fallback!
+        emit(250, &[20, 33, 34]); // branch on false -> %33 dead, %34 live
+        emit(248, &[33]);
+        emit(65, &[9, 56, 10, 43, 3]); // Dead branch Set 0: base + 400 (determines K_max = 400!)
+        emit(249, &[34]);
+        emit(248, &[34]);
+        emit(253, &[]);
+        emit(56, &[]);
+
+        let slots = CANONICAL_VIEWS;
+        let samplers = crate::direct::bindless::SAMPLER_SLOTS;
+        let const_samplers = crate::direct::bindless::CONSTANT_SAMPLERS;
+
+        let mut base_clamped_mod = m.clone();
+        let (sites, saved, clamped) =
+            bound_base_clamp_tables(&mut base_clamped_mod, slots, samplers, const_samplers, false);
+        assert_eq!(sites, 7);
+        assert_eq!(clamped, 3, "only base+4, base+8, and dead-branch base+400 may be base-clamped");
+        assert_eq!(saved, 0);
+
+        let lims = umin_limits(&base_clamped_mod);
+        // Must have ONE shared base clamp at (slots - 1) - 400 (from dead branch K_max = 400!)
+        assert_eq!(
+            lims.iter().filter(|&&v| v == (slots - 1) - 400).count(),
+            1,
+            "expected single shared Set0+Set1 base clamp at LIMIT - 400, got {lims:?}"
+        );
+        // And the 4 fallback sites: base+600 (Set1), base+nonconst (Set1), unproven (Set1), NonUniform (Set0)
+        assert_eq!(lims.iter().filter(|&&v| v == slots + WINDOWS - 1).count(), 3);
+        assert_eq!(lims.iter().filter(|&&v| v == slots - 1).count(), 1);
+        // Non-UT mode: the 3 non-NonUniform fallback sites still got broadcasts (op 337)
+        assert_eq!(count_op(&base_clamped_mod, 337), 3);
+
+        // Hybrid PhysicalStorageBuffer (OpConvertUToPtr) module must stay byte-for-byte identical to bound_impl!
+        let mut psb_mod = m.clone();
+        let insert_at = psb_mod.len() - 2; // before OpReturn / OpFunctionEnd
+        let psb_inst = [(4u32 << 16) | u32::from(op::CONVERT_U_TO_PTR), 9, 110, 12];
+        psb_mod.splice(insert_at..insert_at, psb_inst);
+        let mut psb_old = psb_mod.clone();
+        let (s_old, sv_old) = bound_impl(&mut psb_old, slots, samplers, true);
+        let (s_new, sv_new, c_new) = bound_base_clamp_tables(&mut psb_mod, slots, samplers, const_samplers, true);
+        assert_eq!((s_new, sv_new, c_new), (s_old, sv_old, 0));
+        assert_eq!(psb_mod, psb_old, "PSB module must be byte-for-byte identical to build-245");
     }
 }
