@@ -63,9 +63,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-goldwolf-ivybridge-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          key: ${{ runner.os }}-cargo-goldwolf-ivybridge-remap1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-goldwolf-ivybridge-
+            ${{ runner.os }}-cargo-goldwolf-ivybridge-remap1-
 
       # dxc.exe 1.9 (build.rs do oldwolf compila os .hlsl para SPIR-V).
       # Baixa o asset dxc_*.zip da release mais recente do
@@ -88,6 +88,32 @@ jobs:
           Write-Host "dxc: $($dxc.FullName)"
           & $dxc.FullName --version
           "OLDWOLF_DXC=$($dxc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+
+      # Sem nome de usuario no exe: o package.ps1 recusa zipar se o nome
+      # do usuario do Windows aparecer em qualquer arquivo do pacote
+      # (checagem anti-vazamento do upstream, manter ligada). No CI o
+      # usuario e "runneradmin" e ele vaza pros paths embutidos no
+      # oldwolf.exe (panic locations e line-tables de ~/.cargo e
+      # ~/.rustup), entao remapeia USERPROFILE e o workspace pra prefixos
+      # neutros na compilacao. CARGO_ENCODED_RUSTFLAGS substitui os
+      # rustflags do .cargo/config.toml, por isso o target-cpu=ivybridge
+      # vai junto aqui. Variantes com / porque parte dos paths chega ao
+      # rustc com barras normais.
+      - name: Remap de paths (sem usuario no exe)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sep = [char]0x1f
+          $flags = @(
+            '-Ctarget-cpu=ivybridge'
+            "--remap-path-prefix=$env:USERPROFILE=/build"
+            "--remap-path-prefix=$($env:USERPROFILE -replace '\\','/')=/build"
+            "--remap-path-prefix=$PWD=/src"
+            "--remap-path-prefix=$($PWD.Path -replace '\\','/')=/src"
+          ) -join $sep
+          "CARGO_ENCODED_RUSTFLAGS=$flags" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "rustflags: $($flags -replace $sep, ' ')"
 
       # Testes do tradutor (native_exec_*, ud2_traps) + loader.
       - name: Testes victory-loader (tradutor Ivy Bridge)
