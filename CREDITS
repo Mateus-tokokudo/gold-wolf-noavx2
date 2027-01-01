@@ -8,3 +8,14 @@
   - Per-build mip hook address/hash tables (`crates/victory-game/src/mips.rs`), ported from `crates/leonida-game/src/mips.rs` and `crates/leonida-game/src/hooks.rs`.
   - Code-hash verification and function replacement/stub hooks (`crates/victory-core/src/title_code.rs`, `crates/victory-loader/src/detour.rs`), ported from `crates/leonida-core/src/title_code.rs` and `crates/leonida-loader/src/detour.rs`.
   - Handle/change/buffer/kept-texture state machine and DirectStorage destination/landed protocol (`crates/oldwolf/src/direct/mip_events.rs`, `crates/victory-hle/src/mip_events.rs`), adapted from `crates/leonida-gpu/src/mips.rs`, `crates/leonida-gpu/src/texevents.rs`, and `crates/leonida-hle/src/modules/dstorage.rs` for Oldwolf's Vulkan backend.
+
+- **unlarp-ivybridge** by allydevs0 (**GPL-3.0**), via the
+  vodka-legacy-rx580 / victory-rx580-noavx2 forks: the Ivy Bridge static
+  binary translator (`crates/victory-loader/src/ivy_bridge.rs`,
+  `ivy_bridge_rewriter.rs`, `ud2_traps.rs`, and the `CodeSlab`/`patch_code`
+  helpers in `tls.rs`), modified for Gold Wolf. It rewrites the title's
+  AVX2/FMA/BMI1/BMI2/LZCNT/TZCNT/MOVBE/CLWB/CLZERO/MONITORX instructions to
+  AVX1/SSE/GPR code on pre-Haswell CPUs (e.g. Xeon E5 v2). The SSE2
+  fallbacks in `crates/victory-gpu/src/safecopy.rs` come from the same fork
+  line. This fork is a modified version, GPL-3.0-or-later like the rest.
+- **iced-x86** (MIT): x86-64 decoder/encoder used by the translator.

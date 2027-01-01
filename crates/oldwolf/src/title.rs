@@ -43,10 +43,18 @@ pub(crate) fn run(input: &Path, execute: bool) -> Result<()> {
     let host = HostPolicy::default();
     let resolver = window_wait::Resolver(guest::install(host.clone())?);
 
+    // The title is built for Zen 2 (AVX2/FMA/BMI). On a pre-Haswell CPU
+    // the ivy_bridge translator rewrites those instructions at load time
+    // (see victory_loader::ivy_bridge); without it, AVX2 is required.
     ensure!(
-        !execute || std::is_x86_feature_detected!("avx2"),
-        "title execution requires AVX2"
+        !execute
+            || std::is_x86_feature_detected!("avx2")
+            || victory_loader::ivy_bridge::enabled(),
+        "title execution requires AVX2 (or the Ivy Bridge translator: unset GOLDWOLF_IVY_BRIDGE=0)"
     );
+    if execute && !std::is_x86_feature_detected!("avx2") {
+        println!("ivy-bridge     host lacks AVX2; static binary translation enabled");
+    }
     if execute {
         crate::loading::start();
     }
@@ -154,6 +162,18 @@ pub(crate) fn run(input: &Path, execute: bool) -> Result<()> {
         println!("oldwolf mouse | native={}", victory_hle::modules::gameinput::native_mouse_enabled());
     }
     crate::trainer::start(title_dir, image.base(), u64::from(image.info().size_of_image), image.info().timestamp);
+    // Rewrite CPU instructions the host lacks (AVX2/FMA/BMI1/2/LZCNT/...)
+    // in the title and every loaded title DLL. Last, after every hook and
+    // byte-pattern patch above has found the original code, and before any
+    // title thread runs. No-op on a CPU with all the features.
+    // SAFETY: mapped and bound images, no title thread started yet.
+    unsafe {
+        let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
+        victory_loader::ivy_bridge::install_image(&exe_name, &image)?;
+        for (name, dll) in &dlls {
+            victory_loader::ivy_bridge::install_image(name, dll)?;
+        }
+    }
     // SAFETY: title imports are bound, DLLs are mapped in dependency order,
     // and this branch is reachable only through the lead's explicit command.
     let image = Arc::new(image);
@@ -406,6 +426,8 @@ impl LateDlls {
             }
             for (name, dll) in &new {
                 runtime::set_image_path(dll.base(), &self.title_dir.join(name));
+                // SAFETY: newly mapped and bound DLL; DllMain has not run yet.
+                unsafe { victory_loader::ivy_bridge::install_image(name, dll)? };
             }
             mapped.extend(new.iter().cloned());
             new

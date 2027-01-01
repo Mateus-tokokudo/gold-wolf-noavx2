@@ -171,7 +171,218 @@ std::arch::global_asm!(
     "vzeroupper",
     "xor eax, eax",
     "ret",
+    // SSE2 (128-bit) fallbacks for pre-Haswell CPUs without AVX2 (e.g. Ivy Bridge).
+    ".globl victory_safe_put_sse2",
+    ".globl victory_safe_put_sse2_at",
+    ".globl victory_safe_put_sse2_after",
+    ".globl victory_safe_put_sse2_failed",
+    "victory_safe_put_sse2:",
+    "test r9, r9",
+    "jz 4f",
+    "shl r9, 1",
+    "2:",
+    "movdqu xmm1, xmmword ptr [r8]",
+    "movdqu xmm2, xmmword ptr [rdx]",
+    "pcmpeqd xmm2, xmm1",
+    "movmskps eax, xmm2",
+    "cmp eax, 15",
+    "je 3f",
+    "xor eax, 15",
+    "victory_safe_put_sse2_at:",
+    "cmp eax, 15",
+    "je 10f",
+    "test al, 1",
+    "jz 11f",
+    "mov r10d, dword ptr [r8]",
+    "mov dword ptr [rcx], r10d",
+    "11:",
+    "test al, 2",
+    "jz 12f",
+    "mov r10d, dword ptr [r8 + 4]",
+    "mov dword ptr [rcx + 4], r10d",
+    "12:",
+    "test al, 4",
+    "jz 13f",
+    "mov r10d, dword ptr [r8 + 8]",
+    "mov dword ptr [rcx + 8], r10d",
+    "13:",
+    "test al, 8",
+    "jz 3f",
+    "mov r10d, dword ptr [r8 + 12]",
+    "mov dword ptr [rcx + 12], r10d",
+    "jmp 3f",
+    "10:",
+    "movdqu xmmword ptr [rcx], xmm1",
+    "victory_safe_put_sse2_after:",
+    "3:",
+    "add rcx, 16",
+    "add rdx, 16",
+    "add r8, 16",
+    "dec r9",
+    "jnz 2b",
+    "4:",
+    "mov eax, 1",
+    "ret",
+    "victory_safe_put_sse2_failed:",
+    "xor eax, eax",
+    "ret",
+    ".globl victory_safe_merge_sse2",
+    ".globl victory_safe_merge_sse2_at",
+    ".globl victory_safe_merge_sse2_after",
+    ".globl victory_safe_merge_sse2_failed",
+    "victory_safe_merge_sse2:",
+    "xor r10d, r10d",
+    "xor r11d, r11d",
+    "test r9, r9",
+    "jz 6f",
+    "2:",
+    "movdqu xmm0, xmmword ptr [rdx]",
+    "movdqu xmm1, xmmword ptr [rdx + 16]",
+    "movdqu xmm2, xmmword ptr [r8]",
+    "movdqu xmm3, xmmword ptr [r8 + 16]",
+    "pcmpeqb xmm2, xmm0",
+    "pcmpeqb xmm3, xmm1",
+    "movdqa xmm4, xmm2",
+    "pand xmm4, xmm3",
+    "pmovmskb eax, xmm4",
+    "cmp eax, 65535",
+    "je 5f",
+    "victory_safe_merge_sse2_at:",
+    "movdqu xmm4, xmmword ptr [rcx]",
+    "movdqa xmm5, xmm4",
+    "pand xmm5, xmm2",
+    "pandn xmm2, xmm0",
+    "por xmm5, xmm2",
+    "pcmpeqd xmm4, xmm5",
+    "movmskps eax, xmm4",
+    "xor eax, 15",
+    "jz 20f",
+    "cmp eax, 15",
+    "je 21f",
+    "test al, 1",
+    "jz 22f",
+    "movd dword ptr [rcx], xmm5",
+    "inc r11",
+    "22:",
+    "psrldq xmm5, 4",
+    "test al, 2",
+    "jz 23f",
+    "movd dword ptr [rcx + 4], xmm5",
+    "inc r11",
+    "23:",
+    "psrldq xmm5, 4",
+    "test al, 4",
+    "jz 24f",
+    "movd dword ptr [rcx + 8], xmm5",
+    "inc r11",
+    "24:",
+    "psrldq xmm5, 4",
+    "test al, 8",
+    "jz 20f",
+    "movd dword ptr [rcx + 12], xmm5",
+    "inc r11",
+    "jmp 20f",
+    "21:",
+    "movdqu xmmword ptr [rcx], xmm5",
+    "add r11, 4",
+    "20:",
+    "movdqu xmm4, xmmword ptr [rcx + 16]",
+    "movdqa xmm5, xmm4",
+    "pand xmm5, xmm3",
+    "pandn xmm3, xmm1",
+    "por xmm5, xmm3",
+    "pcmpeqd xmm4, xmm5",
+    "movmskps eax, xmm4",
+    "xor eax, 15",
+    "jz 30f",
+    "cmp eax, 15",
+    "je 31f",
+    "test al, 1",
+    "jz 32f",
+    "movd dword ptr [rcx + 16], xmm5",
+    "inc r11",
+    "32:",
+    "psrldq xmm5, 4",
+    "test al, 2",
+    "jz 33f",
+    "movd dword ptr [rcx + 20], xmm5",
+    "inc r11",
+    "33:",
+    "psrldq xmm5, 4",
+    "test al, 4",
+    "jz 34f",
+    "movd dword ptr [rcx + 24], xmm5",
+    "inc r11",
+    "34:",
+    "psrldq xmm5, 4",
+    "test al, 8",
+    "jz 30f",
+    "movd dword ptr [rcx + 28], xmm5",
+    "inc r11",
+    "jmp 30f",
+    "31:",
+    "movdqu xmmword ptr [rcx + 16], xmm5",
+    "add r11, 4",
+    "victory_safe_merge_sse2_after:",
+    "30:",
+    "inc r10",
+    "movdqu xmmword ptr [r8], xmm0",
+    "movdqu xmmword ptr [r8 + 16], xmm1",
+    "5:",
+    "add rcx, 32",
+    "add rdx, 32",
+    "add r8, 32",
+    "dec r9",
+    "jnz 2b",
+    "6:",
+    "victory_safe_merge_sse2_failed:",
+    "mov rax, qword ptr [rsp + 40]",
+    "mov qword ptr [rax], r10",
+    "mov qword ptr [rax + 8], r11",
+    "mov rax, r9",
+    "ret",
+    ".globl victory_safe_changed_sse2",
+    ".globl victory_safe_changed_sse2_at",
+    ".globl victory_safe_changed_sse2_after",
+    ".globl victory_safe_changed_sse2_failed",
+    "victory_safe_changed_sse2:",
+    "xor r10d, r10d",
+    "test r8, r8",
+    "jz 3f",
+    "2:",
+    "victory_safe_changed_sse2_at:",
+    "movdqu xmm0, xmmword ptr [rcx]",
+    "movdqu xmm2, xmmword ptr [rcx + 16]",
+    "victory_safe_changed_sse2_after:",
+    "movdqu xmm1, xmmword ptr [rdx]",
+    "movdqu xmm3, xmmword ptr [rdx + 16]",
+    "pcmpeqb xmm1, xmm0",
+    "pcmpeqb xmm3, xmm2",
+    "pand xmm1, xmm3",
+    "pmovmskb eax, xmm1",
+    "cmp eax, 65535",
+    "je 4f",
+    "movdqu xmmword ptr [rdx], xmm0",
+    "movdqu xmmword ptr [rdx + 16], xmm2",
+    "bts qword ptr [r9], r10",
+    "4:",
+    "add rcx, 32",
+    "add rdx, 32",
+    "inc r10",
+    "cmp r10, r8",
+    "jb 2b",
+    "3:",
+    "mov eax, 1",
+    "ret",
+    "victory_safe_changed_sse2_failed:",
+    "xor eax, eax",
+    "ret",
 );
+
+fn has_avx2() -> bool {
+    static AVX2: OnceLock<bool> = OnceLock::new();
+    *AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+}
 
 unsafe extern "system" {
     fn victory_safe_copy(dst: *mut u8, src: *const u8, len: usize) -> u32;
@@ -190,6 +401,18 @@ unsafe extern "system" {
     fn victory_safe_changed_at();
     fn victory_safe_changed_after();
     fn victory_safe_changed_failed();
+    fn victory_safe_put_sse2(dst: *mut u8, was: *const u8, now: *const u8, blocks: usize) -> u32;
+    fn victory_safe_put_sse2_at();
+    fn victory_safe_put_sse2_after();
+    fn victory_safe_put_sse2_failed();
+    fn victory_safe_merge_sse2(title: *mut u8, now: *const u8, held: *mut u8, blocks: usize, counts: *mut [u64; 2]) -> usize;
+    fn victory_safe_merge_sse2_at();
+    fn victory_safe_merge_sse2_after();
+    fn victory_safe_merge_sse2_failed();
+    fn victory_safe_changed_sse2(title: *const u8, seen: *mut u8, records: usize, bits: *mut u64) -> u32;
+    fn victory_safe_changed_sse2_at();
+    fn victory_safe_changed_sse2_after();
+    fn victory_safe_changed_sse2_failed();
 }
 
 /// The records of 32 bytes at `title` (`records` of them) that differ from
@@ -206,7 +429,11 @@ pub(crate) unsafe fn changed(title: *const u8, seen: *mut u8, records: usize, bi
     assert!(bits.len() >= records.div_ceil(64));
     // SAFETY: a fault reading title memory leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
-    unsafe { victory_safe_changed(title, seen, records, bits.as_mut_ptr()) != 0 }
+    if has_avx2() {
+        unsafe { victory_safe_changed(title, seen, records, bits.as_mut_ptr()) != 0 }
+    } else {
+        unsafe { victory_safe_changed_sse2(title, seen, records, bits.as_mut_ptr()) != 0 }
+    }
 }
 
 /// What [`merge`] did.
@@ -276,7 +503,11 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
             unsafe {
                 std::ptr::copy_nonoverlapping(now.add(at), new.as_mut_ptr().add(into), n);
                 std::ptr::copy_nonoverlapping(held.add(at), old.as_mut_ptr().add(into), n);
-                let stuck = victory_safe_merge(title.wrapping_add(at).wrapping_sub(into), new.as_ptr(), old.as_mut_ptr(), 1, &mut counts);
+                let stuck = if has_avx2() {
+                    victory_safe_merge(title.wrapping_add(at).wrapping_sub(into), new.as_ptr(), old.as_mut_ptr(), 1, &mut counts)
+                } else {
+                    victory_safe_merge_sse2(title.wrapping_add(at).wrapping_sub(into), new.as_ptr(), old.as_mut_ptr(), 1, &mut counts)
+                };
                 out.there &= stuck == 0;
                 let from = if stuck != 0 && take { new.as_ptr() } else { old.as_ptr() };
                 std::ptr::copy_nonoverlapping(from.add(into), held.add(at), n);
@@ -285,7 +516,11 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
         } else {
             let blocks = left / 32;
             // SAFETY: whole blocks of the stretch.
-            let stuck = unsafe { victory_safe_merge(title.add(at), now.add(at), held.add(at), blocks, &mut counts) };
+            let stuck = if has_avx2() {
+                unsafe { victory_safe_merge(title.add(at), now.add(at), held.add(at), blocks, &mut counts) }
+            } else {
+                unsafe { victory_safe_merge_sse2(title.add(at), now.add(at), held.add(at), blocks, &mut counts) }
+            };
             if stuck != 0 {
                 out.there = false;
                 if take {
@@ -329,12 +564,34 @@ pub(crate) unsafe fn differ(a: *const u8, b: *const u8, len: usize) -> bool {
         }
         false
     }
-    // SAFETY: the caller's.
-    if unsafe { blocks(a, b, len / 32) } {
-        return true;
+    if has_avx2() {
+        // SAFETY: the caller's; `has_avx2()` checked runtime AVX2 support.
+        if unsafe { blocks(a, b, len / 32) } {
+            return true;
+        }
+        // SAFETY: the bytes behind the blocks.
+        return (len / 32 * 32..len).any(|i| unsafe { a.add(i).read_volatile() != b.add(i).read_volatile() });
     }
-    // SAFETY: the bytes behind the blocks.
-    (len / 32 * 32..len).any(|i| unsafe { a.add(i).read_volatile() != b.add(i).read_volatile() })
+    use std::arch::x86_64::{__m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_setzero_si128, _mm_xor_si128};
+    let n = len / 16;
+    let mut at = 0;
+    let zero = unsafe { _mm_setzero_si128() };
+    while at < n {
+        let mut any = zero;
+        for k in at..n.min(at + 4) {
+            // SAFETY: 16-byte block `k`, inside both.
+            let (x, y) = unsafe {
+                (_mm_loadu_si128(a.add(k * 16).cast::<__m128i>()), _mm_loadu_si128(b.add(k * 16).cast::<__m128i>()))
+            };
+            any = unsafe { _mm_or_si128(any, _mm_xor_si128(x, y)) };
+        }
+        if unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(any, zero)) } != 0xFFFF {
+            return true;
+        }
+        at += 4;
+    }
+    // SAFETY: the bytes behind the 16-byte blocks.
+    (n * 16..len).any(|i| unsafe { a.add(i).read_volatile() != b.add(i).read_volatile() })
 }
 
 /// Puts `now` at `dst` where it differs from `was`, whole dwords (as `dst`
@@ -355,7 +612,11 @@ pub(crate) unsafe fn put_changed(dst: *mut u8, was: &[u8], now: &[u8]) -> bool {
     if blocks > 0 {
         // SAFETY: the two slices hold the blocks; the destination's faults
         // leave through the failing exit.
-        all &= unsafe { victory_safe_put(dst.add(head), was[head..].as_ptr(), now[head..].as_ptr(), blocks) != 0 };
+        all &= if has_avx2() {
+            unsafe { victory_safe_put(dst.add(head), was[head..].as_ptr(), now[head..].as_ptr(), blocks) != 0 }
+        } else {
+            unsafe { victory_safe_put_sse2(dst.add(head), was[head..].as_ptr(), now[head..].as_ptr(), blocks) != 0 }
+        };
     }
     let single = |from: usize, to: usize| {
         let mut all = true;
@@ -417,7 +678,19 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
         return Some(victory_safe_changed_failed as *const () as usize);
     }
     let (from, to) = (victory_safe_merge_at as *const () as usize, victory_safe_merge_after as *const () as usize);
-    (from..to).contains(&at).then_some(victory_safe_merge_failed as *const () as usize)
+    if (from..to).contains(&at) {
+        return Some(victory_safe_merge_failed as *const () as usize);
+    }
+    let (from, to) = (victory_safe_put_sse2_at as *const () as usize, victory_safe_put_sse2_after as *const () as usize);
+    if (from..to).contains(&at) {
+        return Some(victory_safe_put_sse2_failed as *const () as usize);
+    }
+    let (from, to) = (victory_safe_changed_sse2_at as *const () as usize, victory_safe_changed_sse2_after as *const () as usize);
+    if (from..to).contains(&at) {
+        return Some(victory_safe_changed_sse2_failed as *const () as usize);
+    }
+    let (from, to) = (victory_safe_merge_sse2_at as *const () as usize, victory_safe_merge_sse2_after as *const () as usize);
+    (from..to).contains(&at).then_some(victory_safe_merge_sse2_failed as *const () as usize)
 }
 
 #[cfg(test)]

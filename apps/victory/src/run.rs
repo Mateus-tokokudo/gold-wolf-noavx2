@@ -29,13 +29,14 @@ fn skip_cpu_check(value: Option<&str>) -> bool {
 }
 
 #[cfg(any(windows, test))]
-fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()> {
-    if has_avx2 || skip_cpu_check(skip_env) {
+fn check_cpu_features_with(has_avx2: bool, ivy_bridge_enabled: bool, skip_env: Option<&str>) -> Result<()> {
+    if has_avx2 || ivy_bridge_enabled || skip_cpu_check(skip_env) {
         return Ok(());
     }
     anyhow::bail!(
-        "this CPU does not support AVX2, which Xbox Series titles require; \
-         set {SKIP_CPU_CHECK_ENV}=1 to bypass this check (for example under CPU emulation such as Intel SDE)"
+        "this CPU does not support AVX2, which Xbox Series titles require, and the \
+         Ivy Bridge translator is off; unset GOLDWOLF_IVY_BRIDGE=0 (or VICTORY_IVY_BRIDGE=0), \
+         or set {SKIP_CPU_CHECK_ENV}=1 to bypass this check (for example under CPU emulation such as Intel SDE)"
     );
 }
 
@@ -48,7 +49,7 @@ fn check_cpu_features() -> Result<()> {
     #[cfg(not(target_arch = "x86_64"))]
     let has_avx2 = true;
     let skip = std::env::var(SKIP_CPU_CHECK_ENV).ok();
-    check_cpu_features_with(has_avx2, skip.as_deref())
+    check_cpu_features_with(has_avx2, victory_loader::ivy_bridge::enabled(), skip.as_deref())
 }
 
 /// Optional code patches from `VICTORY_PATCH`: `rva=hexbytes[:expected],…`,
@@ -390,6 +391,16 @@ pub fn run(
     first_person::start(image.base(), u64::from(image.info().size_of_image), image.info().timestamp);
     population::start(image.base(), u64::from(image.info().size_of_image), image.info().timestamp);
     boot_watchdog_hold(&hash,image.base(), image.info().size_of_image as usize);
+    // Rewrite CPU instructions the host lacks (AVX2/FMA/BMI1/2/LZCNT/...)
+    // in the title and every loaded title DLL, after all hooks are placed
+    // and before any title thread runs. No-op with all features present.
+    // SAFETY: mapped and bound images, no title thread started yet.
+    unsafe {
+        victory_loader::ivy_bridge::install_image(&exe_name, &image)?;
+        for (name, dll) in &dlls {
+            victory_loader::ivy_bridge::install_image(name, dll)?;
+        }
+    }
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main
@@ -699,6 +710,8 @@ impl LateDlls {
                     );
                     show(name, dll.bind_imports(&resolver, self.policy)?);
                     set_image_path(dll.base(), &self.title_dir.join(name));
+                    // SAFETY: newly mapped and bound DLL; DllMain has not run yet.
+                    unsafe { victory_loader::ivy_bridge::install_image(name, dll)? };
                 }
                 // Visible before their `DllMain`s run, which may load more.
                 mapped.extend(new.iter().cloned());
@@ -829,8 +842,9 @@ mod tests {
     fn cpu_feature_check_matches_host() {
         let skip = std::env::var(super::SKIP_CPU_CHECK_ENV).ok();
         #[cfg(target_arch = "x86_64")]
-        let expected_ok =
-            std::arch::is_x86_feature_detected!("avx2") || skip.as_deref() == Some("1");
+        let expected_ok = std::arch::is_x86_feature_detected!("avx2")
+            || victory_loader::ivy_bridge::enabled()
+            || skip.as_deref() == Some("1");
         #[cfg(not(target_arch = "x86_64"))]
         let expected_ok = true;
         assert_eq!(super::check_cpu_features().is_ok(), expected_ok);
@@ -843,15 +857,15 @@ mod cpu_check_tests {
 
     #[test]
     fn avx2_present_passes() {
-        assert!(check_cpu_features_with(true, None).is_ok());
-        assert!(check_cpu_features_with(true, Some("0")).is_ok());
-        assert!(check_cpu_features_with(true, Some("1")).is_ok());
+        assert!(check_cpu_features_with(true, false, None).is_ok());
+        assert!(check_cpu_features_with(true, false, Some("0")).is_ok());
+        assert!(check_cpu_features_with(true, false, Some("1")).is_ok());
     }
 
     #[test]
     fn avx2_missing_fails_with_clear_error() {
         for skip in [None, Some(""), Some("0"), Some("true")] {
-            let err = check_cpu_features_with(false, skip).unwrap_err();
+            let err = check_cpu_features_with(false, false, skip).unwrap_err();
             let msg = err.to_string();
             assert!(msg.contains("AVX2"), "unexpected error: {msg}");
             assert!(msg.contains("Xbox Series"), "unexpected error: {msg}");
@@ -860,8 +874,14 @@ mod cpu_check_tests {
     }
 
     #[test]
+    fn avx2_missing_passes_when_ivy_bridge_enabled() {
+        assert!(check_cpu_features_with(false, true, None).is_ok());
+        assert!(check_cpu_features_with(false, true, Some("0")).is_ok());
+    }
+
+    #[test]
     fn skip_env_var_bypasses_missing_avx2() {
-        assert!(check_cpu_features_with(false, Some("1")).is_ok());
+        assert!(check_cpu_features_with(false, false, Some("1")).is_ok());
     }
 }
 

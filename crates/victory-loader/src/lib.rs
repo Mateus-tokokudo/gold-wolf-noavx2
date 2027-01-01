@@ -54,6 +54,12 @@ mod null_data;
 #[cfg(windows)]
 pub mod write_sites;
 #[cfg(windows)]
+pub mod ivy_bridge;
+#[cfg(windows)]
+mod ivy_bridge_rewriter;
+#[cfg(windows)]
+mod ud2_traps;
+#[cfg(windows)]
 mod windows;
 
 #[cfg(windows)]

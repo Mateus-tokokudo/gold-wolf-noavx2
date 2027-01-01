@@ -633,6 +633,17 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     // SAFETY: `n` bytes at `rip` are readable.
     let code = unsafe { settled_code(rip, n) };
     let code = &code[..n];
+    // Ivy Bridge translator: a short instruction it could not rewrite in
+    // place became `ud2`; emulate the original and step over it.
+    if crate::ud2_traps::has_traps()
+        && n >= 2
+        && code[0] == 0x0F
+        && code[1] == 0x0B
+        // SAFETY: `ctx` is a valid VEH exception context.
+        && unsafe { crate::ud2_traps::emulate(ctx) }
+    {
+        return CONTINUE_EXECUTION;
+    }
     let Some((what, len)) = decode::decode(code) else {
         // Two threads faulted on the same instruction: the first replaced it, with
         // a `jmp` to its stub or with a no-op, before this one read the bytes. Run
