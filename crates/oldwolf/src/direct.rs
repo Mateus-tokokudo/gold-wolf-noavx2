@@ -33,6 +33,8 @@ pub(crate) mod binding_validate;
 pub(crate) mod bindless;
 pub(crate) mod ambient;
 #[cfg(test)]
+mod clear_bench;
+#[cfg(test)]
 mod driver_try;
 mod missed_reflections;
 mod probe_rays;
@@ -42,6 +44,8 @@ mod root_bounds;
 pub(crate) mod pack64;
 pub(crate) mod gpu_fps;
 pub(crate) mod vgpr_opt;
+pub(crate) mod tiled_light_opt;
+pub(crate) mod quad_shuffle_opt;
 #[cfg(test)]
 mod gpu_shader_proof;
 pub(crate) mod labels;
@@ -1188,7 +1192,7 @@ impl Resource {
         }
     }
 
-    fn guest_image_range(&self) -> Option<Option<std::ops::Range<u64>>> {
+    pub(super) fn guest_image_range(&self) -> Option<Option<std::ops::Range<u64>>> {
         match &self.allocation {
             Allocation::GuestImage { address, .. } => {
                 let range = placed::console_texture(&self.desc)
@@ -6384,7 +6388,7 @@ impl NativeQueue {
             self.presenter.as_mut().unwrap().planes_taken =
                 std::iter::once(image.clone()).chain(over.clone()).map(|i| (false, i)).collect();
         }
-        let result = unsafe { self.presenter.as_mut().unwrap().blit_over(&image, over.as_ref(), diagnose) };
+        let result = unsafe { self.presenter.as_mut().unwrap().blit_over(&image, Some(&image), over.as_ref(), diagnose) };
         if checkpoints::wait_diag_enabled()
             && let Some(presenter) = self.presenter.as_mut()
             && let Some(wait) = presenter.take_fence_wait()

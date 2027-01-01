@@ -15,6 +15,7 @@
     <Compile Include="..\..\Services\PackagePaths.cs" Link="Services\PackagePaths.cs" />
     <Compile Include="..\..\Services\HardwareCheck.cs" Link="Services\HardwareCheck.cs" />
     <Compile Include="..\..\Services\SystemMemory.cs" Link="Services\SystemMemory.cs" />
+    <Compile Include="..\..\Services\SsdCopyService.cs" Link="Services\SsdCopyService.cs" />
     <Compile Include="..\..\Services\ExitSummary.cs" Link="Services\ExitSummary.cs" />
     <Compile Include="..\..\Services\EngineSessionService.cs" Link="Services\EngineSessionService.cs" />
     <Compile Include="..\..\Services\LogThinner.cs" Link="Services\LogThinner.cs" />

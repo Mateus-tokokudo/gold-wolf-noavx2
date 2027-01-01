@@ -36,6 +36,18 @@ use super::{
 
 use graphics::native::pass_stats;
 
+#[cfg(test)]
+#[path = "record_cpu_bench.rs"]
+pub(in crate::direct) mod record_cpu_bench;
+#[cfg(test)]
+#[path = "record_drive_bench.rs"]
+mod record_drive_bench;
+#[cfg(test)]
+#[path = "record_told.rs"]
+mod record_told;
+#[cfg(test)]
+pub(in crate::direct) use record_cpu_bench::bench_split;
+
 /// One value the segment stores for the title, on the GPU, at its own place
 /// among the segment's work.
 #[derive(Clone, Copy, Debug)]
@@ -148,6 +160,8 @@ pub(super) struct Scratch {
     dynamics: Slots,
     writes: Slots,
     image_slots: Slots,
+    /// How many images the last segment had.
+    images_before: usize,
     copy_candidates: Vec<(u64, u32)>,
     depth_uavs: descriptors::FastSet<u64>,
     storage_images: descriptors::FastSet<u64>,
@@ -662,6 +676,8 @@ impl<'a> Recorder<'a> {
         let _deferred = super::refresh::Deferring::enter();
         let _waits = waits::Recording::enter();
         let started = Instant::now();
+        #[cfg(test)]
+        let split = bench_split::enter(bench_split::Part::SegmentBegin);
         let first_marker = draw_markers::next_seq();
         crate::fault::begin_submission();
         let number = crate::fault::submission_number();
@@ -681,13 +697,24 @@ impl<'a> Recorder<'a> {
 
         let plain = crate::live::on(crate::live::Id::Core2PlainImages);
         let mut images = descriptors::BatchImages::new(descriptors::reuse_ready_images() && !plain);
+        if crate::live::at_once(crate::live::AT_ONCE_ROOM) {
+            images.reserve(self.scratch.images_before);
+        }
         let mut copies = crate::copy_backing::Batch::default();
         let mut skip = BTreeSet::new();
         let validate = binding_validate::validate_bindings() || binding_validate::guard_gpu_writes();
         let enforce = binding_validate::skip_invalid_bindings();
         let shared_records = if has_deferred && descriptors::side_by_side() && !validate && !enforce {
             self.root_leases_raw(&raw, &mut skip)?;
+            #[cfg(test)]
+            drop(split);
+            #[cfg(test)]
+            let split = bench_split::enter(bench_split::Part::Settle);
             self.settle_seeing_before_discover();
+            #[cfg(test)]
+            drop(split);
+            #[cfg(test)]
+            let _split = bench_split::enter(bench_split::Part::DiscoverWhole);
             self.discover_shared_fused(&raw, frame, &mut images, &mut copies, &mut skip, plain)?
         } else {
             if has_deferred {
@@ -711,6 +738,9 @@ impl<'a> Recorder<'a> {
                 &mut skip,
             )
         };
+        #[cfg(test)]
+        let split = bench_split::enter(bench_split::Part::SegmentMiddle);
+        self.scratch.images_before = images.views.len();
         let segment_buffers = self.segment_holds.take_buffers();
         if raw.len() > 1 && !copies.is_empty() {
             copies.check_aliases(false).map_err(copy_error)?;
@@ -786,11 +816,19 @@ impl<'a> Recorder<'a> {
         self.recording.depth_scratch = depth_buffer;
         self.recording.detile_scratch.clone_from(&self.scratch.detile);
         let mut lap = super::reuse::on().then(Instant::now);
+        #[cfg(test)]
+        drop(split);
+        #[cfg(test)]
+        let split = bench_split::enter(bench_split::Part::BodyWhole);
         // SAFETY: the slot is ours until the segment is dropped or retired.
         let result = unsafe {
             body.record(self.owner, &mut self.recording, &mut self.scratch, commands, &skip)
         };
         self.shared.stats.lap_if(super::Part::Body, &mut lap);
+        #[cfg(test)]
+        drop(split);
+        #[cfg(test)]
+        let _split = bench_split::enter(bench_split::Part::SegmentEnd);
         slot.staging = indirect_guard::take_local();
         let mut copies = std::mem::take(&mut self.recording.copies);
         let copy_scratch = std::mem::take(&mut self.recording.copy_scratch);
@@ -1299,6 +1337,8 @@ impl<'a> Recorder<'a> {
             changed += cursor.changed;
         }
         self.shared.stats.lap_if(super::Part::Known, &mut lap);
+        #[cfg(test)]
+        let _t_tail = bench_split::enter(bench_split::Part::DiscoverTail);
         let export_on = writeback::core2_export_enabled();
         let wake_targets = crate::live::on(crate::live::Id::TargetsWakeUsed);
         let reachable = std::mem::take(&mut scratch.reachable);
@@ -1878,6 +1918,8 @@ impl Body<'_> {
         let strict = direct::sync_shader_buffers_strict();
         let mut used = commands.len();
         unsafe {
+            #[cfg(test)]
+            let _t_vk_beg = bench_split::enter(bench_split::Part::VkBeginEnd);
             d.reset_command_pool(self.slot.pool, vk::CommandPoolResetFlags::empty())
                 .context("reset recorder command pool")?;
             d.begin_command_buffer(
@@ -1899,6 +1941,8 @@ impl Body<'_> {
                 S::ALL_COMMANDS
             };
             d.cmd_write_timestamp2(cmd, start_stage, times, 0);
+            #[cfg(test)]
+            drop(_t_vk_beg);
             self.profile = world_profile::BatchRecorder::begin(gpu, d, cmd, self.frame);
             if self.profile.as_ref().is_some_and(world_profile::BatchRecorder::dumps)
                 && crate::live::on(crate::live::Id::DepthScratchTrace)
@@ -1909,8 +1953,9 @@ impl Body<'_> {
 
         let mut pass: Vec<&graphics::native::NativeDraw> = Vec::new();
         let batch_guard = indirect_guard::batch_indirect_guard() && indirect_guard::enabled();
+        let fog_together = indirect_guard::fog_together();
         recording.compute_bind_reuse = crate::live::on(crate::live::Id::ComputeBindReuse);
-        let mut preguarded: std::collections::VecDeque<(usize, super::super::indirect::Inputs, Arc<Buffer>, u64)> =
+        let mut preguarded: std::collections::VecDeque<(usize, super::super::indirect::Inputs, Arc<Buffer>, u64, bool)> =
             std::collections::VecDeque::new();
         let mut preguard_until: usize = 0;
         let mut intra_barrier_at: Option<usize> = None;
@@ -1968,7 +2013,11 @@ impl Body<'_> {
                         if crate::live::on(crate::live::Id::ElideRedundantSync)
                             && !hidden_depth
                             && (after_full_barrier
-                                || (scope.is_read_only_transition() && !direct::sync_scope::narrow_barriers()))
+                                || (super::sync_track::allow_read_only_shortcut(
+                                    track_sync,
+                                    after_full_barrier,
+                                ) && scope.is_read_only_transition()
+                                    && !direct::sync_scope::narrow_barriers()))
                         {
                             continue;
                         }
@@ -2123,7 +2172,7 @@ impl Body<'_> {
                         self.written.push(target.resource.clone());
                         after_full_barrier = false;
                         if track_sync {
-                            sync_prior.add_write_image(image.image);
+                            super::sync_track::collect_clear_target(target, &mut sync_prior);
                         }
                         self.mark(d, world_profile::OpKind::Clear, "depth clear", 1);
                     }
@@ -2157,7 +2206,7 @@ impl Body<'_> {
                                 t.resource.touch_attachment(Some(t.image()));
                                 scratch.initialized.insert(t.image().image);
                                 if track_sync {
-                                    sync_prior.add_write_image(t.image().image);
+                                    super::sync_track::collect_clear_target(t, &mut sync_prior);
                                 }
                                 if writeback::core2_export_resource(&t.resource) {
                                     self.export_targets.push((t.resource.clone(), t.image_arc().clone(), None));
@@ -2171,7 +2220,7 @@ impl Body<'_> {
                             target.resource.touch_attachment(Some(target.image()));
                             scratch.initialized.insert(target.image().image);
                             if track_sync {
-                                sync_prior.add_write_image(target.image().image);
+                                super::sync_track::collect_clear_target(target, &mut sync_prior);
                             }
                             target.clear_color(cmd, *value, true);
                             if writeback::core2_export_resource(&target.resource) {
@@ -2191,7 +2240,9 @@ impl Body<'_> {
                         self.mark(d, world_profile::OpKind::Compute, "qualified dispatch", 1);
                     }
                     Command::NativeDispatch(dispatch) => {
-                        let pre = if batch_guard {
+                        let fog = |d: &crate::direct::pipeline::NativeDispatch| fog_together && indirect_guard::fog_step(d.shader_name());
+                        let is_fog = fog(dispatch);
+                        let pre = if batch_guard || is_fog {
                             if intra_barrier_at == Some(index) {
                                 intra_barrier_at = None;
                                 barrier(
@@ -2219,10 +2270,12 @@ impl Body<'_> {
                                         });
                                         continue;
                                     }
-                                    // Only repeats of this one shader overlap.
+                                    // Only repeats of this one shader overlap, and the steps of the fog.
                                     let nd = match next_cmd {
                                         Command::NativeDispatch(nd)
-                                            if offset == 0 || nd.shader_name() == dispatch.shader_name() => nd,
+                                            if offset == 0
+                                                || (batch_guard && nd.shader_name() == dispatch.shader_name())
+                                                || (is_fog && fog(nd)) => nd,
                                         _ => {
                                             ops.push(indirect_guard::GuardPlanOp::BarrierOrOther);
                                             break;
@@ -2232,7 +2285,7 @@ impl Body<'_> {
                                     if nd.may_write_shader_memory() {
                                         nd.writable_root_ranges(&mut write_ranges);
                                     }
-                                    let can_batch = nd.can_batch_indirect_guard(self.profile.as_ref());
+                                    let can_batch = nd.can_batch_indirect_guard(self.profile.as_ref(), is_fog);
                                     let indirect_arg = if can_batch {
                                         nd.single_indirect_batch().map(|b| {
                                             let start = b.arguments.guest_address().map_or(0, |a| a.saturating_add(b.offset));
@@ -2270,7 +2323,7 @@ impl Body<'_> {
                                         let copy_id = inputs.arguments.backing.copy_id;
                                         let guest = crate::copy_backing::cpu_address(copy_id)
                                             .and_then(|at| at.checked_add(inputs.arguments.offset));
-                                        resolved.push((ci, inputs, src_addr, guest, copy_id, batch.offset, nd.shader_name(), nd.use_pack64()));
+                                        resolved.push((ci, inputs, src_addr, guest, copy_id, batch.offset, nd.shader_name(), nd.pack64_now()));
                                     }
                                     recording.copies.set_command(Some(index));
                                     if !resolved.is_empty() {
@@ -2290,19 +2343,20 @@ impl Body<'_> {
                                             "indirect guard batch",
                                             items.len() as u32,
                                         );
-                                        for (slot, (ci, inputs, _, _, _, _, _, _)) in resolved.into_iter().enumerate() {
+                                        for (slot, (ci, inputs, _, _, _, _, _, halved)) in resolved.into_iter().enumerate() {
                                             preguarded.push_back((
                                                 ci,
                                                 inputs,
                                                 staging.clone(),
                                                 base_off + (slot as u64) * 16,
+                                                halved,
                                             ));
                                         }
                                     }
                                 }
                             }
                             if preguarded.front().is_some_and(|e| e.0 == index) {
-                                preguarded.pop_front().map(|(_, inputs, staging, off)| (inputs, staging, off))
+                                preguarded.pop_front().map(|(_, inputs, staging, off, halved)| (inputs, staging, off, halved))
                             } else {
                                 None
                             }
@@ -2397,6 +2451,8 @@ impl Body<'_> {
                         }
                         pass_stats::pass(pass.len());
                         let first = {
+                            #[cfg(test)]
+                            let _t_grp = bench_split::enter(bench_split::Part::PassGroup);
                             let mode = crate::live::int(crate::live::Id::GroupDraws);
                             graphics::group::group(mode, self.frame, &mut pass, &mut scratch.pass_indices);
                             pass[0]
@@ -2573,7 +2629,8 @@ impl Body<'_> {
                     Command::Upscale(upscale) => {
                         full_barrier(d, cmd);
                         waits::settled();
-                        if upscale.record(gpu, cmd) {
+                        let mut after = |_, name| unsafe { self.mark(d, world_profile::OpKind::Compute, name, 1) };
+                        if upscale.record(gpu, cmd, &mut after) {
                             self.written.push(upscale.output.clone());
                             self.dispatches += 1;
                         }
@@ -2640,6 +2697,8 @@ impl Body<'_> {
                 // `after_store` drained after the store; only publish the transfer.
                 barrier(d, cmd, (S::ALL_TRANSFER, A::TRANSFER_WRITE), (S::HOST, A::HOST_READ));
             }
+            #[cfg(test)]
+            let _t_vk_end = bench_split::enter(bench_split::Part::VkBeginEnd);
             d.cmd_write_timestamp2(cmd, S::ALL_COMMANDS, times, 1);
             d.end_command_buffer(cmd).context("end segment")?;
         }

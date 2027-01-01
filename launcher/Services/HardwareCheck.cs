@@ -671,6 +671,9 @@ public static class HardwareCheck
         }
     }
 
+    /// True: a hard drive, false: an SSD, null: not known.
+    public static bool? IsHardDrive(string path) => StorageProbe.IsHardDrive(path);
+
     private static class StorageProbe
     {
         private const uint FileShareRead = 0x1;

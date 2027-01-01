@@ -220,6 +220,182 @@ impl ListDraws {
     pub(in crate::direct) fn device<'a>(&'a self, fallback: &'a Device) -> &'a Device {
         self.device.as_deref().map_or(fallback, |d| &**d)
     }
+
+    #[cfg(test)]
+    pub(in crate::direct) fn test_set_device(&mut self, device: &Ref<Device>) {
+        self.device = Some(Held::own(device.clone()));
+    }
+
+    #[cfg(test)]
+    pub(in crate::direct) fn test_add_pass(
+        &mut self,
+        color: Arc<Attachment>,
+        depth: Option<Arc<Attachment>>,
+        extent: vk::Extent2D,
+        heaps: [u64; 2],
+    ) -> u32 {
+        let id = self.passes.len() as u32;
+        self.passes.push(PassSnap {
+            colors: smallvec::smallvec![Held::own(color)],
+            depth: depth.map(Held::own),
+            raw_viewport: Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: extent.width as f32,
+                height: extent.height as f32,
+                min: 0.0,
+                max: 1.0,
+            },
+            vk_viewport: vk::Viewport {
+                x: 0.0,
+                y: extent.height as f32,
+                width: extent.width as f32,
+                height: -(extent.height as f32),
+                min_depth: 0.0,
+                max_depth: 1.0,
+            },
+            raw_scissor: Scissor {
+                left: 0,
+                top: 0,
+                right: extent.width as i32,
+                bottom: extent.height as i32,
+            },
+            depth_bounds: [0.0, 1.0],
+            blend_factor: [1.0; 4],
+            stencil_ref: 0,
+            heaps,
+            _retained_heaps: None,
+        });
+        id
+    }
+
+    #[cfg(test)]
+    pub(in crate::direct) fn test_add_root(
+        &mut self,
+        sig: &Ref<root::Signature>,
+        constants: &[u32; 8],
+        cbv_addr: u64,
+        srv_addr: u64,
+        vs_table: u64,
+        ps_table: u64,
+    ) -> u32 {
+        let word_start = self.root_words.len() as u32;
+        self.root_words.extend_from_slice(constants);
+        let entry_start = self.root_entries.len() as u32;
+        self.root_entries.extend_from_slice(&[
+            SnapBinding::Constant { start: word_start, len: 8, written: 0xFF },
+            SnapBinding::Address(cbv_addr),
+            SnapBinding::Address(srv_addr),
+            SnapBinding::Table(vs_table),
+            SnapBinding::Table(ps_table),
+        ]);
+        let id = self.roots.len() as u32;
+        self.roots.push((Some(Held::own(sig.clone())), entry_start, 5));
+        id
+    }
+
+    /// The root arguments of a draw, as they are, behind eight constants.
+    #[cfg(test)]
+    pub(in crate::direct) fn test_add_entries(
+        &mut self,
+        sig: &Ref<root::Signature>,
+        constants: &[u32; 8],
+        entries: &[SnapBinding],
+    ) -> u32 {
+        let start = self.root_words.len() as u32;
+        self.root_words.extend_from_slice(constants);
+        let entry_start = self.root_entries.len() as u32;
+        self.root_entries.push(SnapBinding::Constant { start, len: 8, written: 0xFF });
+        self.root_entries.extend_from_slice(entries);
+        let id = self.roots.len() as u32;
+        self.roots.push((Some(Held::own(sig.clone())), entry_start, entries.len() as u8 + 1));
+        id
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::direct) fn test_add_indexed_draw(
+        &mut self,
+        program: Arc<NativeGraphics>,
+        pass_id: u32,
+        root_id: u32,
+        extent: vk::Extent2D,
+        has_depth: bool,
+        vbs: &[(u32, Arc<crate::memory::Buffer>, u64, u64, u64, u64)],
+        ib: (Arc<crate::memory::Buffer>, u64, u64, u64),
+        index_count: u32,
+    ) -> u32 {
+        let vb_start = self.vertices.len() as u32;
+        for (slot, buf, addr, offset, size, stride) in vbs {
+            self.vertices.push((
+                *slot,
+                Range {
+                    address: *addr,
+                    buffer: Held::own(buf.clone()),
+                    offset: *offset,
+                    size: *size,
+                },
+                *stride,
+            ));
+        }
+        let idx_i = self.indices.len() as u32;
+        self.indices.push(Range {
+            address: ib.1,
+            buffer: Held::own(ib.0),
+            offset: ib.2,
+            size: ib.3,
+        });
+        let id = self.draws.len() as u32;
+        self.draws.push(DeferredDraw {
+            program: Held::own(program),
+            pass_id,
+            root_id,
+            extent,
+            scissor: vk::Rect2D { offset: vk::Offset2D::default(), extent },
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            has_depth,
+            vb_len: vbs.len() as u8,
+            vb_start,
+            index: Some((idx_i, vk::IndexType::UINT16)),
+            arguments: Arguments::Indexed {
+                count: index_count,
+                instances: 1,
+                start: 0,
+                vertex: 0,
+                instance: 0,
+            },
+            launch: DeferredLaunch::None,
+        });
+        id
+    }
+
+    #[cfg(test)]
+    pub(in crate::direct) fn test_add_mesh_draw(
+        &mut self,
+        program: Arc<NativeGraphics>,
+        pass_id: u32,
+        root_id: u32,
+        extent: vk::Extent2D,
+        has_depth: bool,
+        groups: u32,
+    ) -> u32 {
+        let id = self.draws.len() as u32;
+        self.draws.push(DeferredDraw {
+            program: Held::own(program),
+            pass_id,
+            root_id,
+            extent,
+            scissor: vk::Rect2D { offset: vk::Offset2D::default(), extent },
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            has_depth,
+            vb_len: 0,
+            vb_start: 0,
+            index: None,
+            arguments: Arguments::Linear { count: 0, instances: 0, start: 0, instance: 0 },
+            launch: DeferredLaunch::MeshDirect(groups),
+        });
+        id
+    }
 }
 
 pub(in crate::direct) fn give_spares(mut arena: ListDraws) {
@@ -1251,6 +1427,10 @@ impl DrawPool {
         }
 
         let Command::NativeDraw(dst) = &mut self.slots[pool_slot] else { unreachable!() };
+        #[cfg(test)]
+        let _t_fill = crate::direct::core2::record::bench_split::enter(
+            crate::direct::core2::record::bench_split::Part::FillAndAdmit,
+        );
         fill_fixed_fields(dst, def, pass, arena, list_device, set, layout);
 
         let (ref sig_opt, entries_start, entries_len) = arena.roots[def.root_id as usize];
@@ -1275,9 +1455,15 @@ impl DrawPool {
                 dst._root_buffers
                     .admit_in_place_roots(owner, &snap_root, &def.program.name, &stage.push)?;
             }
+            #[cfg(test)]
+            drop(_t_fill);
             for (i, s) in def.program.stages.iter().enumerate() {
                 let writes_before_stage = dst.copy_writes.mark();
                 self.ranges.clear();
+                #[cfg(test)]
+                let _t_push = crate::direct::core2::record::bench_split::enter(
+                    crate::direct::core2::record::bench_split::Part::ResolvePush,
+                );
                 resolve_push_with_spans(
                     owner,
                     heap_map,
@@ -1299,7 +1485,13 @@ impl DrawPool {
                     hoisted_epochs,
                 )
                 .with_context(|| format!("graphics shader stage {i} ({})", def.program.name))?;
+                #[cfg(test)]
+                drop(_t_push);
 
+                #[cfg(test)]
+                let _t_tab = crate::direct::core2::record::bench_split::enter(
+                    crate::direct::core2::record::bench_split::Part::TableUsesSync,
+                );
                 let mut slot_map: [Option<(usize, u64)>; 32] = [None; 32];
                 for &(idx, root_slot, base) in &self.ranges {
                     let k = idx as usize;
@@ -1323,6 +1515,12 @@ impl DrawPool {
                         }
                     }
                 }
+                #[cfg(test)]
+                drop(_t_tab);
+                #[cfg(test)]
+                let _t_dyn = crate::direct::core2::record::bench_split::enter(
+                    crate::direct::core2::record::bench_split::Part::DynamicAndMesh,
+                );
                 let dynamic = def.program.dynamic.get(i) == Some(&true);
                 if dynamic {
                     bindless::dynamic_reads(&snap_root, &s.push, &mut dst.dynamic_sync, &mut dst.copy_writes);
@@ -1344,6 +1542,10 @@ impl DrawPool {
                 }
             }
 
+            #[cfg(test)]
+            let _t_mesh = crate::direct::core2::record::bench_split::enter(
+                crate::direct::core2::record::bench_split::Part::DynamicAndMesh,
+            );
             let mut look = Look::Title(&owner.authored);
             let (mesh_draw, replay_launch) = match (def.program.mesh, mesh_launch) {
                 (Some(meta), Some(launch)) => (

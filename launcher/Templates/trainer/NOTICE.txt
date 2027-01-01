@@ -27,3 +27,12 @@ No game files, assets, or copyrighted title data are included.
    Included as an unmodified copy of nativedb/db/1794606036/native_table_full.json
    (confidence values retained). The CC BY 4.0 license covers only the NativeDB
    data and grants nothing over GTA VI or other third-party material or trademarks.
+
+4. Kerosene 0.15.6-alpha (kerosene\Kerosene.asi and kerosene\Kerosene\)
+   Author / Source: ACDevkit
+   https://github.com/ACDevkit/Kerosene
+   Files as released, without its updater. License texts: kerosene\licenses
+
+5. ViceHook 0.38.1 (kerosene\ViceHook.dll)
+   Author / Source: 0x000NULL/vicehook
+   https://github.com/0x000NULL/vicehook

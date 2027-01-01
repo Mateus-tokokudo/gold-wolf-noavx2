@@ -184,13 +184,15 @@ impl Bind {
 }
 
 struct Pass {
+    /// In a frame dump.
+    name: &'static str,
     code: &'static [u8],
     binds: &'static [(u32, Bind)],
 }
 
 macro_rules! pass {
     ($name:literal, $($at:literal: $bind:expr),* $(,)?) => {
-        Pass { code: include_bytes!(concat!("fsr3/", $name, ".spv")), binds: &[$(($at, $bind)),*] }
+        Pass { name: concat!("fsr ", $name), code: include_bytes!(concat!("fsr3/", $name, ".spv")), binds: &[$(($at, $bind)),*] }
     };
 }
 
@@ -219,6 +221,7 @@ static PASS: [Pass; PASSES] = [
         7: In(Scratch), 8: Color, 9: OutNow(Upscaled), 11: Out(Locks), 12: FRAME, 1001: Linear),
     pass!("rcas", 0: Exposure, 1: Now(Upscaled), 2: Output, 4: Block(SHARPEN, 16)),
 ];
+const CHANGES: usize = 2;
 const PLAIN: usize = 6;
 const SHARP: usize = 7;
 const RCAS: usize = 8;
@@ -243,11 +246,29 @@ fn tile_fits(drawn: [u32; 2], shown: [u32; 2]) -> bool {
     })
 }
 
-fn tile_code(index: usize, packed: bool) -> Option<&'static [u8]> {
+/// Bits of a way to run a pass: `tile.py`'s module, `short.py`'s, or that of both.
+/// A pass need not have each.
+const TILE: usize = 1;
+const SHORT: usize = 2;
+const WAYS: usize = 4;
+
+/// The other ways to the same picture; 0 is the pass's own code.
+fn way_code(index: usize, packed: bool, way: usize) -> Option<&'static [u8]> {
+    macro_rules! ways {
+        ($name:literal) => {
+            match way {
+                TILE => Some(include_bytes!(concat!("fsr3/", $name, "_tile.spv")).as_slice()),
+                SHORT => Some(include_bytes!(concat!("fsr3/", $name, "_short.spv")).as_slice()),
+                3 => Some(include_bytes!(concat!("fsr3/", $name, "_tile_short.spv")).as_slice()),
+                _ => None,
+            }
+        };
+    }
     match (index, packed) {
-        (PLAIN, true) => Some(include_bytes!("fsr3/accumulate_packed_tile.spv")),
-        (PLAIN, false) => Some(include_bytes!("fsr3/accumulate_tile.spv")),
-        (SHARP, _) => Some(include_bytes!("fsr3/accumulate_sharpen_tile.spv")),
+        (PLAIN, true) => ways!("accumulate_packed"),
+        (PLAIN, false) => ways!("accumulate"),
+        (SHARP, _) => ways!("accumulate_sharpen"),
+        (CHANGES, _) if way == SHORT => Some(include_bytes!("fsr3/shading_change_pyramid_short.spv")),
         _ => None,
     }
 }
@@ -262,8 +283,15 @@ struct Made {
 struct Pipe {
     set: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
-    pipeline: vk::Pipeline,
-    tiled: Option<vk::Pipeline>,
+    /// Null for a way there is not.
+    ways: [vk::Pipeline; WAYS],
+}
+
+impl Pipe {
+    /// The way asked for, or what comes nearest.
+    fn way(&self, way: usize) -> vk::Pipeline {
+        [way, way & TILE, way & SHORT].map(|w| self.ways[w]).into_iter().find(|p| *p != vk::Pipeline::null()).unwrap_or(self.ways[0])
+    }
 }
 
 /// What it is made for. Smaller drawn sizes work too.
@@ -455,8 +483,7 @@ impl Fsr3 {
         self.pipes.push(Pipe {
             set: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            pipeline: vk::Pipeline::null(),
-            tiled: None,
+            ways: [vk::Pipeline::null(); WAYS],
         });
         let pipe = self.pipes.last_mut().context("just pushed")?;
         unsafe {
@@ -481,11 +508,13 @@ impl Fsr3 {
                 d.destroy_shader_module(module, None);
                 Ok(crate::pipeline_journal::pipeline_result(d, made?)?)
             };
-            pipe.pipeline = make(code)?;
-            if let Some(tile) = tile_code(index, self.shape.packed) {
-                match make(tile) {
-                    Ok(pipeline) => pipe.tiled = Some(pipeline),
-                    Err(error) => eprintln!("oldwolf fsr | using original accumulation for pass {index}: {error:#}"),
+            pipe.ways[0] = make(code)?;
+            for way in 1..WAYS {
+                if let Some(code) = way_code(index, self.shape.packed, way) {
+                    match make(code) {
+                        Ok(pipeline) => pipe.ways[way] = pipeline,
+                        Err(error) => eprintln!("oldwolf fsr | {} goes without way {way}: {error:#}", PASS[index].name),
+                    }
                 }
             }
         }
@@ -515,13 +544,17 @@ impl Fsr3 {
 
     /// The passes of one frame. The title's images have to be finished and
     /// visible to compute shaders before it; the output is written by them.
+    /// `after` is called behind each pass, with its name.
     ///
     /// # Safety
     /// `cmd` is open outside a render pass, and the views are of live images
     /// in the general layout.
-    pub(crate) unsafe fn record(&self, cmd: vk::CommandBuffer, frame: &Frame, pictures: &Pictures) {
+    pub(crate) unsafe fn record(
+        &self, cmd: vk::CommandBuffer, frame: &Frame, pictures: &Pictures, after: &mut dyn FnMut(vk::CommandBuffer, &'static str),
+    ) {
         unsafe {
             self.prepare(cmd, frame);
+            after(cmd, "fsr clears");
             let [w, h] = frame.drawn;
             let eighths = |v: u32| v.div_ceil(8);
             let drawn = [eighths(w), eighths(h)];
@@ -530,12 +563,16 @@ impl Fsr3 {
             let half = [eighths(w / 2), eighths(h / 2)];
             for (index, groups) in [drawn, tiles, tiles, half, drawn, drawn].into_iter().enumerate() {
                 self.pass(cmd, index, groups, frame, pictures);
+                after(cmd, PASS[index].name);
             }
             if frame.sharpness.is_some() {
                 self.pass(cmd, SHARP, shown, frame, pictures);
+                after(cmd, PASS[SHARP].name);
                 self.pass(cmd, RCAS, frame.shown.map(|v| v.div_ceil(16)), frame, pictures);
+                after(cmd, PASS[RCAS].name);
             } else {
                 self.pass(cmd, PLAIN, shown, frame, pictures);
+                after(cmd, PASS[PLAIN].name);
             }
         }
     }
@@ -699,10 +736,10 @@ impl Fsr3 {
             })
             .collect();
         unsafe {
-            let pipeline = pipe.tiled.filter(|_| {
-                crate::live::on(crate::live::Id::FsrTile) && tile_fits(frame.drawn, frame.shown)
-            }).unwrap_or(pipe.pipeline);
-            d.cmd_bind_pipeline(cmd, point, pipeline);
+            let on = |id| usize::from(crate::live::on(id));
+            let tile = on(crate::live::Id::FsrTile) * usize::from(tile_fits(frame.drawn, frame.shown));
+            let way = tile * TILE | on(crate::live::Id::FsrShort) * SHORT;
+            d.cmd_bind_pipeline(cmd, point, pipe.way(way));
             self.push.cmd_push_descriptor_set(cmd, point, pipe.layout, 0, &writes);
             d.cmd_dispatch(cmd, groups[0], groups[1], 1);
             self.barrier(cmd, Stage::COMPUTE_SHADER, Stage::COMPUTE_SHADER);
@@ -716,10 +753,9 @@ impl Drop for Fsr3 {
         // SAFETY: the owner waited for the frames that use them; null is fine.
         unsafe {
             for pipe in &self.pipes {
-                if let Some(tile) = pipe.tiled {
-                    d.destroy_pipeline(tile, None);
+                for pipeline in pipe.ways {
+                    d.destroy_pipeline(pipeline, None);
                 }
-                d.destroy_pipeline(pipe.pipeline, None);
                 d.destroy_pipeline_layout(pipe.layout, None);
                 d.destroy_descriptor_set_layout(pipe.set, None);
             }
@@ -756,6 +792,9 @@ unsafe fn allocate(
 }
 
 #[cfg(test)]
+mod card_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -770,11 +809,61 @@ mod tests {
         assert!(!tile_fits([u32::MAX, 1], [16384, 2]));
         for i in 0..PASSES {
             for packed in [false, true] {
-                assert_eq!(tile_code(i, packed).is_some(), matches!(i, PLAIN | SHARP));
+                assert!(way_code(i, packed, 0).is_none());
+                for way in 1..WAYS {
+                    assert_eq!(way_code(i, packed, way).is_some(), matches!(i, PLAIN | SHARP) || i == CHANGES && way == SHORT);
+                }
             }
         }
-        assert_ne!(tile_code(PLAIN, true), tile_code(PLAIN, false));
-        assert_eq!(tile_code(SHARP, true), tile_code(SHARP, false));
+        for way in 1..WAYS {
+            assert_ne!(way_code(PLAIN, true, way), way_code(PLAIN, false, way));
+            assert_eq!(way_code(SHARP, true, way), way_code(SHARP, false, way));
+        }
+    }
+
+    #[test]
+    fn a_way_that_is_not_there_gives_the_nearest() {
+        use ash::vk::Handle;
+        let made = |there: [u64; WAYS]| Pipe {
+            set: vk::DescriptorSetLayout::null(),
+            layout: vk::PipelineLayout::null(),
+            ways: there.map(vk::Pipeline::from_raw),
+        };
+        let picks = |there| std::array::from_fn(|way| made(there).way(way).as_raw());
+        assert_eq!(picks([9, 1, 2, 3]), [9, 1, 2, 3]);
+        assert_eq!(picks([9, 1, 2, 0]), [9, 1, 2, 1]);
+        assert_eq!(picks([9, 0, 2, 0]), [9, 9, 2, 2]);
+        assert_eq!(picks([9, 0, 0, 0]), [9; WAYS]);
+    }
+
+    /// `short.py` leaves out twelve weights, two sines and two divisions each, and
+    /// nothing else; in the pyramid it changes only how five numbers are kept.
+    #[test]
+    fn the_short_ways_read_what_the_long_ones_do() {
+        let count = |code: &[u8]| {
+            let words: Vec<u32> = code.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+            let (mut at, mut sines, mut divisions, mut fetches) = (5, 0, 0, 0);
+            while at < words.len() {
+                match words[at] & 0xffff {
+                    12 if words[at + 4] == 13 => sines += 1,
+                    136 => divisions += 1,
+                    87..=98 => fetches += 1,
+                    _ => {}
+                }
+                at += (words[at] >> 16) as usize;
+            }
+            (sines, divisions, fetches)
+        };
+        for (index, packed) in [(PLAIN, false), (PLAIN, true), (SHARP, false)] {
+            let own = if packed { super::packed(index) } else { None }.unwrap_or(PASS[index].code);
+            for (long, way) in [(own, SHORT), (way_code(index, packed, TILE).unwrap(), TILE | SHORT)] {
+                let (sines, divisions, fetches) = count(long);
+                assert_eq!(sines, 40);
+                assert_eq!(count(way_code(index, packed, way).unwrap()), (16, divisions - 24, fetches));
+            }
+        }
+        assert_eq!(PASS[CHANGES].name, "fsr shading_change_pyramid");
+        assert_eq!(count(way_code(CHANGES, false, SHORT).unwrap()), count(PASS[CHANGES].code));
     }
 
     // The two axes are independent. Compare the original ordered taps with

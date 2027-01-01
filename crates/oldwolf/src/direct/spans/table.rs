@@ -197,6 +197,11 @@ impl<S: Stretch> Table<S> {
         &mut self.kept[self.last].as_mut().expect("the one just found").stretch
     }
 
+    pub(super) fn last_with_own(&mut self) -> (&mut S, bool) {
+        let entry = self.kept[self.last].as_mut().expect("the one just found");
+        (&mut entry.stretch, entry.own)
+    }
+
     fn drop_at(&mut self, at: usize) {
         if self.kept[at].take().is_some() {
             self.reach.set(at, NOWHERE);

@@ -28,10 +28,20 @@
 //! library unless the switch is `all`.
 //!
 //! Values of `VICTORY_SKIP_MOVIES`: `0` or empty is off, unset or `1` skips
-//! movies that do not loop, `all` skips those that loop as well (once each).
+//! movies that do not loop until the world is there ([`world_is_there`]): the
+//! films on televisions and telephones do not loop either, and play. `all`
+//! skips those that loop as well (once each), all the time.
+//!
+//! The library decodes a film with the processor into planes of the title's
+//! memory, two sets in turn, which the title then draws as textures. Nobody
+//! told the renderer, so a screen showed the first picture of each set in turn
+//! for ever. `BinkRegisterFrameBuffers` says where the planes lie; after
+//! `BinkDoFrame` and a finished `BinkDoFrameAsyncWait` they are told as written,
+//! as a load from the disk is. `VICTORY_FILM_FRAMES=0` is the way it was.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
@@ -148,6 +158,8 @@ struct Movie {
     paced: bool,
     /// Already sent to its last frame.
     jumped: bool,
+    /// Named in the log.
+    told: bool,
 }
 
 /// The state machine behind the wrappers: what to do with each call, per
@@ -156,6 +168,8 @@ pub struct Skipper {
     mode: SkipMode,
     api: Api,
     movies: Mutex<HashMap<usize, Movie>>,
+    /// The world was drawn: films play from now on.
+    world: AtomicBool,
 }
 
 impl Skipper {
@@ -164,6 +178,23 @@ impl Skipper {
             mode,
             api,
             movies: Mutex::new(HashMap::new()),
+            world: AtomicBool::new(false),
+        }
+    }
+
+    fn skips(&self, looping: Option<bool>) -> bool {
+        self.mode.skips(looping) && (self.mode == SkipMode::All || !self.world.load(Relaxed))
+    }
+
+    /// A line for each of the first films, to see in a player's log what the
+    /// title plays and what became of it.
+    fn tell(&self, bink: Bink, looping: Option<bool>) {
+        static TOLD: AtomicU32 = AtomicU32::new(0);
+        if TOLD.fetch_add(1, Relaxed) < 60 {
+            // SAFETY: a live handle, as the title passed it to us.
+            let info = unsafe { (self.api.describe)(bink) };
+            println!("oldwolf movie | {}x{} frames={} loops={looping:?} skipped={}",
+                info.width, info.height, info.frames, self.skips(looping));
         }
     }
 
@@ -231,10 +262,13 @@ impl Skipper {
             let mut movies = self.movies();
             let movie = movies.entry(bink as usize).or_default();
             movie.paced = true;
+            if !std::mem::replace(&mut movie.told, true) {
+                self.tell(bink, movie.looping);
+            }
             // A movie that loops, once sent to its last frame, plays on at
             // the library's pace.
             let resumed = movie.jumped && movie.looping == Some(true);
-            if self.mode.skips(movie.looping) && !resumed {
+            if self.skips(movie.looping) && !resumed {
                 return 0;
             }
         }
@@ -281,7 +315,7 @@ impl Skipper {
     fn take_jump(&self, bink: Bink) -> bool {
         let mut movies = self.movies();
         match movies.get_mut(&(bink as usize)) {
-            Some(movie) if movie.paced && !movie.jumped && self.mode.skips(movie.looping) => {
+            Some(movie) if movie.paced && !movie.jumped && self.skips(movie.looping) => {
                 movie.jumped = true;
                 true
             }
@@ -306,6 +340,14 @@ fn skipper() -> Option<&'static Skipper> {
     SKIPPER.get().and_then(Option::as_ref)
 }
 
+/// The world was drawn for the first time: the films of the start are over,
+/// and those of televisions and telephones play in full.
+pub fn world_is_there() {
+    if let Some(skipper) = skipper() {
+        skipper.world.store(true, Relaxed);
+    }
+}
+
 unsafe extern "system" fn set_will_loop_hook(bink: Bink, will_loop: i32) {
     if let Some(skipper) = skipper() {
         // SAFETY: the title's own call.
@@ -319,6 +361,8 @@ unsafe extern "system" fn wait_hook(bink: Bink) -> i32 {
 }
 
 unsafe extern "system" fn next_frame_hook(bink: Bink) {
+    // For a title that finds out by itself that the threads are done.
+    decoded(bink as usize);
     if let Some(skipper) = skipper() {
         // SAFETY: the title's own call.
         unsafe { skipper.next_frame(bink) }
@@ -326,10 +370,122 @@ unsafe extern "system" fn next_frame_hook(bink: Bink) {
 }
 
 unsafe extern "system" fn close_hook(bink: Bink) {
+    if let Some(films) = PLANES.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        films.remove(&(bink as usize));
+    }
     if let Some(skipper) = skipper() {
         // SAFETY: the title's own call.
         unsafe { skipper.close(bink) }
     }
+}
+
+/// The environment variable that leaves film frames untold with `0`.
+const FRAMES_SWITCH: &str = "VICTORY_FILM_FRAMES";
+
+/// The library's `BinkRegisterFrameBuffers`, `BinkDoFrame` and
+/// `BinkDoFrameAsyncWait`, 0 until bound. Each is passed on with the four
+/// registers an argument can be in.
+static DECODERS: [(&str, AtomicUsize); 3] = [
+    ("BinkRegisterFrameBuffers", AtomicUsize::new(0)),
+    ("BinkDoFrame", AtomicUsize::new(0)),
+    ("BinkDoFrameAsyncWait", AtomicUsize::new(0)),
+];
+
+/// The planes of each film in the title's memory: start and bytes.
+static PLANES: Mutex<Option<HashMap<usize, Vec<(usize, usize)>>>> = Mutex::new(None);
+
+type Any = unsafe extern "system" fn(usize, usize, usize, usize) -> usize;
+
+/// # Safety
+/// The title's own call of the library's function `which`.
+unsafe fn pass_on(which: usize, a: [usize; 4]) -> usize {
+    // SAFETY: a wrapper is bound only once its original is stored.
+    let original: Any = unsafe { std::mem::transmute(DECODERS[which].1.load(Relaxed)) };
+    // SAFETY: per the caller.
+    unsafe { original(a[0], a[1], a[2], a[3]) }
+}
+
+/// The planes a `BINKFRAMEBUFFERS` names: six numbers (frame sets, width and
+/// height of the planes for brightness, those for colour, the set in use), then
+/// for each set five planes (brightness, two of colour, alpha, HDR), each an
+/// address, a flag and the bytes of a row.
+///
+/// # Safety
+/// `buffers` is null or such a structure, as the library reads it.
+unsafe fn planes_of(buffers: usize) -> Vec<(usize, usize)> {
+    if buffers == 0 {
+        return Vec::new();
+    }
+    // SAFETY: per the caller, for the places below.
+    let word = |at: usize| unsafe { ((buffers + at) as *const u32).read_unaligned() as usize };
+    let sets = word(0);
+    if !(1..=8).contains(&sets) {
+        return Vec::new();
+    }
+    let mut planes: Vec<_> = (0..sets * 5)
+        .filter_map(|i| {
+            let (at, rows) = (24 + 16 * i, if matches!(i % 5, 1 | 2) { word(16) } else { word(8) });
+            let (start, row) = (word(at) | word(at + 4) << 32, word(at + 12));
+            let real = start > 0x1_0000 && start < 1 << 47 && (1..=1 << 16).contains(&row) && (1..=1 << 14).contains(&rows);
+            real.then_some((start, row * rows))
+        })
+        .collect();
+    planes.sort_unstable();
+    planes.dedup();
+    planes
+}
+
+unsafe extern "system" fn register_hook(bink: usize, buffers: usize, c: usize, d: usize) -> usize {
+    // SAFETY: the title's own call; it filled the structure for the library.
+    let planes = unsafe { planes_of(buffers) };
+    static TOLD: AtomicU32 = AtomicU32::new(0);
+    if TOLD.fetch_add(1, Relaxed) < 20 {
+        println!("oldwolf movie | film={bink:#x} planes={} first={:x?}", planes.len(), planes.iter().take(4).collect::<Vec<_>>());
+    }
+    PLANES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(bink, planes);
+    // SAFETY: the title's own call.
+    unsafe { pass_on(0, [bink, buffers, c, d]) }
+}
+
+/// A frame of this film lies in its planes.
+fn decoded(bink: usize) {
+    let planes = PLANES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|films| films.get(&bink).cloned());
+    for (at, bytes) in planes.unwrap_or_default() {
+        #[cfg(not(test))]
+        crate::graphics::title_memory_written(at, bytes, false);
+        #[cfg(test)]
+        tests::note(format!("written {at:x} {bytes}"));
+    }
+}
+
+unsafe extern "system" fn do_frame_hook(bink: usize, b: usize, c: usize, d: usize) -> usize {
+    // SAFETY: the title's own call.
+    let got = unsafe { pass_on(1, [bink, b, c, d]) };
+    decoded(bink);
+    got
+}
+
+unsafe extern "system" fn async_wait_hook(bink: usize, b: usize, c: usize, d: usize) -> usize {
+    // SAFETY: the title's own call.
+    let got = unsafe { pass_on(2, [bink, b, c, d]) };
+    // A number of 32 bits: 0 while threads still decode.
+    if got as u32 != 0 {
+        decoded(bink);
+    }
+    got
+}
+
+/// As [`wrap_import`], for the functions that say where a film's frames are and
+/// when one is there.
+fn wrap_decoder(dll: &str, name: &str, address: usize) -> usize {
+    if !is_bink_dll(dll) || address == 0 {
+        return address;
+    }
+    let Some(i) = DECODERS.iter().position(|(known, _)| *known == name) else {
+        return address;
+    };
+    DECODERS[i].1.store(address, Relaxed);
+    [register_hook as Any, do_frame_hook as Any, async_wait_hook as Any][i] as usize
 }
 
 /// The address to bind an import of `name` from the DLL `dll` to, given the
@@ -368,6 +524,8 @@ pub struct SkipMovies<'a> {
     inner: &'a dyn ImportResolver,
     exports: Exports<'a>,
     mode: SkipMode,
+    /// Film frames are told as written.
+    frames: bool,
 }
 
 impl<'a> SkipMovies<'a> {
@@ -387,6 +545,7 @@ impl<'a> SkipMovies<'a> {
             inner,
             exports,
             mode,
+            frames: std::env::var_os(FRAMES_SWITCH).is_none_or(|v| v != "0"),
         }
     }
 
@@ -415,10 +574,14 @@ impl ImportResolver for SkipMovies<'_> {
                     provenance: Provenance::Title,
                 },
                 ImportSymbol::Name { name, .. },
-            ) if self.mode != SkipMode::Off => Resolution::Found {
-                address: wrap_import(self.mode, dll, name, address, &|export| {
-                    (self.exports)(dll, export)
-                }),
+            ) => Resolution::Found {
+                address: wrap_import(
+                    self.mode,
+                    dll,
+                    name,
+                    if self.frames { wrap_decoder(dll, name, address) } else { address },
+                    &|export| (self.exports)(dll, export),
+                ),
                 provenance: Provenance::Title,
             },
             (found, _) => found,
@@ -442,7 +605,7 @@ mod tests {
         static STUCK: Cell<bool> = const { Cell::new(false) };
     }
 
-    fn note(call: String) {
+    pub(super) fn note(call: String) {
         CALLS.with(|c| c.borrow_mut().push(call));
     }
 
@@ -556,6 +719,22 @@ mod tests {
                 "close 1000"
             ]
         );
+    }
+
+    #[test]
+    fn a_movie_in_the_world_plays_in_full() {
+        let s = Skipper::new(SkipMode::NonLooping, fake_api());
+        s.world.store(true, Relaxed);
+        // SAFETY: the fakes take any handle.
+        unsafe {
+            s.set_will_loop(MOVIE, 0);
+            assert_eq!(s.wait(MOVIE), 1, "the library says when");
+            s.next_frame(MOVIE);
+        }
+        assert_eq!(calls(), ["loop 1000 0", "wait 1000", "next 1000"]);
+        let all = Skipper::new(SkipMode::All, fake_api());
+        all.world.store(true, Relaxed);
+        assert!(all.skips(Some(false)), "`all` is for test runs and stays");
     }
 
     #[test]
@@ -782,6 +961,51 @@ mod tests {
                 fake_close as unsafe extern "system" fn(Bink) as usize,
             ),
         ])
+    }
+
+    unsafe extern "system" fn fake_decoder(_: usize, done: usize, _: usize, _: usize) -> usize {
+        done
+    }
+
+    /// Two sets of planes, colour at half the height: after a frame that is
+    /// there all of them are told, after a wait in vain none.
+    #[test]
+    fn a_decoded_frame_is_told_as_written() {
+        let mut buffers = vec![2u32, 1920, 1088, 960, 544, 0];
+        for set in 0..2u32 {
+            for plane in [(1, 1920), (2, 960), (3, 960), (0, 0), (0, 0)] {
+                buffers.extend([(set * 8 + plane.0) << 24, 0, 0, plane.1]);
+            }
+        }
+        let bind = |name| {
+            let hook = wrap_decoder("Bink2Scarlett.dll", name, fake_decoder as Any as usize);
+            assert_ne!(hook, fake_decoder as Any as usize);
+            // SAFETY: the wrapper just asked for.
+            unsafe { std::mem::transmute::<usize, Any>(hook) }
+        };
+        let (register, frame, wait) = (bind("BinkRegisterFrameBuffers"), bind("BinkDoFrame"), bind("BinkDoFrameAsyncWait"));
+        let all = [
+            (1 << 24, 1920 * 1088), (2 << 24, 960 * 544), (3 << 24, 960 * 544),
+            (9 << 24, 1920 * 1088), (10 << 24, 960 * 544), (11 << 24, 960 * 544),
+        ]
+        .map(|(at, bytes): (u32, u32)| format!("written {at:x} {bytes}"));
+        // SAFETY: the fakes take anything; the structure is the one above.
+        unsafe {
+            register(7, buffers.as_ptr() as usize, 0, 0);
+            assert!(calls().is_empty());
+            wait(7, 0, 0, 0);
+            assert!(calls().is_empty());
+            assert_eq!(wait(7, 1, 0, 0), 1);
+            assert_eq!(calls(), all);
+            frame(7, 0, 0, 0);
+            assert_eq!(calls().len() % 6, 0);
+            // Another film has none of them.
+            let before = calls().len();
+            frame(8, 0, 0, 0);
+            assert!(calls().len() == before || calls().is_empty());
+        }
+        assert_eq!(wrap_decoder("xmem.dll", "BinkDoFrame", 0x1234), 0x1234);
+        assert_eq!(wrap_decoder("bink2w64.dll", "BinkOpenWithOptions", 0x1234), 0x1234);
     }
 
     #[test]

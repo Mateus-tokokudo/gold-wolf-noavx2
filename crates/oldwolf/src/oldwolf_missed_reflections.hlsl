@@ -30,7 +30,8 @@ struct Push {
 [[vk::binding(5, 0)]] Texture2D<float2> moved;    // in pixels, to the last picture
 [[vk::binding(6, 0)]] [[vk::image_format("unknown")]] RWTexture2D<float4> result;
 // Per kind: rays followed, those without a camera, found, written. Then the rays
-// that got the light of the room, and how bright that is, as a float's bits.
+// that got the light of the room, how bright that is, as a float's bits, those of
+// glass, those of them in a room, and those of no glass, for kind 0 and 1.
 [[vk::binding(7, 0)]] RWStructuredBuffer<uint> counts;
 
 void tell(uint what) {
@@ -72,6 +73,38 @@ float indoors(float2 uv, float z) {
     return share / max(sum, 1e-5);
 }
 
+// Behind the light of the room: on which side the camera is, 0 out of doors and
+// 1 in a room, and whether that was ever told. Then the places of the last
+// pictures that were seen through glass, a bit for each, per kind of rays.
+#define SIDE_AT 32u
+#define PANES_AT 48u
+
+// How much of what the picture has at a ray's place is behind a pane there.
+// The rays of their own pass (kind 1) start at panes, and a blind may hang close
+// behind one; the others are of half the size, and a steep floor differs a bit.
+float glass_at(float2 uv, float z) {
+    uint2 whole;
+    distances.GetDimensions(whole.x, whole.y);
+    float there = abs(distances.Load(int3(int2(uv * float2(whole)), 0)));
+    float2 least = pc.kind == 1u ? float2(0.003, 0.01) : float2(0.02, 0.06);
+    return smoothstep(least.x, least.y, (there - z) / z);
+}
+
+// Glass is not in the map: that has what is seen through it. From the street a
+// shop's window took the dark of the shop, in pieces, and in a hall the panes
+// of the stairs had squares. A pane that is seen mirrors the camera's side of it.
+float indoors_at(float2 uv, float z) {
+    float glass = glass_at(uv, z);
+    if (pc.count != 0u && glass <= 0.0) InterlockedAdd(counts[16u + min(pc.kind, 1u)], 1u);
+    if (glass <= 0.0) return indoors(uv, z);
+    float side = smoothstep(0.45, 0.55, vk::RawBufferLoad<float>(pc.room_bda + SIDE_AT, 4));
+    if (pc.count != 0u) {
+        InterlockedAdd(counts[14], 1u);
+        if (side > 0.5) InterlockedAdd(counts[15], 1u);
+    }
+    return lerp(indoors(uv, z), side, glass);
+}
+
 // The light of the room, of the indoor surfaces in the picture. The middle of
 // the logarithms: a few lamps, or a floor that shines too much, hardly count,
 // and what is behind a window is not indoors.
@@ -81,16 +114,52 @@ float indoors(float2 uv, float z) {
 
 groupshared float4 sh_color[64];
 groupshared float sh_log[64];
+groupshared float3 sh_side[64]; // indoors, out of doors, behind a pane
+
+// On which side the camera is now. Close to a door its frame, which is the
+// room's, and the room behind the pane fill the picture: what is seen through
+// glass tells nothing, and to go in takes a picture that is the room's nearly all.
+float2 side_of(float3 seen, float2 was) {
+    float known = seen.x + seen.y;
+    if (known < 0.05 * (known + seen.z)) return was;
+    float share = seen.x / known;
+    if (was.y <= 0.0) return float2(share > 0.5 ? 1.0 : 0.0, 1.0);
+    float to = was.x > 0.5 ? 1.0 : 0.0;
+    if (share < 0.5) to = 0.0;
+    else if (share > 0.85 && seen.x > 0.6 * (known + seen.z)) to = 1.0;
+    return float2(was.x + clamp(to - was.x, -1.0 / 12.0, 1.0 / 12.0), 1.0);
+}
 
 [numthreads(64, 1, 1)]
 void room(uint gi : SV_GroupIndex) {
-    uint2 lit;
+    uint2 lit, rays;
     light.GetDimensions(lit.x, lit.y);
+    normals.GetDimensions(rays.x, rays.y);
+    uint mine = min(pc.kind, 1u);
+    uint64_t panes_at = pc.room_bda + PANES_AT + uint64_t(gi) * 8u;
+    uint2 others = vk::RawBufferLoad<uint2>(panes_at + uint64_t(1u - mine) * 512u, 8);
+    uint2 panes = 0u;
+    float3 side = 0.0;
     float4 color = 0.0;
     float logs = 0.0;
     for (uint i = gi; i < RX * RY; i += 64u) {
         float2 uv = (float2(i % RX, i / RX) + 0.5) / float2(RX, RY);
-        if (interior(int2(uv * float2(PX, PY))).y < 0.75) continue;
+        float2 cell = interior(int2(uv * float2(PX, PY)));
+        int2 ray = int2(uv * float2(rays));
+        uint word = normals.Load(int3(ray, 0));
+        uint bit = 1u << ((i / 64u) & 31u);
+        bool low = i / 64u < 32u;
+        if (countbits(word) != 32u && word >> 30u != 1u) {
+            float z = starts.Load(int3(ray, 0));
+            if (z > 0.05 && z < 3000.0 && glass_at(uv, z) > 0.5) {
+                if (low) panes.x |= bit; else panes.y |= bit;
+            }
+        }
+        uint pane = low ? (panes.x | others.x) & bit : (panes.y | others.y) & bit;
+        // What is near tells more; the sky is out of doors.
+        float w = max(1.0 - cell.x / 15.0, 0.2);
+        side += pane != 0u ? float3(0.0, 0.0, w) : float3(w * cell.y, w * (1.0 - cell.y), 0.0);
+        if (cell.y < 0.75) continue;
         float3 c = light.Load(int3(int2(uv * float2(lit)), 0)).rgb;
         if (bad(c)) continue;
         c = max(c, 0.0);
@@ -98,11 +167,14 @@ void room(uint gi : SV_GroupIndex) {
         color += float4(c / l, 1.0);
         logs += log2(l);
     }
+    vk::RawBufferStore<uint2>(panes_at + uint64_t(mine) * 512u, panes, 8);
+    sh_side[gi] = side;
     sh_color[gi] = color;
     sh_log[gi] = logs;
     GroupMemoryBarrierWithGroupSync();
     if (gi != 0u) return;
     for (uint k = 1u; k < 64u; k++) {
+        side += sh_side[k];
         color += sh_color[k];
         logs += sh_log[k];
     }
@@ -115,6 +187,11 @@ void room(uint gi : SV_GroupIndex) {
         else if (was.w > 0.0 && !bad(was.rgb)) now.rgb = lerp(was.rgb, now.rgb, 0.15);
     }
     vk::RawBufferStore<float4>(to, now, 16);
+    // Once a picture, by the pass the panes' own rays are in.
+    if (mine == 1u) {
+        float2 before = vk::RawBufferLoad<float2>(pc.room_bda + SIDE_AT, 8);
+        vk::RawBufferStore<float2>(pc.room_bda + SIDE_AT, side_of(side, before), 8);
+    }
     if (pc.count != 0u) counts[13] = asuint(dot(now.rgb, LUMA));
 }
 
@@ -294,7 +371,13 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (pc.interior_bda == 0 || pc.kind == 2u) return;
     float4 lit = vk::RawBufferLoad<float4>(pc.room_bda + uint64_t(min(pc.kind, 1u)) * 16u, 16);
     if (!(lit.w > 0.0)) return;
-    float inner = indoors((float2(id.xy) + 0.5) / float2(rays), z);
+    float inner = indoors_at((float2(id.xy) + 0.5) / float2(rays), z);
+    // What stands upright is a boundary of the room: a door's pane that is itself
+    // in the picture of distances, or a shop's front. The map has it in the room,
+    // in part and not the same part from every place; seen from the street it
+    // mirrors the street. Floors and counters behind it keep their room.
+    float side = smoothstep(0.45, 0.55, vk::RawBufferLoad<float>(pc.room_bda + SIDE_AT, 4));
+    inner *= lerp(1.0, side, 1.0 - smoothstep(0.5, 0.8, normal_of(word).z));
     if (noise(id.xy, pc.turn + 97u) >= smoothstep(0.2, 0.55, inner)) return;
     result[id.xy] = float4(lit.rgb, 0.0);
     if (pc.count != 0u) InterlockedAdd(counts[12], 1u);

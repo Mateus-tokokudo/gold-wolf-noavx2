@@ -430,7 +430,7 @@ public partial class MainWindow : Window
     {
         var live = LiveSettingsService.Read(_paths.LiveFilePath);
         string hudMode = NormalizeHudMode(_settings.HudMode);
-        bool trainerOn = _settings.TrainerEnabled;
+        string trainer = !_settings.TrainerEnabled ? "off" : _settings.OldTrainer ? "old" : "kerosene";
         bool gameRunning = _session.IsRunning && !_inPrepareFlow;
 
         _loadingGameSettings = true;
@@ -473,8 +473,17 @@ public partial class MainWindow : Window
                 hudMode);
 
             PopulateCombo(GameTrainerCombo,
-                [(false, Loc.T("Off")), (true, Loc.T("On"))],
-                trainerOn);
+                [("off", Loc.T("Off")), ("kerosene", "Kerosene"), ("old", Loc.T("Old trainer"))],
+                trainer);
+
+            PopulateCombo(GameHddCombo,
+                [
+                    ("auto", Loc.T(_hardware?.GameOnHdd == true ? "Auto (on)" : "Auto (off)")),
+                    ("on", Loc.T("On")),
+                    ("off", Loc.T("Off")),
+                ],
+                LauncherSettings.NormalizeHddMode(_settings.HddMode));
+            LoadSsdCopyIntoUi();
 
             SettingsGameRunningNotice.Visibility = gameRunning ? Visibility.Visible : Visibility.Collapsed;
         }
@@ -899,7 +908,7 @@ public partial class MainWindow : Window
         UpdatePrepareButtons(running: true);
 
         var args = profile.ExpandArguments(profile.Prepare[stepIndex], _paths, _settings.GameFolder);
-        var env = profile.BuildEnvironment(_paths, _settings.GameFolder, _hardware.Under24GbRam);
+        var env = profile.BuildEnvironment(_paths, _settings.GameFolder, _hardware.Under24GbRam, _settings.UseHddMode(_hardware.GameOnHdd), _hardware.RamGb is > 0 and < 12);
         var startErr = _session.Start(_paths.EngineExePath, _paths.EngineDir, args, env, _paths.LogsDir, isPrepare: true);
         if (startErr is not null)
         {
@@ -1056,7 +1065,13 @@ public partial class MainWindow : Window
 
             var profile = _profileResult.Profile!;
             var args = profile.ExpandArguments(profile.Play, _paths, _settings.GameFolder);
-            var env = profile.BuildEnvironment(_paths, _settings.GameFolder, _hardware.Under24GbRam);
+            var env = profile.BuildEnvironment(_paths, _settings.GameFolder, _hardware.Under24GbRam, _settings.UseHddMode(_hardware.GameOnHdd), _hardware.RamGb is > 0 and < 12);
+            SsdCopyService.Apply(env, _paths, LauncherSettings.NormalizeSsdCopy(_settings.SsdCopyGb), SsdCopyOffered());
+            if (_settings.SsdCopyGb == 0)
+            {
+                // Turned off while the game still held it.
+                SsdCopyService.Delete(_paths);
+            }
             var live = LiveSettingsService.Read(_paths.LiveFilePath) with { Upscaler = _settings.TitleUpscaler ? 0 : 1 };
             if (LiveSettingsService.NeedsRenderRoom(live.RenderScale))
             {
@@ -1086,6 +1101,8 @@ public partial class MainWindow : Window
             if (_settings.TrainerEnabled)
             {
                 env["OLDWOLF_TRAINER"] = "1";
+                env["OLDWOLF_TRAINER_MENU"] = _settings.OldTrainer ? "shvi" : "";
+                PrepareKerosene();
             }
             else
             {
@@ -1486,13 +1503,80 @@ public partial class MainWindow : Window
 
     private void GameTrainerCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_initializing || _loadingGameSettings || GameTrainerCombo.SelectedItem is not ComboBoxItem { Tag: bool enabled })
+        if (_initializing || _loadingGameSettings || GameTrainerCombo.SelectedItem is not ComboBoxItem { Tag: string trainer })
         {
             return;
         }
 
-        _settings.TrainerEnabled = enabled;
+        _settings.TrainerEnabled = trainer != "off";
+        _settings.OldTrainer = trainer == "old";
         _settings.Save(_paths.SettingsPath);
+    }
+
+    /// Kerosene's first settings: F4 as in our texts, F3 left to our own display, and no look for
+    /// updates. Only where it has none, so that the player's own stay through an update of ours.
+    private void PrepareKerosene()
+    {
+        try
+        {
+            string dir = Path.Combine(_paths.EngineDir, "trainer", "kerosene", "Kerosene");
+            string file = Path.Combine(dir, "settings.ini");
+            if (Directory.Exists(dir) && !File.Exists(file))
+            {
+                File.WriteAllText(file, "menu_key=F4\nghost_key=none\nupdate_check=0\n");
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // It starts with its own keys then.
+        }
+    }
+
+    private void GameHddCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_initializing || _loadingGameSettings || GameHddCombo.SelectedItem is not ComboBoxItem { Tag: string mode })
+        {
+            return;
+        }
+
+        _settings.HddMode = LauncherSettings.NormalizeHddMode(mode);
+        _settings.Save(_paths.SettingsPath);
+        _loadingGameSettings = true;
+        try
+        {
+            LoadSsdCopyIntoUi();
+        }
+        finally
+        {
+            _loadingGameSettings = false;
+        }
+    }
+
+    private bool SsdCopyOffered() =>
+        SsdCopyService.IsOffered(_settings.UseHddMode(_hardware?.GameOnHdd), HardwareCheck.IsHardDrive(_paths.DataDir));
+
+    private void LoadSsdCopyIntoUi()
+    {
+        // A copy that is there stays in sight, so that it can be turned off.
+        int picked = LauncherSettings.NormalizeSsdCopy(_settings.SsdCopyGb);
+        GameSsdCopyRow.Visibility = picked != 0 || SsdCopyOffered() ? Visibility.Visible : Visibility.Collapsed;
+        var sizes = SsdCopyService.SizesThatFit(_paths).Append(picked).Distinct().Order();
+        PopulateCombo(GameSsdCopyCombo, [.. sizes.Select(gb => (gb, gb == 0 ? Loc.T("Off") : $"{gb} GB"))], picked);
+    }
+
+    private void GameSsdCopyCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_initializing || _loadingGameSettings || GameSsdCopyCombo.SelectedItem is not ComboBoxItem { Tag: int gb })
+        {
+            return;
+        }
+
+        _settings.SsdCopyGb = LauncherSettings.NormalizeSsdCopy(gb);
+        _settings.Save(_paths.SettingsPath);
+        if (_settings.SsdCopyGb == 0)
+        {
+            SsdCopyService.Delete(_paths);
+        }
     }
 
     private void GameSettingsDefault_Click(object sender, RoutedEventArgs e)
@@ -1500,6 +1584,10 @@ public partial class MainWindow : Window
         LiveSettingsService.WriteAllDefaults(_paths.LiveFilePath);
         _settings.HudMode = "off";
         _settings.TrainerEnabled = false;
+        _settings.OldTrainer = false;
+        _settings.HddMode = "auto";
+        _settings.SsdCopyGb = 0;
+        SsdCopyService.Delete(_paths);
         _settings.TitleUpscaler = false;
         _settings.Save(_paths.SettingsPath);
         LoadGameSettingsIntoUi();

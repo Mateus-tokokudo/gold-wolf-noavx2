@@ -35,6 +35,10 @@ pub(crate) mod harness;
 #[cfg(test)]
 mod empty_draws;
 #[cfg(test)]
+mod reuse_bench;
+#[cfg(test)]
+mod small_draws_bench;
+#[cfg(test)]
 mod expand_tests;
 #[cfg(test)]
 mod made;
@@ -80,7 +84,7 @@ impl CacheLimits {
         if mib == 0 {
             return Self { most: CACHE_BUDGET_BYTES, keep: CACHE_BUDGET_BYTES * 3 / 4, once: false };
         }
-        let most = (mib.clamp(64, 512) as u64) << 20;
+        let most = (mib.clamp(64, 1024) as u64) << 20;
         // A quarter at once is a burst of meshes made again.
         Self { most, keep: most - most / 16, once: true }
     }
@@ -566,7 +570,7 @@ impl Runtime {
             }
         };
         // Meshes are drawn without it too, in the title's order.
-        let (code, entry) = order::PROGRAM;
+        let (code, entry) = order::program(gpu.subgroup_size);
         let order_pipeline = make(code, entry).unwrap_or_else(|error| {
             eprintln!("oldwolf mesh order | no program, the title's order stays: {error:#}");
             vk::Pipeline::null()
@@ -1266,6 +1270,31 @@ fn group_cap() -> u32 {
     if super::indirect_guard::enabled() { super::indirect_guard::max_mesh_groups() } else { u32::MAX }
 }
 
+/// Shaders of whose lists the card found more entries than were guessed, and
+/// how many to make room for (`MESH_LISTS_GROW`). Seldom more than a few.
+static LONG_LISTS: std::sync::RwLock<Vec<(String, u32)>> = std::sync::RwLock::new(Vec::new());
+static ANY_LONG_LIST: AtomicBool = AtomicBool::new(false);
+
+/// The card cut the draw of a list short: `groups` were asked for.
+pub(super) fn list_was_cut(label: &str, groups: u32) {
+    let room = groups.clamp(1, MAX_INDIRECT_LIST_GROUPS).next_power_of_two();
+    let mut lists = LONG_LISTS.write().unwrap_or_else(|p| p.into_inner());
+    match lists.iter().position(|(known, _)| known == label) {
+        Some(at) => lists[at].1 = lists[at].1.max(room),
+        None if lists.len() < 64 => lists.push((label.to_owned(), room)),
+        None => return,
+    }
+    ANY_LONG_LIST.store(true, Ordering::Release);
+}
+
+fn list_room(label: &str) -> u32 {
+    if !ANY_LONG_LIST.load(Ordering::Acquire) || !crate::live::on(crate::live::Id::MeshListsGrow) {
+        return 0;
+    }
+    let lists = LONG_LISTS.read().unwrap_or_else(|p| p.into_inner());
+    lists.iter().find(|(known, _)| known == label).map_or(0, |known| known.1)
+}
+
 /// What decides how many commands a draw needs of its own.
 struct Need {
     /// Kept commands do.
@@ -1279,12 +1308,14 @@ struct Need {
     meshlets: u32,
     /// Those the draw may have at most, whoever makes them.
     cap: u32,
+    /// What its list is known to need, where the card says how long it is.
+    known: u32,
 }
 
 impl Need {
     fn commands(&self) -> u32 {
         let Self { direct_groups, meshlets, cap, .. } = *self;
-        let guess = || meshlets.saturating_mul(16).clamp(MIN_INDIRECT_LIST_GROUPS, MAX_INDIRECT_LIST_GROUPS);
+        let guess = || meshlets.saturating_mul(16).clamp(MIN_INDIRECT_LIST_GROUPS, MAX_INDIRECT_LIST_GROUPS).max(self.known);
         match (self.list, self.indirect, self.direct_mod) {
             _ if self.kept => 0,
             (None, false, _) if self.elements => direct_groups.min(MAX_INDIRECT_LIST_GROUPS).min(cap),
@@ -1455,6 +1486,7 @@ fn prepare_pass_short<'a>(
                     direct_groups,
                     meshlets: topology.meshlets,
                     cap,
+                    known: if list.is_some() && args.is_some() { list_room(label) } else { 0 },
                 };
                 let max_groups = need.commands();
                 let kept_commands = table.as_ref().map_or(topology.meshlets, |table| table.commands);
@@ -1621,6 +1653,7 @@ fn prepare_pass_held<'a>(
                 direct_groups,
                 meshlets: topo.meshlets,
                 cap: global_cap,
+                known: if list.is_some() && args.is_some() { list_room(label) } else { 0 },
             };
             let max_groups = need.commands();
             let guard_count_cap = if max_groups > 0 {
@@ -2418,7 +2451,7 @@ mod tests {
         assert!(new.look((256 << 20) + 1, 5, None) && new.look((256 << 20) + 1, 5, Some(4)));
         assert!(!new.look(900 << 20, 5, Some(5)), "one look a frame");
         assert_eq!(CacheLimits::of(1).most, 64 << 20);
-        assert_eq!(CacheLimits::of(9000).most, 512 << 20);
+        assert_eq!(CacheLimits::of(9000).most, 1024 << 20);
     }
 
     /// The oldest go, no more than needed, never one that is still held, and
@@ -2534,5 +2567,29 @@ mod tests {
         drop(item);
         runtime.cache.clear();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod list_room_tests {
+    use super::*;
+
+    #[test]
+    fn a_list_cut_short_gets_room_for_all_of_it() {
+        let need = |known, list| {
+            Need { kept: false, elements: false, direct_mod: false, list: Some(list), indirect: true, direct_groups: 0, meshlets: 128, cap: 16_384, known }.commands()
+        };
+        assert_eq!(need(0, 65_536), 2048);
+        list_was_cut("vs=of_this_test ps=none", 2652);
+        list_was_cut("vs=of_this_test ps=none", 2100);
+        let known = LONG_LISTS.read().unwrap().iter().find(|l| l.0 == "vs=of_this_test ps=none").unwrap().1;
+        assert_eq!(known, 4096);
+        assert_eq!(need(known, 65_536), 4096);
+        // Never more than the list has, nor than any draw may.
+        assert_eq!(need(known, 3000), 3000);
+        list_was_cut("vs=of_this_test ps=none", u32::MAX);
+        assert_eq!(LONG_LISTS.read().unwrap().iter().find(|l| l.0 == "vs=of_this_test ps=none").unwrap().1, 32_768);
+        assert_eq!(need(32_768, 65_536), 16_384);
+        assert_eq!(list_room("vs=another ps=none"), 0);
     }
 }

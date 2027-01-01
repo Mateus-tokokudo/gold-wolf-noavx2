@@ -66,10 +66,9 @@ fn check(ok: i32) -> std::io::Result<()> {
     }
 }
 
-pub(super) fn write(files: &BTreeMap<String, &[u8]>) -> Result<u64> {
+pub(super) fn write(dir: &Path, files: &BTreeMap<String, &[u8]>) -> Result<u64> {
     let bytes = files.values().map(|v| v.len() as u64).sum::<u64>();
     ensure!(bytes <= LIMIT, "package {bytes} exceeds 512 MiB");
-    let dir = Path::new(DEST);
     let parent = wide(dir.parent().unwrap());
     let mut free = 0;
     // The fixed parent must already exist. Never replace a prior capture.
@@ -97,7 +96,7 @@ pub(super) fn write(files: &BTreeMap<String, &[u8]>) -> Result<u64> {
             null_mut(),
             tx,
         ))
-        .context(DEST)?;
+        .with_context(|| format!("create {}", dir.display()))?;
         for (name, data) in files {
             let h = CreateFileTransactedW(
                 wide(&dir.join(name)).as_ptr(),

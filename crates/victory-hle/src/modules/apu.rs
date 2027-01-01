@@ -12,10 +12,9 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::alloc::Layout;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Instant;
 
 use opus_pure::OpusDecoder;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -24,6 +23,9 @@ use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
+
+mod heard;
+pub use heard::ROOM_MIB;
 
 const E_NOTIMPL: HRESULT = 0x8000_4001_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
@@ -134,184 +136,9 @@ pub struct Connection {
     worker: Option<(mpsc::Sender<Work>, std::thread::JoinHandle<()>)>,
 }
 
-/// Bounded history size for Opus repeat-rate measurement (per kind).
-const REPEAT_CAP: usize = 16_384;
-/// Interval between `victory opus repeat |` summary lines on stderr.
-const REPEAT_LOG_SECS: f64 = 10.0;
-
-#[inline]
-fn fnv_seed(channels: usize) -> u64 {
-    0xcbf2_9ce4_8422_2325_u64 ^ (channels as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-}
-
-#[inline]
-fn fnv_step(mut h: u64, bytes: &[u8]) -> u64 {
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h ^= bytes.len() as u64;
-    h.wrapping_mul(0x0000_0100_0000_01b3)
-}
-
-struct StreamSlot {
-    decoder: OpusDecoder,
-    prefix_hash: u64,
-    packets_in_stream: u32,
-}
-
-impl StreamSlot {
-    fn new(decoder: OpusDecoder) -> Self {
-        let prefix_hash = fnv_seed(decoder.channels());
-        Self { decoder, prefix_hash, packets_in_stream: 0 }
-    }
-
-    fn reset_hash(&mut self) {
-        self.prefix_hash = fnv_seed(self.decoder.channels());
-        self.packets_in_stream = 0;
-    }
-}
-
-struct BoundedSeen {
-    set: HashSet<u64>,
-    order: VecDeque<u64>,
-}
-
-impl BoundedSeen {
-    fn new() -> Self {
-        Self { set: HashSet::new(), order: VecDeque::new() }
-    }
-
-    /// Returns `true` if `key` was already seen; otherwise records it, evicting
-    /// the oldest key once `REPEAT_CAP` is reached.
-    fn check_and_insert(&mut self, key: u64) -> bool {
-        if self.set.contains(&key) {
-            return true;
-        }
-        if self.order.len() >= REPEAT_CAP
-            && let Some(old) = self.order.pop_front()
-        {
-            self.set.remove(&old);
-        }
-        self.set.insert(key);
-        self.order.push_back(key);
-        false
-    }
-}
-
-struct RepeatStats {
-    seen_prefix: BoundedSeen,
-    seen_raw: BoundedSeen,
-    window_start: Instant,
-    packets: u64,
-    decode_ns: u64,
-    prefix_hits: u64,
-    prefix_decode_ns: u64,
-    raw_hits: u64,
-    raw_decode_ns: u64,
-    starts: u64,
-    repeat_starts: u64,
-    #[cfg(test)]
-    total_packets: u64,
-    #[cfg(test)]
-    total_prefix_hits: u64,
-    #[cfg(test)]
-    total_raw_hits: u64,
-    #[cfg(test)]
-    total_prefix_decode_ns: u64,
-}
-
-impl RepeatStats {
-    fn new() -> Self {
-        Self {
-            seen_prefix: BoundedSeen::new(),
-            seen_raw: BoundedSeen::new(),
-            window_start: Instant::now(),
-            packets: 0,
-            decode_ns: 0,
-            prefix_hits: 0,
-            prefix_decode_ns: 0,
-            raw_hits: 0,
-            raw_decode_ns: 0,
-            starts: 0,
-            repeat_starts: 0,
-            #[cfg(test)]
-            total_packets: 0,
-            #[cfg(test)]
-            total_prefix_hits: 0,
-            #[cfg(test)]
-            total_raw_hits: 0,
-            #[cfg(test)]
-            total_prefix_decode_ns: 0,
-        }
-    }
-
-    fn record(&mut self, prefix_hash: u64, raw_hash: u64, is_start: bool, decode_ns: u64) {
-        let prefix_hit = self.seen_prefix.check_and_insert(prefix_hash);
-        let raw_hit = self.seen_raw.check_and_insert(raw_hash);
-        self.packets += 1;
-        self.decode_ns += decode_ns;
-        if is_start {
-            self.starts += 1;
-            if prefix_hit {
-                self.repeat_starts += 1;
-            }
-        }
-        if prefix_hit {
-            self.prefix_hits += 1;
-            self.prefix_decode_ns += decode_ns;
-        }
-        if raw_hit {
-            self.raw_hits += 1;
-            self.raw_decode_ns += decode_ns;
-        }
-        #[cfg(test)]
-        {
-            self.total_packets += 1;
-            if prefix_hit {
-                self.total_prefix_hits += 1;
-                self.total_prefix_decode_ns += decode_ns;
-            }
-            if raw_hit {
-                self.total_raw_hits += 1;
-            }
-        }
-        if self.packets & 255 == 0 {
-            let secs = self.window_start.elapsed().as_secs_f64();
-            if secs >= REPEAT_LOG_SECS {
-                let pct = |n: u64, d: u64| if d == 0 { 0.0 } else { n as f64 * 100.0 / d as f64 };
-                eprintln!(
-                    "victory opus repeat | s={secs:.1} pkts={} decode_ms={:.1} | prefix_repeat={} ({:.1}%) repeat_decode_ms={:.1} ({:.1}%) | raw_repeat={} ({:.1}%) raw_decode_ms={:.1} | starts={} repeat_starts={} | seen_prefix={}",
-                    self.packets,
-                    self.decode_ns as f64 / 1e6,
-                    self.prefix_hits,
-                    pct(self.prefix_hits, self.packets),
-                    self.prefix_decode_ns as f64 / 1e6,
-                    pct(self.prefix_decode_ns, self.decode_ns),
-                    self.raw_hits,
-                    pct(self.raw_hits, self.packets),
-                    self.raw_decode_ns as f64 / 1e6,
-                    self.starts,
-                    self.repeat_starts,
-                    self.seen_prefix.set.len(),
-                );
-                self.window_start = Instant::now();
-                self.packets = 0;
-                self.decode_ns = 0;
-                self.prefix_hits = 0;
-                self.prefix_decode_ns = 0;
-                self.raw_hits = 0;
-                self.raw_decode_ns = 0;
-                self.starts = 0;
-                self.repeat_starts = 0;
-            }
-        }
-    }
-}
-
 struct Decoders {
-    slots: Vec<Option<StreamSlot>>,
-    repeats: RepeatStats,
+    slots: Vec<Option<heard::Stream>>,
+    heard: heard::Heard,
 }
 
 struct Shared {
@@ -417,7 +244,7 @@ fn carry_out(shared: &Shared, work: Work) {
     let id = result.id;
     {
         let mut decoders = shared.decoders.lock().unwrap_or_else(|e| e.into_inner());
-        let Decoders { slots, repeats } = &mut *decoders;
+        let Decoders { slots, heard } = &mut *decoders;
         let slot = &mut slots[id.stream as usize];
         match id.kind {
             ACTIVATE => {
@@ -428,7 +255,7 @@ fn carry_out(shared: &Shared, work: Work) {
                 } else {
                     match OpusDecoder::new(48_000, channels as usize) {
                         Ok(d) => {
-                            *slot = Some(StreamSlot::new(d));
+                            *slot = Some(heard::Stream::new(d));
                             S_OK
                         }
                         Err(_) => E_INVALIDARG,
@@ -438,12 +265,11 @@ fn carry_out(shared: &Shared, work: Work) {
             DEACTIVATE => *slot = None,
             RESET => {
                 if let Some(s) = slot {
-                    let _ = s.decoder.reset_state();
-                    s.reset_hash();
+                    s.reset();
                 }
             }
             PROCESS => match (slot, &command) {
-                (Some(s), Some(command)) => process(s, repeats, shared.options, command, &mut result),
+                (Some(s), Some(command)) => process(s, heard, shared.options, command, &mut result),
                 _ => result.error = INVALID_STREAM,
             },
             // Nothing to do but answer; other kinds are refused when queued.
@@ -518,7 +344,7 @@ pub extern "system" fn XApuConnect(
         options: input.options,
         decoders: Mutex::new(Decoders {
             slots: (0..streams).map(|_| None).collect(),
-            repeats: RepeatStats::new(),
+            heard: heard::Heard::new(),
         }),
         state: Mutex::new(State {
             queued: vec![0; streams],
@@ -654,13 +480,13 @@ fn opus_packet_samples(packet: &[u8]) -> usize {
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
 fn process(
-    slot: &mut StreamSlot,
-    repeats: &mut RepeatStats,
+    slot: &mut heard::Stream,
+    heard: &mut heard::Heard,
     options: u32,
     command: &Process,
     result: &mut ApuResult,
 ) {
-    let channels = slot.decoder.channels();
+    let channels = slot.channels();
     let (input, input_length) = (command.input, command.input_length);
     let (output, output_length) = (command.output, command.output_length);
     result.input = input;
@@ -688,25 +514,11 @@ fn process(
         result.output_length = bytes as u32;
         return;
     }
-    // Room for what the packet holds: most are 20 ms, a sixth of the most.
-    let room = match opus_packet_samples(packet) {
-        0 => MAX_FRAMES,
-        n => n,
+    let Some(pcm) = heard.sound(slot, packet, opus_packet_samples(packet), heard::room()) else {
+        result.error = BAD_PACKET;
+        return;
     };
-    let mut pcm = vec![0f32; room * channels];
-    let is_start = slot.packets_in_stream == 0;
-    slot.prefix_hash = fnv_step(slot.prefix_hash, packet);
-    slot.packets_in_stream = slot.packets_in_stream.saturating_add(1);
-    let raw_hash = fnv_step(fnv_seed(channels), packet);
-    let t0 = Instant::now();
-    let decoded = match slot.decoder.decode(packet, room, &mut pcm) {
-        Ok(n) => n,
-        Err(_) => {
-            result.error = BAD_PACKET;
-            return;
-        }
-    };
-    repeats.record(slot.prefix_hash, raw_hash, is_start, t0.elapsed().as_nanos() as u64);
+    let decoded = pcm.len() / channels;
     let first = (command.first_frame as usize).min(decoded);
     let frames = (decoded - first)
         .min(command.frame_count as usize)
@@ -1104,70 +916,5 @@ mod tests {
         assert_eq!(priority_value(2), THREAD_PRIORITY_ABOVE_NORMAL);
         assert_eq!(priority_value(3), THREAD_PRIORITY_NORMAL);
         assert_eq!(priority_value(99), THREAD_PRIORITY_TIME_CRITICAL);
-    }
-
-    #[test]
-    fn opus_repeat_counter_tracks_stateful_prefixes_and_decode_time() {
-        let mut enc = OpusEncoder::new(48_000, 1, Application::Audio).expect("encoder");
-        let make_pkt = |enc: &mut OpusEncoder, freq: f32| {
-            let pcm: Vec<f32> = (0..960)
-                .map(|i| (2.0 * std::f32::consts::PI * freq * i as f32 / 48_000.0).sin() * 0.4)
-                .collect();
-            let mut buf = vec![0u8; 4000];
-            let n = enc.encode(&pcm, 960, &mut buf).expect("encode");
-            buf.truncate(n);
-            buf
-        };
-        let p0 = make_pkt(&mut enc, 440.0);
-        let p1 = make_pkt(&mut enc, 660.0);
-
-        let mut repeats = RepeatStats::new();
-        let mut s0 = StreamSlot::new(OpusDecoder::new(48_000, 1).expect("dec"));
-        let mut out = vec![0u8; 960 * 4];
-        let run_one = |slot: &mut StreamSlot, repeats: &mut RepeatStats, pkt: &[u8], out: &mut [u8]| {
-            let cmd = Process {
-                id: id(PROCESS, 0),
-                pitch_ramp: 0.0,
-                target_pitch: 1.0,
-                first_frame: 0,
-                frame_count: 960,
-                input_length: pkt.len() as u32,
-                input: pkt.as_ptr(),
-                output_length: out.len() as u32,
-                output: out.as_mut_ptr(),
-            };
-            let mut res = ApuResult {
-                id: id(PROCESS, 0),
-                state: 0,
-                state_data: 0,
-                usec: 0,
-                error: S_OK,
-                frames: 0,
-                output_length: 0,
-                output: std::ptr::null_mut(),
-                pitch: 1.0,
-                input_length: 0,
-                input: std::ptr::null(),
-            };
-            process(slot, repeats, 0, &cmd, &mut res);
-            let err = res.error;
-            assert_eq!(err, S_OK);
-        };
-
-        // First playback of (p0, p1): 0 repeats.
-        run_one(&mut s0, &mut repeats, &p0, &mut out);
-        run_one(&mut s0, &mut repeats, &p1, &mut out);
-        assert_eq!((repeats.total_packets, repeats.total_prefix_hits, repeats.total_raw_hits), (2, 0, 0));
-
-        // Second playback from fresh stream (same prefix): 2 stateful prefix repeats.
-        let mut s1 = StreamSlot::new(OpusDecoder::new(48_000, 1).expect("dec"));
-        run_one(&mut s1, &mut repeats, &p0, &mut out);
-        run_one(&mut s1, &mut repeats, &p1, &mut out);
-        assert_eq!((repeats.total_packets, repeats.total_prefix_hits, repeats.total_raw_hits), (4, 2, 2));
-
-        // Playing p1 first on a fresh stream: raw packet matches, but stateful prefix does NOT.
-        let mut s2 = StreamSlot::new(OpusDecoder::new(48_000, 1).expect("dec"));
-        run_one(&mut s2, &mut repeats, &p1, &mut out);
-        assert_eq!((repeats.total_packets, repeats.total_prefix_hits, repeats.total_raw_hits), (5, 2, 3));
     }
 }

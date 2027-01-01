@@ -193,11 +193,53 @@ impl DirtyPages {
 /// identity for the image views, so the table can be tested without a GPU.
 pub(super) trait SlotObject: Clone {
     fn key(&self) -> u64;
+    fn marks(&self) -> &Marks;
 }
 
-impl<T> SlotObject for Arc<T> {
+impl<T: Marked> SlotObject for Arc<T> {
     fn key(&self) -> u64 {
         Arc::as_ptr(self).addr() as u64
+    }
+
+    fn marks(&self) -> &Marks {
+        T::marks(self)
+    }
+}
+
+/// Something that is put into slots.
+pub(super) trait Marked {
+    fn marks(&self) -> &Marks;
+}
+
+impl Marked for View {
+    fn marks(&self) -> &Marks {
+        &self.marks
+    }
+}
+
+const MARK_SLOTS: usize = 256;
+
+/// Where an image view may be: a bit for every [`MARK_SLOTS`] slots of the
+/// set. The writer of a slot sets it behind the key of the slot
+/// ([`SlotTable::put_image`]). Nobody hears of a view that left a slot: who
+/// wants to know looks at the keys, and takes back the bits that lead nowhere
+/// ([`SlotTable::marked`]). The same few hundred views go round the title's
+/// tables all the time, so nearly always the bit is there already, and six
+/// recorders read the same line instead of waiting for one lock.
+#[derive(Default)]
+pub(super) struct Marks(OnceLock<Box<[AtomicU64]>>);
+
+impl Marks {
+    #[inline]
+    fn add(&self, g: u32, slots: usize) {
+        let words = self.0.get_or_init(|| (0..slots.div_ceil(MARK_SLOTS * 64)).map(|_| AtomicU64::new(0)).collect());
+        let (at, bit) = (g as usize / MARK_SLOTS, 1u64 << (g as usize / MARK_SLOTS % 64));
+        let Some(word) = words.get(at / 64) else { return };
+        // After the key, and before the view's handle is looked at: who shows
+        // another image in the view does it the other way round.
+        if word.load(Ordering::SeqCst) & bit == 0 {
+            word.fetch_or(bit, Ordering::SeqCst);
+        }
     }
 }
 
@@ -360,6 +402,9 @@ pub(super) struct SlotTable<I, B, T, V = ()> {
     /// The key of the image view in each slot, 0 for none. Written with the
     /// page of the slot held, read by [`Self::compact`] without it.
     keys: Box<[AtomicU64]>,
+    /// The views say themselves where they may be ([`Marks`]), and there are
+    /// no lists. Changed by who has the tables alone ([`Self::use_marks`]).
+    marks: bool,
 }
 
 /// A page that was locked for one slot, or one that is held for more of them.
@@ -434,11 +479,83 @@ impl<I: SlotObject, B, T, V> SlotTable<I, B, T, V> {
             pages: (0..pages).map(|_| OnceLock::new()).collect(),
             views: (0..VIEW_SHARDS).map(|_| Mutex::default()).collect(),
             keys: (0..pages * SLOT_PAGE).map(|_| AtomicU64::new(0)).collect(),
+            marks: false,
+        }
+    }
+
+    /// Goes from lists to marks, or back.
+    fn use_marks(&mut self, on: bool) {
+        if self.marks == on {
+            return;
+        }
+        self.marks = on;
+        let mut views: Vec<super::descriptors::FastMap<u64, ViewSlots>> = (0..VIEW_SHARDS).map(|_| Default::default()).collect();
+        self.for_each(|g, state| {
+            let Some(view) = &state.image else { return };
+            if on {
+                view.marks().add(g, self.keys.len());
+                return;
+            }
+            let key = view.key();
+            let entry = views[Self::shard(key)].entry(key).or_insert(ViewSlots { slots: Vec::new(), live: 0, compacted: 0 });
+            entry.slots.push(g);
+            entry.live += 1;
+            entry.compacted += 1;
+        });
+        self.views = views.into_iter().map(Mutex::new).collect();
+    }
+
+    /// `f` of the slots that hold `view`, in order, until it says stop. Bits
+    /// that lead to none are taken back.
+    fn marked(&self, view: &I, mut f: impl FnMut(u32) -> bool) {
+        // Behind what the caller did to the view ([`Marks::add`]).
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let Some(words) = view.marks().0.get() else { return };
+        let key = view.key();
+        for (at, word) in words.iter().enumerate() {
+            let mut bits = word.load(Ordering::SeqCst);
+            while bits != 0 {
+                let bit = bits & bits.wrapping_neg();
+                bits ^= bit;
+                let first = (at * 64 + bit.trailing_zeros() as usize) * MARK_SLOTS;
+                let keys = &self.keys[first.min(self.keys.len())..(first + MARK_SLOTS).min(self.keys.len())];
+                let has = |k: &AtomicU64| k.load(Ordering::SeqCst) == key;
+                let mut any = false;
+                for (k, g) in keys.iter().zip(first as u32..) {
+                    if has(k) {
+                        any = true;
+                        if !f(g) {
+                            return;
+                        }
+                    }
+                }
+                if !any {
+                    // Who writes one now finds no bit and sets it, or is seen here.
+                    word.fetch_and(!bit, Ordering::SeqCst);
+                    if keys.iter().any(has) {
+                        word.fetch_or(bit, Ordering::SeqCst);
+                    }
+                }
+            }
         }
     }
 
     /// Replaces the image view of slot `g`, which `slot` is.
     fn put_image(&self, slot: &mut SlotGuard<'_, I, B, T, V>, g: u32, view: Option<&I>) -> Option<Moved<I>> {
+        if self.marks {
+            let key = view.map_or(0, I::key);
+            if slot.state().image.as_ref().map_or(0, I::key) != key {
+                slot.state().image = view.cloned();
+                if let Some(at) = self.keys.get(g as usize) {
+                    // Seen by all before the mark is looked at.
+                    at.swap(key, Ordering::SeqCst);
+                }
+                if let Some(view) = view {
+                    view.marks().add(g, self.keys.len());
+                }
+            }
+            return None;
+        }
         let moved = slot.state().set_image(view)?;
         if let Some(key) = self.keys.get(g as usize) {
             key.store(moved.to.as_ref().map_or(0, I::key), Ordering::Relaxed);
@@ -541,8 +658,11 @@ impl<I: SlotObject, B, T, V> SlotTable<I, B, T, V> {
     }
 
     fn list(&self, key: u64) -> MutexGuard<'_, super::descriptors::FastMap<u64, ViewSlots>> {
-        let shard = key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58;
-        self.views[shard as usize % VIEW_SHARDS].lock().unwrap_or_else(|e| e.into_inner())
+        self.views[Self::shard(key)].lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn shard(key: u64) -> usize {
+        (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize % VIEW_SHARDS
     }
 
     /// Notes in the lists of the views what became of slot `g`. No page may
@@ -599,12 +719,28 @@ impl<I: SlotObject, B, T, V> SlotTable<I, B, T, V> {
 
     /// Whether a slot holds `view` now.
     pub(super) fn any_of(&self, view: &I) -> bool {
+        if self.marks {
+            let mut any = false;
+            self.marked(view, |_| {
+                any = true;
+                false
+            });
+            return any;
+        }
         let key = view.key();
         self.list(key).get(&key).is_some_and(|entry| entry.live > 0)
     }
 
     /// The global slots that hold `view` now, in slot order.
     pub(super) fn slots_of(&self, view: &I) -> Vec<u32> {
+        if self.marks {
+            let mut slots = Vec::new();
+            self.marked(view, |g| {
+                slots.push(g);
+                true
+            });
+            return slots;
+        }
         let key = view.key();
         let mut views = self.list(key);
         let Some(entry) = views.get_mut(&key) else { return Vec::new() };
@@ -658,6 +794,11 @@ pub(super) struct Writes {
     pub(super) in_a_row: bool,
     /// The page that is still to be marked.
     page: Option<u64>,
+    /// Image views go into slots the short way ([`Bindless::write_image`]),
+    /// and out of them ([`Bindless::make_light`]).
+    pub(super) short_images: bool,
+    /// Slots that became light and that went back, for [`light::counts`].
+    tally: [u64; 2],
 }
 
 impl Writes {
@@ -1211,11 +1352,15 @@ impl Bindless {
             };
             let buffer_set = gpu.buffer_views.make_set(gpu, layout)?;
             let atomic64_expanded = pic_atomic64_slots();
-            let atomic64_res = atomic64_reserved(views, gpu.image_atomic64, atomic64_expanded);
+            let (view_capacity, atomic64_start, view_guard_start) =
+                view_slot_layout(views, gpu.image_atomic64, atomic64_expanded);
+            let sampler_capacity = sampler_heap_capacity(samplers);
             if atomic64_expanded {
-                eprintln!("oldwolf pic atomic64_slots | reserved={atomic64_res} views={views}");
+                eprintln!(
+                    "oldwolf pic atomic64_slots | reserved={} views={views} guard_start={view_guard_start}",
+                    view_guard_start - atomic64_start
+                );
             }
-            let atomic64_start = views - atomic64_res;
             Ok(Self {
                 gpu: gpu.clone(),
                 set_layout,
@@ -1233,13 +1378,16 @@ impl Bindless {
                 _null_write_buffer: null_write_buffer,
                 null_write_address,
                 push_bytes,
-                capacity: [atomic64_start, samplers - CONSTANT_SAMPLERS],
+                capacity: [view_capacity, sampler_capacity],
                 next: [0; 2],
                 free: [Vec::new(), Vec::new()],
                 deferred_free: Arc::new(Mutex::new(DeferredFree::default())),
                 bases: BTreeMap::new(),
                 slots: SlotTable::new(views),
-                atomic64: Mutex::new(Atomic64 { free: (atomic64_start..views).rev().collect(), ..Default::default() }),
+                atomic64: Mutex::new(Atomic64 {
+                    free: (atomic64_start..view_guard_start).rev().collect(),
+                    ..Default::default()
+                }),
                 dirty,
                 installed_samplers: Mutex::default(),
                 texel_views: Mutex::default(),
@@ -2309,7 +2457,95 @@ impl Bindless {
     }
 
     pub(super) fn has_pending(&self) -> bool {
-        !self.own.is_empty()
+        !self.own.is_empty() || self.slots.marks != crate::live::at_once(crate::live::AT_ONCE_LISTS)
+    }
+
+    /// Whether image views may go into slots the short way: nobody writes down
+    /// who replaces what, and the card takes empty views.
+    pub(super) fn takes_short_images(&self) -> bool {
+        self.slots.marks && self.gpu.null_descriptors && !super::table_image_trace::desc_race_enabled()
+    }
+
+    /// Puts `view`, which shaders only sample, into slot `g` of the page held,
+    /// as [`Self::write_as`] does. `words` is its record. False if something is
+    /// there that has to be cleared away; then nothing was done.
+    pub(super) fn write_image(
+        &self,
+        out: &mut Writes,
+        held: &mut HeldPage<'_>,
+        g: u32,
+        view: &Arc<View>,
+        (words, kind): ([u32; 4], u32),
+    ) -> bool {
+        let mut slot = SlotGuard::new(Hold::Lent(&mut *held.page), g);
+        let state = slot.state();
+        if state.texel.is_some() || state.atomic64 || state.written & !(1 << BINDING_SAMPLED) != 0 {
+            return false;
+        }
+        if let Some(described) = self.light_goes(g) {
+            out.tally[1] += 1;
+            slot.state().described |= described;
+        }
+        self.record(out, g, words, kind);
+        Self::clear_described(out, &mut slot, g);
+        crate::fault::descriptor_in_a_row::<vk::Buffer>(BINDING_RECORDS, g, None);
+        out.retired.extend(slot.state().set_buffer(None).map(Keep::Buffer));
+        self.slots.put_image(&mut slot, g, Some(view));
+        slot.state().written = 1 << BINDING_SAMPLED;
+        // Behind the mark of the view: one that gets another image from here on
+        // is found in this slot.
+        let info = vk::DescriptorImageInfo::default()
+            .image_view(view.handle())
+            .image_layout(vk::ImageLayout::GENERAL);
+        out.images.push((BINDING_SAMPLED, g, info));
+        let native = view.installed_view();
+        if crate::fault::enabled() {
+            let image = native.as_ref().map(|v| v.image.image)
+                .or_else(|| view.resident_image().map(|image| image.image));
+            crate::fault::descriptor_in_a_row(BINDING_SAMPLED, g, image);
+        }
+        if crate::fault::strict_lifetime() {
+            let installed = &mut slot.installed().images[writes_index(BINDING_SAMPLED)];
+            out.retired.extend(installed.replace((view.clone(), native)).map(Keep::InstalledImage));
+        }
+        true
+    }
+
+    /// Takes the image view out of a slot that gets a plain buffer, as
+    /// [`Self::write_slot`] does. False if there is more than that.
+    fn image_goes(&self, out: &mut Writes, slot: &mut Held<'_>, g: u32) -> bool {
+        const IMAGES: u16 = 1 << BINDING_SAMPLED | 1 << BINDING_STORAGE;
+        let state = slot.state();
+        if state.texel.is_some() || state.atomic64 || state.written & !IMAGES != 0 {
+            return false;
+        }
+        let old = std::mem::take(&mut state.written);
+        for binding in [BINDING_SAMPLED, BINDING_STORAGE] {
+            if old & 1 << binding != 0 {
+                out.images.push((binding, g, vk::DescriptorImageInfo::default().image_layout(vk::ImageLayout::GENERAL)));
+                crate::fault::descriptor_in_a_row::<vk::Image>(binding, g, None);
+                out.retired.extend(slot.installed().images[writes_index(binding)].take().map(Keep::InstalledImage));
+            }
+        }
+        self.slots.put_image(slot, g, None);
+        true
+    }
+
+    /// Asks for what [`Self::write_image`] looks at.
+    #[inline]
+    pub(super) fn image_ahead(&self, g: u32) {
+        let Some(page) = self.slots.pages.get(g as usize / SLOT_PAGE).and_then(OnceLock::get) else { return };
+        type Page = SlotPage<Arc<View>, Arc<Buffer>, Arc<OwnedBufferView>, Arc<OwnedImageView>>;
+        let one = size_of::<Installed<Arc<View>, Arc<OwnedBufferView>, Arc<OwnedImageView>>>();
+        // Behind the lock. That is a guess, and a wrong one costs a request.
+        let first = std::ptr::from_ref::<Mutex<Page>>(page).cast::<u8>().wrapping_add(size_of::<Mutex<Page>>() - size_of::<Page>());
+        self.slots.ahead(g);
+        fetch(first.wrapping_add(std::mem::offset_of!(Page, installed) + g as usize % SLOT_PAGE * one), one);
+        if let Some(key) = self.slots.keys.get(g as usize) {
+            fetch(std::ptr::from_ref(key).cast(), 1);
+        }
+        crate::fault::descriptor_ahead(BINDING_SAMPLED, g);
+        crate::fault::descriptor_ahead(BINDING_RECORDS, g);
     }
 
     /// Hands the objects replaced since the last flush to the queue, under
@@ -2323,16 +2559,27 @@ impl Bindless {
     }
 
     pub(super) fn hand_over(&self, out: &mut Writes) {
+        if out.tally != [0; 2] {
+            light::add(std::mem::take(&mut out.tally));
+        }
         if !out.retired.is_empty() {
             self.shared.lock().unwrap_or_else(|e| e.into_inner()).retired.append(&mut out.retired);
         }
     }
 
     pub(super) fn flush(&mut self) {
+        self.slots.use_marks(crate::live::at_once(crate::live::AT_ONCE_LISTS));
         let mut out = std::mem::take(&mut self.own);
         self.hand_over(&mut out);
         self.send(&mut out);
         self.own = out;
+    }
+
+    /// What was replaced goes, as the queue has it some batches later.
+    #[cfg(test)]
+    pub(super) fn test_drop_retired(&self) {
+        let retired = std::mem::take(&mut self.shared.lock().unwrap_or_else(|e| e.into_inner()).retired);
+        drop(retired);
     }
 
     pub(super) fn take_own(&mut self) -> Writes {
@@ -2711,7 +2958,7 @@ fn create_noop_compute_pipeline(gpu: &Gpu, layout: vk::PipelineLayout) -> Result
 /// Sampler slots of binding 3; constant samplers take the top
 /// [`CONSTANT_SAMPLERS`] of them, heaps the rest.
 pub(crate) const SAMPLER_SLOTS: u32 = 1 << 14;
-pub(super) const CONSTANT_SAMPLERS: u32 = 256;
+pub(crate) const CONSTANT_SAMPLERS: u32 = 256;
 const CONSTANT_BASE: u32 = SAMPLER_SLOTS - CONSTANT_SAMPLERS;
 
 /// Constant samplers (the console's four sampler words a program holds),
@@ -4575,33 +4822,92 @@ pub(super) fn remap_push_indices(words: &mut Vec<u32>, map: &[(u32, u32)]) -> bo
 pub(in crate::direct) struct VariantFlags {
     pub(in crate::direct) uniform: bool,
     pub(in crate::direct) packed: bool,
+    pub(in crate::direct) marks: bool,
+    pub(in crate::direct) tiled_light: bool,
+    pub(in crate::direct) base_clamp: bool,
+    pub(in crate::direct) quad_shuffle: bool,
 }
 
 impl VariantFlags {
     pub(in crate::direct) fn slot_index(self) -> Option<usize> {
-        match (self.uniform, self.packed) {
-            (false, false) => None,
-            (true, false) => Some(0),
-            (false, true) => Some(1),
-            (true, true) => Some(2),
-        }
+        let bits = u8::from(self.uniform)
+            | (u8::from(self.packed) << 1)
+            | (u8::from(self.marks) << 2)
+            | (u8::from(self.tiled_light) << 3);
+        bits.checked_sub(1).map(usize::from)
+    }
+
+    pub(in crate::direct) fn compute_slot_index(self) -> Option<usize> {
+        let bits = u8::from(self.uniform)
+            | (u8::from(self.packed) << 1)
+            | (u8::from(self.base_clamp) << 2)
+            | (u8::from(self.quad_shuffle) << 3);
+        bits.checked_sub(1).map(usize::from)
     }
 
     pub(in crate::direct) fn key_tag(self) -> &'static [u8] {
-        match (self.uniform, self.packed) {
-            (true, false) => b"uniform tables v1",
-            (false, true) => b"packed fields v1",
-            (true, true) => b"uniform+packed v1",
-            (false, false) => b"",
+        match (self.uniform, self.packed, self.marks, self.tiled_light, self.base_clamp, self.quad_shuffle) {
+            (false, false, false, false, false, false) => b"",
+            (true, false, false, false, false, false) => b"uniform tables v1",
+            (false, true, false, false, false, false) => b"packed fields v1",
+            (true, true, false, false, false, false) => b"uniform+packed v1",
+            (false, false, true, false, false, false) => b"direct marks expand v1",
+            (true, false, true, false, false, false) => b"uniform+marks v1",
+            (false, true, true, false, false, false) => b"packed+marks v1",
+            (true, true, true, false, false, false) => b"uniform+packed+marks v1",
+            (false, false, false, true, false, false) => b"tiled light opt v1",
+            (true, false, false, true, false, false) => b"uniform+tiled v1",
+            (false, true, false, true, false, false) => b"packed+tiled v1",
+            (true, true, false, true, false, false) => b"uniform+packed+tiled v1",
+            (false, false, true, true, false, false) => b"marks+tiled v1",
+            (true, false, true, true, false, false) => b"uniform+marks+tiled v1",
+            (false, true, true, true, false, false) => b"packed+marks+tiled v1",
+            (true, true, true, true, false, false) => b"uniform+packed+marks+tiled v1",
+            (false, false, _, _, true, false) => b"bound base clamp v1",
+            (true, false, _, _, true, false) => b"uniform+baseclamp v1",
+            (false, true, _, _, true, false) => b"packed+baseclamp v1",
+            (true, true, _, _, true, false) => b"uniform+packed+baseclamp v1",
+            (false, false, _, _, false, true) => b"quad shuffle opt v1",
+            (true, false, _, _, false, true) => b"uniform+quadshuffle v1",
+            (false, true, _, _, false, true) => b"packed+quadshuffle v1",
+            (true, true, _, _, false, true) => b"uniform+packed+quadshuffle v1",
+            (false, false, _, _, true, true) => b"baseclamp+quadshuffle v1",
+            (true, false, _, _, true, true) => b"uniform+baseclamp+quadshuffle v1",
+            (false, true, _, _, true, true) => b"packed+baseclamp+quadshuffle v1",
+            (true, true, _, _, true, true) => b"uniform+packed+baseclamp+quadshuffle v1",
         }
     }
 
     pub(in crate::direct) fn log_name(self) -> &'static str {
-        match (self.uniform, self.packed) {
-            (true, false) => "uniform tables",
-            (false, true) => "packed fields",
-            (true, true) => "uniform+packed",
-            (false, false) => "original",
+        match (self.uniform, self.packed, self.marks, self.tiled_light, self.base_clamp, self.quad_shuffle) {
+            (false, false, false, false, false, false) => "original",
+            (true, false, false, false, false, false) => "uniform tables",
+            (false, true, false, false, false, false) => "packed fields",
+            (true, true, false, false, false, false) => "uniform+packed",
+            (false, false, true, false, false, false) => "direct marks expand",
+            (true, false, true, false, false, false) => "uniform+marks",
+            (false, true, true, false, false, false) => "packed+marks",
+            (true, true, true, false, false, false) => "uniform+packed+marks",
+            (false, false, false, true, false, false) => "tiled light opt",
+            (true, false, false, true, false, false) => "uniform+tiled",
+            (false, true, false, true, false, false) => "packed+tiled",
+            (true, true, false, true, false, false) => "uniform+packed+tiled",
+            (false, false, true, true, false, false) => "marks+tiled",
+            (true, false, true, true, false, false) => "uniform+marks+tiled",
+            (false, true, true, true, false, false) => "packed+marks+tiled",
+            (true, true, true, true, false, false) => "uniform+packed+marks+tiled",
+            (false, false, _, _, true, false) => "bound base clamp",
+            (true, false, _, _, true, false) => "uniform+baseclamp",
+            (false, true, _, _, true, false) => "packed+baseclamp",
+            (true, true, _, _, true, false) => "uniform+packed+baseclamp",
+            (false, false, _, _, false, true) => "quad shuffle opt",
+            (true, false, _, _, false, true) => "uniform+quadshuffle",
+            (false, true, _, _, false, true) => "packed+quadshuffle",
+            (true, true, _, _, false, true) => "uniform+packed+quadshuffle",
+            (false, false, _, _, true, true) => "baseclamp+quadshuffle",
+            (true, false, _, _, true, true) => "uniform+baseclamp+quadshuffle",
+            (false, true, _, _, true, true) => "packed+baseclamp+quadshuffle",
+            (true, true, _, _, true, true) => "uniform+packed+baseclamp+quadshuffle",
         }
     }
 }
@@ -4634,7 +4940,23 @@ impl VariantSlot {
         let _ = self.ready.set(OwnedPipeline::new(gpu, handle));
         static MADE_UNIFORM: AtomicU64 = AtomicU64::new(0);
         static MADE_PACKED: AtomicU64 = AtomicU64::new(0);
-        let counter = if flags.packed { &MADE_PACKED } else { &MADE_UNIFORM };
+        static MADE_MARKS: AtomicU64 = AtomicU64::new(0);
+        static MADE_TILED: AtomicU64 = AtomicU64::new(0);
+        static MADE_BASE_CLAMP: AtomicU64 = AtomicU64::new(0);
+        static MADE_QUAD_SHUFFLE: AtomicU64 = AtomicU64::new(0);
+        let counter = if flags.quad_shuffle {
+            &MADE_QUAD_SHUFFLE
+        } else if flags.base_clamp {
+            &MADE_BASE_CLAMP
+        } else if flags.tiled_light {
+            &MADE_TILED
+        } else if flags.marks {
+            &MADE_MARKS
+        } else if flags.packed {
+            &MADE_PACKED
+        } else {
+            &MADE_UNIFORM
+        };
         let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 4 || n.is_power_of_two() {
             eprintln!("oldwolf {} | ready={n} last={name}", flags.log_name());
@@ -4646,44 +4968,53 @@ impl VariantSlot {
 pub(in crate::direct) struct GraphicsVariants {
     can_uniform: bool,
     can_packed: bool,
-    slots: [VariantSlot; 3],
+    can_marks: bool,
+    can_tiled_light: bool,
+    slots: [VariantSlot; 15],
 }
 
 impl GraphicsVariants {
-    pub(in crate::direct) fn for_name(name: &str) -> Option<Box<Self>> {
+    pub(in crate::direct) fn for_graphics(name: &str, can_marks: bool) -> Option<Box<Self>> {
         let can_uniform = uniform_candidate(name);
         let can_packed = super::packed_fields::candidate(name);
-        (can_uniform || can_packed).then(|| Box::new(Self {
+        let can_tiled_light = super::tiled_light_opt::candidate(name);
+        (can_uniform || can_packed || can_marks || can_tiled_light).then(|| Box::new(Self {
             can_uniform,
             can_packed,
+            can_marks,
+            can_tiled_light,
             slots: Default::default(),
         }))
     }
 
     pub(in crate::direct) fn active(&self) -> VariantFlags {
         VariantFlags {
-            uniform: self.can_uniform && crate::live::on(crate::live::Id::UniformTables),
+            uniform: self.can_uniform && !crate::gpu::plain_tables() && crate::live::on(crate::live::Id::UniformTables),
             packed: self.can_packed && crate::live::on(crate::live::Id::PackedFields),
+            marks: self.can_marks && crate::live::on(crate::live::Id::DirectMarksExpand),
+            tiled_light: self.can_tiled_light && crate::live::on(crate::live::Id::TiledLightOpt),
+            base_clamp: false,
+            quad_shuffle: false,
         }
     }
 
     pub(in crate::direct) fn slot(&self, flags: VariantFlags) -> Option<&VariantSlot> {
-        flags.slot_index().map(|i| &self.slots[i])
+        flags.slot_index().and_then(|i| self.slots.get(i))
     }
 }
 
 struct ComputeVariants {
     can_uniform: bool,
     can_packed: bool,
-    /// `[pack64_active][variant_slot]`
-    slots: [[VariantSlot; 3]; 2],
+    /// `[pack64_active][compute_slot_index]`
+    slots: [[VariantSlot; 15]; 2],
 }
 
 impl ComputeVariants {
     fn for_name(name: &str) -> Option<Box<Self>> {
         let can_uniform = uniform_candidate(name);
         let can_packed = super::packed_fields::candidate(name);
-        (can_uniform || can_packed).then(|| Box::new(Self {
+        Some(Box::new(Self {
             can_uniform,
             can_packed,
             slots: Default::default(),
@@ -4692,8 +5023,12 @@ impl ComputeVariants {
 
     fn active(&self) -> VariantFlags {
         VariantFlags {
-            uniform: self.can_uniform && crate::live::on(crate::live::Id::UniformTables),
+            uniform: self.can_uniform && !crate::gpu::plain_tables() && crate::live::on(crate::live::Id::UniformTables),
             packed: self.can_packed && crate::live::on(crate::live::Id::PackedFields),
+            marks: false,
+            tiled_light: false,
+            base_clamp: !crate::gpu::plain_tables() && crate::live::on(crate::live::Id::BoundBaseClamp),
+            quad_shuffle: crate::live::on(crate::live::Id::QuadShuffleOpt),
         }
     }
 }
@@ -4723,6 +5058,9 @@ pub(super) struct NativeCompute {
     /// (currently `7dc3d9d5da33c639` 13-fetch bit-exact handopt, default OFF).
     handopt_pack64_pipeline: OnceLock<Option<std::result::Result<OwnedPipeline, String>>>,
     handopt_pack64_queued: AtomicBool,
+    /// `DEPTH_UAV_DIRECT`: static count of unconditional storage-image writes per thread
+    /// for provably write-only, branchless/bounds-only straight-line compute shaders (0 otherwise).
+    depth_uav_writes_per_thread: OnceLock<u32>,
     /// `LocalSize` has 32 threads and power-of-two Z (candidate for `CS_PACK64_AUTO`).
     pack64_shape: bool,
     /// In `OLDWOLF_CS_PACK64_KEYS` (live switch `CS_PACK64`).
@@ -4797,7 +5135,8 @@ fn pack64_worker() -> &'static Arc<Pack64Worker> {
                     }
                     q.pop_front().unwrap()
                 };
-                if crate::live::on(crate::live::Id::GpuShaderOpt)
+                if (crate::live::on(crate::live::Id::LightHistoryOpt)
+                    || crate::live::on(crate::live::Id::GpuShaderOpt))
                     && program.name.starts_with(super::vgpr_opt::HANDOPT_7DC3_NAME)
                     && program.handopt_pack64_pipeline.get().is_none()
                 {
@@ -5255,6 +5594,28 @@ fn create_bound_compute(
 }
 
 impl NativeCompute {
+    /// How many pixels each thread writes, for the two programs that write
+    /// every pixel of their target; 0 for all others. Their code was read:
+    /// 10a7717f has no branch and writes 2 by 2 pixels a thread, 8a906655
+    /// writes the pixel of its thread and leaves out only those past the edge.
+    /// Counting writes alone proves nothing: the one branch of another program
+    /// may leave out pixels in the middle, and those would keep old bytes.
+    pub(super) fn depth_uav_writes_per_thread(&self) -> u32 {
+        if !["10a7717f63ad1447", "8a906655c214645f"].iter().any(|name| self.name.starts_with(name)) {
+            return 0;
+        }
+        *self.depth_uav_writes_per_thread.get_or_init(|| {
+            let guard = self.words.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(words) = guard.as_deref() {
+                return static_depth_uav_writes_per_thread(words);
+            }
+            drop(guard);
+            let Some(path) = self.cache_path.as_deref() else { return 0 };
+            let Ok(words) = Prepared::read_cached_words(path, self.word_count) else { return 0 };
+            static_depth_uav_writes_per_thread(&words)
+        })
+    }
+
     #[cfg(test)]
     pub(super) fn test_from_spirv(
         gpu: Arc<Gpu>,
@@ -5293,6 +5654,7 @@ impl NativeCompute {
             pack64_pipeline: OnceLock::new(),
             handopt_pack64_pipeline: OnceLock::new(),
             handopt_pack64_queued: AtomicBool::new(false),
+            depth_uav_writes_per_thread: OnceLock::new(),
             pack64_shape: super::pack64::shape_fits(threads),
             pack64_listed: false,
             pack64_proven: false,
@@ -5363,6 +5725,7 @@ impl NativeCompute {
             pack64_pipeline: OnceLock::new(),
             handopt_pack64_pipeline: OnceLock::new(),
             handopt_pack64_queued: AtomicBool::new(false),
+            depth_uav_writes_per_thread: OnceLock::new(),
             pack64_shape,
             pack64_listed,
             pack64_proven,
@@ -5659,7 +6022,8 @@ impl NativeCompute {
     /// single background worker thread so no dispatch stalls and threads never
     /// multiply; callers run the unpacked pipeline until it is ready.
     pub(super) fn pack64_ready(self: &Arc<Self>) -> Option<std::result::Result<vk::Pipeline, String>> {
-        if crate::live::on(crate::live::Id::GpuShaderOpt)
+        if (crate::live::on(crate::live::Id::LightHistoryOpt)
+            || crate::live::on(crate::live::Id::GpuShaderOpt))
             && self.name.starts_with(super::vgpr_opt::HANDOPT_7DC3_NAME)
         {
             if let Some(opt) = self.handopt_pack64_pipeline.get() {
@@ -5739,7 +6103,7 @@ impl NativeCompute {
             return original;
         }
         let flags = variants.active();
-        let Some(idx) = flags.slot_index() else { return original };
+        let Some(idx) = flags.compute_slot_index() else { return original };
         variants.slots[usize::from(packed64)][idx].select(original, || {
             compiler.queue_uniform(self.word_count(), CompileTarget::VariantCompute(self.clone(), packed64, flags));
         })
@@ -5747,18 +6111,22 @@ impl NativeCompute {
 
     fn build_variant(&self, packed64: bool, flags: VariantFlags) {
         let Some(variants) = &self.variants else { return };
-        let Some(idx) = flags.slot_index() else { return };
+        let Some(idx) = flags.compute_slot_index() else { return };
         let Ok(mut words) = (if packed64 { self.packed_words() } else { self.load_spirv(false) }) else { return };
         let forwarded = if flags.packed { super::packed_fields::forward(&mut words) } else { 0 };
-        let saved = if flags.uniform {
-            self.gpu.buffer_views.bound_uniform(&mut words)
+        let quad_rewritten = if flags.quad_shuffle { super::quad_shuffle_opt::rewrite(&mut words) } else { 0 };
+        let (saved, base_clamped) = if flags.base_clamp {
+            self.gpu.buffer_views.bound_compute_base_clamp(&mut words, flags.uniform)
+        } else if flags.uniform {
+            (self.gpu.buffer_views.bound_uniform(&mut words), 0)
         } else {
             self.gpu.buffer_views.bound(&mut words);
-            0
+            (0, 0)
         };
-        if (flags.packed && !flags.uniform && forwarded == 0)
-            || (flags.uniform && !flags.packed && saved == 0)
-            || (flags.uniform && flags.packed && saved == 0 && forwarded == 0)
+        if (!flags.packed || forwarded == 0)
+            && (!flags.quad_shuffle || quad_rewritten == 0)
+            && (!flags.uniform || saved == 0)
+            && (!flags.base_clamp || base_clamped == 0)
         {
             return;
         }
@@ -6803,6 +7171,28 @@ impl RootBuffers {
         }
     }
 
+    /// Sound sync-tracking root enumeration: reports `None` (unknown) when a
+    /// resolved root is not covered by known byte-length spans instead of
+    /// guessing a 256-byte read-only range.
+    pub(super) fn visit_sync_uses(&self, may_write: bool, mut visit: impl FnMut(Option<std::ops::Range<u64>>, bool)) {
+        for root in &self.in_place {
+            visit(Some(root.start..root.start.saturating_add(root.bytes)), may_write && root.writable);
+        }
+        for &(_, address, _, _, bytes, writable) in &self.copy_ranges {
+            visit(Some(address..address.saturating_add(bytes)), may_write && writable);
+        }
+        for &(address, bytes, _, _) in &self.write_ranges {
+            visit(Some(address..address.saturating_add(bytes)), may_write);
+        }
+        for &(slot, _, _) in &self.resolved {
+            let known = self.in_place.iter().any(|root| usize::from(root.slot) == slot)
+                || self.copy_ranges.iter().any(|range| range.0 == slot);
+            if !known {
+                visit(None, may_write);
+            }
+        }
+    }
+
     /// `OLDWOLF_CORE_TRACE_HASH`: what core memory backs each root of a
     /// traced shader at record time (the first 4 KiB of a resolved root, the
     /// whole range of an in-place one).
@@ -7309,10 +7699,15 @@ pub(in crate::direct) fn resolve_push_with_spans(
     let validate = super::binding_validate::validate_bindings();
     let guard_writes = super::binding_validate::guard_gpu_writes();
     let enforce = super::binding_validate::skip_invalid_bindings();
+    let copy_enabled = crate::copy_backing::enabled();
+    let core_mem = crate::guest::core_memory::enabled();
+    let root_host = crate::guest::root_host::enabled();
+    let root_spans_ro = crate::live::on(crate::live::Id::RootSpansRo);
     let windows = words.iter().any(|w| w.root == RootType::Descriptor && w.dword > 1);
-    let retain = windows || crate::fault::strict_lifetime() || keep_root_buffers() || enforce || guard_writes || crate::copy_backing::enabled();
+    let retain = windows || crate::fault::strict_lifetime() || keep_root_buffers() || enforce || guard_writes || copy_enabled;
     let hoist_epochs = hoisted_epochs.is_some() || crate::live::on(crate::live::Id::SyncLaneFastFresh);
     let mut stage_epochs: Option<RootCacheEpochs> = hoisted_epochs;
+    let mut last_desc: Option<(usize, u64)> = None;
     for w in words {
         let slot = usize::from(w.slot);
         let value = match w.root {
@@ -7323,6 +7718,16 @@ pub(in crate::direct) fn resolve_push_with_spans(
                     dword: w.dword,
                 })?,
             RootType::Descriptor => {
+                if root_spans_ro
+                    && w.dword <= 1
+                    && let Some((prev_slot, prev_addr)) = last_desc
+                    && prev_slot == slot
+                {
+                    let val = crate::buffer_views::root_word(&device.gpu, None, prev_addr, w.dword);
+                    let at = (base + w.index) as usize;
+                    *push.get_mut(at).context("push dword past the range")? = val;
+                    continue;
+                }
                 let class = root.address_class(slot);
                 let is_uav = root_writes && class == Some(super::root::Class::Uav);
                 root_buffers.has_uav |= is_uav;
@@ -7339,35 +7744,53 @@ pub(in crate::direct) fn resolve_push_with_spans(
                     };
                     let (address, buffer) = match root.address_at(slot) {
                         Some(address) if address != 0 => {
-                            let span_cbv = if !is_uav
+                            let is_cbv = class == Some(super::root::Class::Cbv);
+                            let span_hit = if root_spans_ro {
+                                if !is_uav
+                                    && !checked
+                                    && (is_cbv || class == Some(super::root::Class::Srv))
+                                    && core_mem
+                                    && root_host
+                                    && !root_copy_listed(shader)
+                                {
+                                    spans.as_deref_mut().and_then(|s| s.find_ro_root(address, is_cbv))
+                                } else {
+                                    None
+                                }
+                            } else if !is_uav
                                 && !checked
-                                && class == Some(super::root::Class::Cbv)
-                                && crate::guest::core_memory::enabled()
-                                && crate::guest::root_host::enabled()
+                                && is_cbv
+                                && core_mem
+                                && root_host
                                 && !root_copy_listed(shader)
                             {
-                                spans.as_deref_mut().and_then(|s| s.find_cbv_root(address))
+                                spans
+                                    .as_deref_mut()
+                                    .and_then(|s| s.find_cbv_root(address))
+                                    .map(|(b, o, len)| (b, o, len, false))
                             } else {
                                 None
                             };
-                            if let Some((buf_arc, offset, cbv_bytes)) = span_cbv {
+                            if let Some((buf_arc, offset, ro_bytes, own)) = span_hit {
                                 let held_buf = holds.of(buf_arc);
                                 let bda = held_buf.address + offset;
-                                root_buffers.in_place.push(InPlaceRoot {
-                                    slot: w.slot,
-                                    start: address,
-                                    bytes: cbv_bytes,
-                                    writable: false,
-                                    physical: None,
-                                    arena: false,
-                                    lease: None,
-                                    buffer: Alive::of(&held_buf),
-                                });
+                                if !own {
+                                    root_buffers.in_place.push(InPlaceRoot {
+                                        slot: w.slot,
+                                        start: address,
+                                        bytes: ro_bytes,
+                                        writable: false,
+                                        physical: None,
+                                        arena: false,
+                                        lease: None,
+                                        buffer: Alive::of(&held_buf),
+                                    });
+                                }
                                 (bda, Some(held_buf))
                             } else {
                             let use_ro_cache = !is_uav
                                 && !checked
-                                && crate::copy_backing::enabled()
+                                && copy_enabled
                                 && root_resolve_cache_on();
                             let device_ptr = std::ptr::from_ref(device).addr();
                             let cache_epochs = use_ro_cache.then(|| {
@@ -7597,14 +8020,22 @@ pub(in crate::direct) fn resolve_push_with_spans(
                                             });
                                         });
                                     }
-                                    if class == Some(super::root::Class::Cbv)
-                                        && !is_uav
+                                    if !is_uav
                                         && buffer.copy_id == 0
                                         && buffer.direct_guest.is_none()
-                                        && imported_range.is_some_and(|(_, _, phys)| phys.is_none())
                                         && let Some(s) = spans.as_deref_mut()
                                     {
-                                        let _ = s.at(device, address, 4, false, "root CBV");
+                                        if imported_range.is_some_and(|(_, _, phys)| phys.is_none())
+                                            && (class == Some(super::root::Class::Cbv)
+                                                || (root_spans_ro && class == Some(super::root::Class::Srv)))
+                                        {
+                                            let _ = s.at(device, address, 4, false, "root CBV");
+                                        } else if root_spans_ro
+                                            && imported_range.is_none()
+                                            && matches!(class, Some(super::root::Class::Cbv | super::root::Class::Srv))
+                                        {
+                                            let _ = s.at(device, address, 4, true, "root own");
+                                        }
                                     }
                                     // A larger canonical range can supersede a smaller
                                     // section import while an earlier list still uses it,
@@ -7655,6 +8086,9 @@ pub(in crate::direct) fn resolve_push_with_spans(
                     }
                     address
                 };
+                if root_spans_ro {
+                    last_desc = Some((slot, addr));
+                }
                 let buffer = root_buffers.resolved.iter().filter(|_| w.dword > 1).find(|v| v.0 == slot);
                 crate::buffer_views::root_word(&device.gpu, buffer.and_then(|v| v.2.as_ref()).map(|b| &***b), addr, w.dword)
             }
@@ -9047,6 +9481,9 @@ pub(super) struct Images {
     /// `OLDWOLF_TRACE_DESC_RACE=1`: slots read by this dispatch/pass, armed
     /// when `publish_layout_state` runs on the submit thread.
     desc_race: Option<(Mutex<Option<super::table_image_trace::PendingBatchUse>>, Shared)>,
+    /// `DEPTH_UAV_DIRECT`: proven total storage-image writes issued by a direct
+    /// write-only straight-line compute dispatch; skips pre-copy when >= plane texels.
+    pub(super) depth_uav_write_pixels: u64,
 }
 
 thread_local! {
@@ -9234,7 +9671,17 @@ impl Images {
                     note("first-use depth plane clear", format_args!("{:?} {}x{}", primary.format, primary.extent.width, primary.extent.height));
                 }
                 let alias_seen = initialized.contains(&image.image) || image.is_in_general();
-                if primary_seen {
+                let plane_pixels = {
+                    let mip = range.base_mip_level;
+                    u64::from((primary.extent.width >> mip).max(1))
+                        * u64::from((primary.extent.height >> mip).max(1))
+                        * u64::from((primary.depth >> mip).max(1))
+                        * u64::from(range.layer_count)
+                };
+                let skip_precopy = crate::live::on(crate::live::Id::DepthUavDirect)
+                    && self.depth_uav_write_pixels >= plane_pixels
+                    && plane_pixels > 0;
+                if primary_seen && !skip_precopy {
                     unsafe {
                         copy_depth_plane(
                             recording,
@@ -9251,7 +9698,7 @@ impl Images {
                 let ready = [image.barrier(
                     stage,
                     Access::SHADER_STORAGE_READ | Access::SHADER_STORAGE_WRITE,
-                    alias_seen || primary_seen,
+                    alias_seen || (primary_seen && !skip_precopy),
                 )];
                 unsafe {
                     device.gpu.device.cmd_pipeline_barrier2(
@@ -9705,6 +10152,42 @@ impl Images {
     }
 }
 
+/// Static SPIR-V scan for `DEPTH_UAV_DIRECT`: returns the number of `OpImageWrite`
+/// instructions per thread iff the shader is a straight-line (zero loops/switches,
+/// at most one conditional bounds check) write-only image shader (zero `OpImageRead`
+/// and zero `OpAtomic*`). Returns 0 otherwise.
+pub(super) fn static_depth_uav_writes_per_thread(words: &[u32]) -> u32 {
+    if words.len() < 5 || words[0] != 0x0723_0203 {
+        return 0;
+    }
+    let (mut writes, mut cond_branches) = (0u32, 0u32);
+    let mut i = 5usize;
+    while i < words.len() {
+        let header = words[i];
+        let len = (header >> 16) as usize;
+        if len == 0 || i + len > words.len() {
+            return 0;
+        }
+        let op = (header & 0xffff) as u16;
+        match op {
+            98 => return 0,         // OpImageRead
+            99 => writes += 1,      // OpImageWrite
+            227..=244 => return 0,  // OpAtomic*
+            246 => return 0,        // OpLoopMerge
+            250 => {
+                cond_branches += 1;
+                if cond_branches > 1 {
+                    return 0;
+                }
+            }
+            251 => return 0,        // OpSwitch
+            _ => {}
+        }
+        i += len;
+    }
+    writes
+}
+
 /// Depth and storage formats are in distinct Vulkan compatibility classes.
 /// Copy through tightly packed depth or stencil bytes on the GPU.
 #[allow(clippy::too_many_arguments)]
@@ -9718,6 +10201,38 @@ unsafe fn copy_depth_plane(
     to_depth: bool,
     destination_seen: bool,
 ) -> Result<()> {
+    if crate::live::on(crate::live::Id::DepthUavDirect) {
+        let done = if to_depth {
+            unsafe {
+                crate::depth_write::copy_image_to_depth(
+                    cmd,
+                    alias,
+                    primary,
+                    aspect,
+                    range,
+                    destination_seen,
+                )?
+            }
+        } else {
+            let copied = unsafe {
+                crate::depth_write::copy_depth_to_alias(
+                    cmd,
+                    primary,
+                    alias,
+                    aspect,
+                    range,
+                    destination_seen,
+                )?
+            };
+            if copied {
+                recording.invalidate_compute_state();
+            }
+            copied
+        };
+        if done {
+            return Ok(());
+        }
+    }
     use vk::ImageAspectFlags as A;
     let mip = range.base_mip_level;
     let mut region = vk::ImageCopy::default().extent(vk::Extent3D {
@@ -9776,6 +10291,25 @@ mod tests {
             gpu.device.destroy_descriptor_set_layout(set_layout, None);
         }
         Ok(())
+    }
+
+    #[test]
+    fn static_depth_uav_write_only_classifier() {
+        let mk = |ops: &[u16]| -> Vec<u32> {
+            let mut w = vec![0x0723_0203, 0x0001_0500, 0, 16, 0];
+            for &op in ops {
+                w.push((1u32 << 16) | u32::from(op));
+            }
+            w
+        };
+        assert_eq!(static_depth_uav_writes_per_thread(&mk(&[99, 99, 99, 99])), 4);
+        assert_eq!(static_depth_uav_writes_per_thread(&mk(&[250, 99])), 1);
+        assert_eq!(static_depth_uav_writes_per_thread(&mk(&[250, 250, 99])), 0);
+        assert_eq!(static_depth_uav_writes_per_thread(&mk(&[98, 99])), 0); // OpImageRead
+        assert_eq!(static_depth_uav_writes_per_thread(&mk(&[234, 99])), 0); // OpAtomicIAdd
+        assert_eq!(static_depth_uav_writes_per_thread(&mk(&[246, 99])), 0); // OpLoopMerge
+        assert_eq!(static_depth_uav_writes_per_thread(&mk(&[251, 99])), 0); // OpSwitch
+        assert_eq!(static_depth_uav_writes_per_thread(&mk(&[])), 0);
     }
 
     #[test]
@@ -10684,7 +11218,21 @@ mod slot_table_tests {
     use super::*;
     use std::collections::HashSet;
 
-    type Obj = Arc<u32>;
+    /// A view for the table.
+    struct Thing(u32, Marks);
+
+    impl Marked for Thing {
+        fn marks(&self) -> &Marks {
+            &self.1
+        }
+    }
+
+    type Obj = Arc<Thing>;
+
+    fn things(count: u32) -> Vec<Obj> {
+        (0..count).map(|n| Arc::new(Thing(n, Marks::default()))).collect()
+    }
+
     type Table = SlotTable<Obj, Obj, Obj>;
 
     /// The maps `Bindless` kept per slot before the table, with the same
@@ -10805,7 +11353,7 @@ mod slot_table_tests {
     #[test]
     fn keys_tell_which_slots_hold_a_view() {
         const SLOTS: u32 = 200_000;
-        let objects: Vec<Obj> = (0..40).map(Arc::new).collect();
+        let objects = things(40);
         for on in [0, 1] {
             crate::live::set_for_test(crate::live::Id::Core2ViewKeys, on);
             let table = Table::new(SLOTS);
@@ -10827,12 +11375,75 @@ mod slot_table_tests {
         }
     }
 
+    /// Views that say themselves where they may be tell the slots that hold
+    /// them as lists do: with several threads that write the same slots, one
+    /// that asks meanwhile, and after a change from one way to the other.
+    #[test]
+    fn marks_tell_which_slots_hold_a_view() {
+        const SLOTS: u32 = 20_000;
+        let objects = things(40);
+        let mut table = Table::new(SLOTS);
+        for round in 0..30 {
+            table.use_marks(round % 5 != 4);
+            let done = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let (table, objects, done) = (&table, &objects, &done);
+                let asks = scope.spawn(move || {
+                    while !done.load(Ordering::Relaxed) {
+                        for view in objects {
+                            std::hint::black_box(table.any_of(view));
+                        }
+                    }
+                });
+                let writers: Vec<_> = (0..4u64)
+                    .map(|thread| {
+                        scope.spawn(move || {
+                            let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ (round as u64) << 8 ^ thread + 1);
+                            // Each thread has slots of its own next to the others':
+                            // lists want to hear of a slot in order.
+                            for _ in 0..6000 {
+                                let g = (rng.below(u64::from(SLOTS) / 4) * 4 + thread) as u32;
+                                let view = (rng.below(8) != 0).then(|| &objects[rng.below(40) as usize]);
+                                table.set_image(g, view);
+                                if let Some(view) = view
+                                    && rng.below(64) == 0
+                                {
+                                    assert!(table.any_of(view), "a view just put into slot {g}");
+                                }
+                            }
+                        })
+                    })
+                    .collect();
+                for writer in writers {
+                    writer.join().unwrap();
+                }
+                done.store(true, Ordering::Relaxed);
+                asks.join().unwrap();
+            });
+            for (at, view) in objects.iter().enumerate() {
+                let holds = |g: &u32| table.image(*g).is_some_and(|image| Arc::ptr_eq(&image, view));
+                let want: Vec<u32> = (0..SLOTS).filter(holds).collect();
+                assert_eq!(table.any_of(view), !want.is_empty(), "round {round} view {at}");
+                assert_eq!(table.slots_of(view), want, "round {round} view {at}");
+            }
+        }
+        // One that is in no slot any more has no bits left once somebody asked.
+        table.use_marks(true);
+        for g in 0..SLOTS {
+            table.set_image(g, None);
+        }
+        for view in &objects {
+            assert!(!table.any_of(view));
+            assert!(view.1.0.get().is_none_or(|words| words.iter().all(|word| word.load(Ordering::Relaxed) == 0)));
+        }
+    }
+
     /// Random create/copy/clear/unregister/purge/rebind sequences against
     /// the old maps: same slot state, same retired objects, same rebinds.
     #[test]
     fn slot_table_matches_old_maps() {
         const SLOTS: u32 = 5000;
-        let objects: Vec<Obj> = (0..64).map(Arc::new).collect();
+        let objects = things(64);
         for seed in 1..=20u64 {
             crate::live::set_for_test(crate::live::Id::Core2ViewLists, seed as i64 % 2);
             let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
@@ -10902,7 +11513,7 @@ mod slot_table_tests {
                     }
                     // `purge_dead_buffers`: objects with an odd value are dead.
                     75..=79 => {
-                        let dead = |o: &Obj| **o % 2 == 1;
+                        let dead = |o: &Obj| o.0 % 2 == 1;
                         let (mut slots, mut texels) = (Vec::new(), Vec::new());
                         new.for_each(|g, s| {
                             slots.extend(s.buffer.as_ref().is_some_and(dead).then_some(g));
@@ -10970,6 +11581,25 @@ fn atomic64_reserved(views: u32, supported: bool, expanded: bool) -> u32 {
     views.min(cap)
 }
 
+/// Partition `0..views` into:
+/// - `[0 .. heap_capacity)`: shader-visible descriptor heaps (`Bindless::register(kind=0)`),
+/// - `[atomic64_start .. guard_start)`: `atomic64` image slots (`heap_capacity == atomic64_start`),
+/// - `[guard_start .. views)`: `GUARD_SLOTS` (512) permanently null guard slots.
+fn view_slot_layout(views: u32, image_atomic64: bool, atomic64_expanded: bool) -> (u32, u32, u32) {
+    let guard_start = views.saturating_sub(crate::buffer_views::GUARD_SLOTS);
+    let atomic64_res = atomic64_reserved(guard_start, image_atomic64, atomic64_expanded);
+    let atomic64_start = guard_start - atomic64_res;
+    (atomic64_start, atomic64_start, guard_start)
+}
+
+/// Partition `0..samplers` into:
+/// - `[0 .. heap_cap)`: shader-visible sampler heaps (`Bindless::register(kind=1)`),
+/// - `[heap_cap .. samplers - CONSTANT_SAMPLERS)`: `GUARD_SLOTS` (512) permanently null guard slots,
+/// - `[samplers - CONSTANT_SAMPLERS .. samplers)`: live constant samplers (indexed only by `OpConstant`).
+fn sampler_heap_capacity(samplers: u32) -> u32 {
+    samplers.saturating_sub(CONSTANT_SAMPLERS + crate::buffer_views::GUARD_SLOTS)
+}
+
 #[cfg(test)]
 mod pic_atomic64_slots_tests {
     use super::*;
@@ -10981,6 +11611,32 @@ mod pic_atomic64_slots_tests {
         assert_eq!(atomic64_reserved(1_400_832, true, true), 4096);
         assert_eq!(atomic64_reserved(1_400_832, false, true), 0);
         assert_eq!(atomic64_reserved(128, true, true), 128);
+    }
+
+    #[test]
+    fn reserved_guard_slots_are_never_handed_out() {
+        let guard = crate::buffer_views::GUARD_SLOTS;
+        assert_eq!(guard, 512);
+        // Set 0 / Set 1 view slots: heaps and atomic64 stay strictly below [views - 512 .. views)
+        for (atomic64_on, expanded) in [(false, false), (true, false), (true, true)] {
+            let (heap_cap, a64_start, guard_start) =
+                view_slot_layout(CANONICAL_VIEWS, atomic64_on, expanded);
+            assert_eq!(guard_start, CANONICAL_VIEWS - guard);
+            assert!(heap_cap <= a64_start);
+            assert!(a64_start <= guard_start);
+            // Title view heap + native_tables::SLOTS + 16_384 headroom still fits inside heap_cap!
+            assert!(
+                1_245_184 + super::super::native_tables::SLOTS + 16_384 <= heap_cap,
+                "canonical view headroom broken for atomic64={atomic64_on} expanded={expanded}"
+            );
+        }
+        // Set 0 sampler slots: heap samplers stay strictly below the 512 guard slots below CONSTANT_BASE
+        let samp_cap = sampler_heap_capacity(SAMPLER_SLOTS);
+        assert_eq!(samp_cap, CONSTANT_BASE - guard);
+        assert!(samp_cap >= 2048, "D3D12 max shader-visible sampler heap (2048) must fit easily");
+        assert!(samp_cap + guard == CONSTANT_BASE);
+        // Set 1 root-buffer windows: live windows stay strictly below WINDOWS - 512
+        assert_eq!(crate::buffer_views::MAX_LIVE_WINDOWS, 65_536 - guard);
     }
 
     #[test]

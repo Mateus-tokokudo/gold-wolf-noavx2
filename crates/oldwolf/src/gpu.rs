@@ -325,6 +325,10 @@ impl Gpu {
                     println!("oldwolf gpu {name} | {driver_name} | subgroup={subgroup_size} host-import={} push-descriptors={} eds3={}",
                         gpu.host_alignment.is_some(), gpu.push_descriptors.is_some(), gpu.eds3.is_some());
                     crate::loading::card(&name);
+                    if first_rdna(properties.vendor_id, properties.device_id) {
+                        PLAIN_TABLES.store(true, std::sync::atomic::Ordering::Relaxed);
+                        println!("oldwolf gpu | RX 5000 series: UNIFORM_TABLES and BOUND_BASE_CLAMP stay off");
+                    }
                     return Ok(gpu);
                 }
                 Err(error) => rejected.push(format!("{name}: {error:#}")),
@@ -1139,5 +1143,35 @@ mod tests {
         // Part of it is in system memory already, and 100 MiB more fit.
         assert_eq!(resting_free(7171 * MIB, 6771 * MIB, 979 * MIB, 100 * MIB), 500 * MIB);
         assert_eq!(resting_free(0, 7171 * MIB, 979 * MIB, u64::MAX), 979 * MIB);
+    }
+}
+
+/// The card draws coloured squares on water with the programs of
+/// `UNIFORM_TABLES` (RX 5700 XT, seen by a player and gone with the switch
+/// off; the same squares on an RX 5600 XT). `BOUND_BASE_CLAMP` changes the
+/// same table bases and nobody has looked at it on such a card.
+static PLAIN_TABLES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn plain_tables() -> bool {
+    PLAIN_TABLES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Navi 10, 14 and 12: RX 5300 to RX 5700 XT and their Pro and mobile forms.
+fn first_rdna(vendor: u32, device: u32) -> bool {
+    vendor == 0x1002 && matches!(device, 0x7310..=0x731f | 0x7340..=0x734f | 0x7360..=0x7362)
+}
+
+#[cfg(test)]
+mod first_rdna_tests {
+    #[test]
+    fn only_the_rx_5000_series_is_meant() {
+        for card in [0x731f, 0x7340, 0x7360] {
+            assert!(super::first_rdna(0x1002, card));
+        }
+        // RX 580, Vega 64, RX 6800, RX 6600, RX 7600; another maker's number.
+        for card in [0x67df, 0x687f, 0x73bf, 0x73ff, 0x7480] {
+            assert!(!super::first_rdna(0x1002, card));
+        }
+        assert!(!super::first_rdna(0x10de, 0x731f));
     }
 }

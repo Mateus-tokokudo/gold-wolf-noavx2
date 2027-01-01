@@ -19,13 +19,21 @@ use std::sync::atomic::AtomicU32;
 use super::*;
 
 const ORDER_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/oldwolf_mesh_order.spv"));
-pub(super) const PROGRAM: (&[u8], &std::ffi::CStr) = (ORDER_SPV, c"order");
+const ORDER64_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/oldwolf_mesh_order64.spv"));
+
+/// The program for a card with waves of `lanes`. The one for 64 does the same
+/// in a fraction of the time.
+pub(super) fn program(lanes: u32) -> (&'static [u8], &'static std::ffi::CStr) {
+    // `OW_ORDER_ANY`: the other one, to test it here.
+    let any = cfg!(test) && std::env::var_os("OW_ORDER_ANY").is_some();
+    if lanes == 64 && !any { (ORDER64_SPV, c"order64") } else { (ORDER_SPV, c"order") }
+}
 
 /// Vertices the card keeps at hand, as the shader has it.
 #[cfg(test)]
 const REUSE: u32 = 14;
 /// Frames in use before a list is put in order: many are drawn only once.
-const SETTLED: u64 = 8;
+const SETTLED: u64 = 30;
 
 /// Since the start: meshlets put in order, meshes finished, lists put back.
 static WORK: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -185,7 +193,7 @@ pub(in crate::direct) fn report(frame: u64, frames: f64) {
 
 /// What the shader does to one meshlet.
 #[cfg(test)]
-fn ordered(triangles: &[[u8; 3]]) -> Vec<[u8; 3]> {
+pub(super) fn ordered(triangles: &[[u8; 3]]) -> Vec<[u8; 3]> {
     let mut left = [0u32; 128];
     triangles.iter().flatten().for_each(|&v| left[usize::from(v)] += 1);
     let mut at = [0u32; 128];
@@ -207,7 +215,7 @@ fn ordered(triangles: &[[u8; 3]]) -> Vec<[u8; 3]> {
         let next = (0..waiting.len())
             .max_by_key(|&i| {
                 let [hits, ages, rare] = worth(&waiting[i].1);
-                (hits * 64 + rare * 2 + ages / 2, std::cmp::Reverse(waiting[i].0))
+                (hits * 128 + rare * 4 + ages, std::cmp::Reverse(waiting[i].0))
             })
             .expect("not empty");
         let (_, triangle) = waiting.swap_remove(next);
@@ -297,9 +305,11 @@ mod tests {
         let runtime = Runtime::new(&gpu)?;
         ensure!(runtime.order_pipeline != vk::Pipeline::null(), "the program was not built");
         let mut meshlets: Vec<Vec<[u8; 3]>> = vec![Vec::new(), vec![[3, 4, 5]], vec![[0; 3]; 7]];
-        for seed in 1..60 {
+        // `OW_ORDER_SEEDS`: two meshlets for each, to see what many cost.
+        let seeds = std::env::var("OW_ORDER_SEEDS").ok().and_then(|n| n.parse().ok()).unwrap_or(60);
+        for seed in 1..seeds {
             let mut some = patch(8, 8, seed);
-            some.truncate(129 - 2 * seed as usize);
+            some.truncate(129 - 2 * (seed % 60) as usize);
             meshlets.push(some);
             meshlets.push(patch(4 + (seed % 5) as u8, 6, seed));
         }
@@ -329,6 +339,7 @@ mod tests {
 
         use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
         let d = &gpu.device;
+        let heat = Buffer::new(&gpu, 64 << 20, Placement::Local)?;
         // SAFETY: recorded, submitted and waited on here.
         let ms = unsafe {
             let pool = d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family), None)?;
@@ -356,6 +367,11 @@ mod tests {
             copy(&staging, 0, &topology.indices, 0, bytes);
             copy(&staging, counts_at, &topology.counts, 0, u64::from(number) * 4);
             all(cmd);
+            // The card at the clock it has in a game.
+            for _ in 0..400 {
+                d.cmd_fill_buffer(cmd, heat.handle, 0, vk::WHOLE_SIZE, 1);
+                all(cmd);
+            }
             d.cmd_write_timestamp2(cmd, S::ALL_COMMANDS, queries, 0);
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, runtime.order_pipeline);
             for (first, count) in [(0, 50), (50, asked - 50)] {

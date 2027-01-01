@@ -873,7 +873,7 @@
                                     <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
                                         <TextBlock Text="Trainer" FontSize="13" FontWeight="SemiBold"
                                                    Foreground="{StaticResource TextPrimaryBrush}"/>
-                                        <TextBlock Text="In-game trainer menu for spawning vehicles, weather and teleport."
+                                        <TextBlock Text="In-game menu for vehicles, weather and teleport. F4 opens Kerosene, made by ACDevkit."
                                                    FontSize="12" Foreground="{StaticResource TextSecondaryBrush}"
                                                    TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
                                     </StackPanel>
@@ -884,6 +884,53 @@
                                               VerticalAlignment="Center"
                                               SelectionChanged="GameTrainerCombo_SelectionChanged"/>
                                 </Grid>
+
+                                <Border Height="1" Background="{StaticResource BorderSubtleBrush}"/>
+
+                                <!-- 7. Hard drive mode -->
+                                <Grid Margin="0,6">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                        <TextBlock Text="HDD mode" FontSize="13" FontWeight="SemiBold"
+                                                   Foreground="{StaticResource TextPrimaryBrush}"/>
+                                        <TextBlock Text="For a game on a hard drive: loads files in the order they lie on the disk. Leave it off on an SSD."
+                                                   FontSize="12" Foreground="{StaticResource TextSecondaryBrush}"
+                                                   TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
+                                    </StackPanel>
+                                    <ComboBox x:Name="GameHddCombo"
+                                              Grid.Column="1"
+                                              Style="{StaticResource DarkComboBox}"
+                                              Height="32" MinWidth="176"
+                                              VerticalAlignment="Center"
+                                              SelectionChanged="GameHddCombo_SelectionChanged"/>
+                                </Grid>
+
+                                <!-- 8. Copy on the SSD of what the hard drive gives; only shown where it is of use -->
+                                <StackPanel x:Name="GameSsdCopyRow" Visibility="Collapsed">
+                                    <Border Height="1" Background="{StaticResource BorderSubtleBrush}"/>
+                                    <Grid Margin="0,6">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                            <TextBlock Text="Copy to SSD" FontSize="13" FontWeight="SemiBold"
+                                                       Foreground="{StaticResource TextPrimaryBrush}"/>
+                                            <TextBlock Text="Places you have been to load from this SSD. Uses this much space at most, Off deletes it."
+                                                       FontSize="12" Foreground="{StaticResource TextSecondaryBrush}"
+                                                       TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
+                                        </StackPanel>
+                                        <ComboBox x:Name="GameSsdCopyCombo"
+                                                  Grid.Column="1"
+                                                  Style="{StaticResource DarkComboBox}"
+                                                  Height="32" MinWidth="176"
+                                                  VerticalAlignment="Center"
+                                                  SelectionChanged="GameSsdCopyCombo_SelectionChanged"/>
+                                    </Grid>
+                                </StackPanel>
                             </StackPanel>
                         </Border>
 

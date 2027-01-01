@@ -24,6 +24,8 @@ mod inflate;
 #[cfg(windows)]
 pub mod kept;
 #[cfg(windows)]
+pub mod hdd;
+#[cfg(windows)]
 pub mod kept_disk;
 pub mod loads;
 #[cfg(all(windows, feature = "legacy-graphics"))]

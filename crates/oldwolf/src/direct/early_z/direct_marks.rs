@@ -39,6 +39,10 @@ pub(super) struct MatchedMark {
 // Accept only the private load -> bit test -> missing branch in mark_image_use.
 // Verify the subgroup election and the pointer and mask of the elected write.
 pub(super) fn probe_offsets(orig: &[u32], uses: &[u32], zero: u32) -> Option<MatchedMark> {
+    probe_offsets_inner(orig, uses, zero, false)
+}
+
+fn probe_offsets_inner(orig: &[u32], uses: &[u32], zero: u32, accept_swapped: bool) -> Option<MatchedMark> {
     let mut w = orig;
     let [_, ptr, _, _, _] = take(&mut w, op::ACCESS_CHAIN)?;
     let load_off = orig.len() - w.len();
@@ -59,8 +63,19 @@ pub(super) fn probe_offsets(orig: &[u32], uses: &[u32], zero: u32) -> Option<Mat
         return None;
     }
     let [_, same, scope, s] = take(&mut w, op::GROUP_NON_UNIFORM_ALL_EQUAL)?;
-    let [_, elected, group] = take(&mut w, op::GROUP_NON_UNIFORM_ELECT)?;
-    let [_, diff, equal] = take(&mut w, op::LOGICAL_NOT)?;
+    let saved = w;
+    let (elected, group, diff, equal) = if let Some([_, elected, group]) = take(&mut w, op::GROUP_NON_UNIFORM_ELECT)
+        && let Some([_, diff, equal]) = take(&mut w, op::LOGICAL_NOT)
+    {
+        (elected, group, diff, equal)
+    } else if accept_swapped {
+        w = saved;
+        let [_, diff, equal] = take(&mut w, op::LOGICAL_NOT)?;
+        let [_, elected, group] = take(&mut w, op::GROUP_NON_UNIFORM_ELECT)?;
+        (elected, group, diff, equal)
+    } else {
+        return None;
+    };
     let [_, write, a, e] = take(&mut w, op::LOGICAL_OR)?;
     let [end, _] = take(&mut w, op::SELECTION_MERGE)?;
     let [guard, label, skip] = take(&mut w, op::BRANCH_CONDITIONAL)?;
@@ -97,10 +112,34 @@ pub(super) fn neutralize_shell(w: &mut [u32], base: usize, m: &MatchedMark) {
     w[e + 4] = m.zero;
 }
 
+/// Whether `name` (`vs=<16> ps=<16>`) is in the verified expanded direct-marks
+/// list (94 swapped-order PSes in `world_marks.txt`, 72 dedup-benefiting PSes,
+/// and 97 hot world PSes from dumps 2-5 and 7817).
+pub(crate) fn expand_candidate(name: &str) -> bool {
+    static PROGRAMS: OnceLock<std::collections::HashSet<&str>> = OnceLock::new();
+    let Some((_, ps)) = name.split_once("ps=") else {
+        return false;
+    };
+    let ps = ps.split_ascii_whitespace().next().unwrap_or("");
+    PROGRAMS
+        .get_or_init(|| include_str!("direct_marks_expand.txt").lines().collect())
+        .contains(ps)
+}
+
 /// Like `apply`, plus eliminates dominated duplicate marks of the exact same
 /// SSA `slot` ID whose outer guard is purely `!HelperInvocation` (or identical).
 /// Returns `(direct_converted, dedup_eliminated)`.
 pub(crate) fn apply_dedup(w: &mut Vec<u32>) -> (usize, usize) {
+    apply_dedup_inner(w, false)
+}
+
+/// Like `apply_dedup`, also matching `OpLogicalNot` before `OpGroupNonUniformElect`
+/// (exact same `diff || elected` predicate emitted by `v2`/`plain` shaders).
+pub(crate) fn apply_dedup_expanded(w: &mut Vec<u32>) -> (usize, usize) {
+    apply_dedup_inner(w, true)
+}
+
+fn apply_dedup_inner(w: &mut Vec<u32>, accept_swapped: bool) -> (usize, usize) {
     use std::collections::{HashMap, HashSet};
     const COPY_OBJECT: u16 = 83;
     if w.len() < 5 || w[3] as usize > w.len() {
@@ -182,7 +221,7 @@ pub(crate) fn apply_dedup(w: &mut Vec<u32>) -> (usize, usize) {
                     && bindings.contains(&id)
                     && zeros.contains(&(w.get(i + n + 1).copied().unwrap_or(0), zero)) =>
             {
-                if let (Some(blk), Some(m)) = (cur_blk, probe_offsets(&w[i..], &uses, zero)) {
+                if let (Some(blk), Some(m)) = (cur_blk, probe_offsets_inner(&w[i..], &uses, zero, accept_swapped)) {
                     // Only safe to drain AtomicOr if its result is unused.
                     let at_idx = i + m.atomic_off;
                     let at_res = w[at_idx + 2];
@@ -412,6 +451,83 @@ mod tests {
         assert_eq!(apply(&mut w), 1);
         assert_eq!(w, expected);
         assert_eq!(apply(&mut w), 0);
+    }
+
+    #[test]
+    fn swapped_not_before_elect_matches_only_when_expanded() {
+        let mut w = vec![0x07230203, 0, 0, 64, 0];
+        push(&mut w, op::DECORATE, &[5, DEC_DESCRIPTOR_SET, 0]);
+        push(&mut w, op::DECORATE, &[5, DEC_BINDING, BINDING_USAGE]);
+        push(&mut w, op::CONSTANT, &[1, 7, 0]);
+        push(&mut w, op::LABEL, &[30]);
+        push(&mut w, op::ACCESS_CHAIN, &[2, 8, 5, 7, 9]);
+        let load = w.len();
+        push(&mut w, op::LOAD, &[1, 40, 8]);
+        push(&mut w, op::BITWISE_AND, &[1, 10, 11, 12]);
+        push(&mut w, op::SHIFT_LEFT_LOGICAL, &[1, 13, 14, 10]);
+        push(&mut w, op::BITWISE_AND, &[1, 41, 40, 13]);
+        push(&mut w, op::I_EQUAL, &[3, 42, 41, 7]);
+        push(&mut w, op::SELECTION_MERGE, &[15, 0]);
+        push(&mut w, op::BRANCH_CONDITIONAL, &[42, 16, 15]);
+        push(&mut w, op::LABEL, &[16]);
+        push(&mut w, op::GROUP_NON_UNIFORM_ALL_EQUAL, &[3, 17, 18, 11]);
+        // Swapped order emitted by v2/plain shaders: LogicalNot before Elect.
+        push(&mut w, op::LOGICAL_NOT, &[3, 20, 17]);
+        push(&mut w, op::GROUP_NON_UNIFORM_ELECT, &[3, 19, 18]);
+        push(&mut w, op::LOGICAL_OR, &[3, 21, 20, 19]);
+        push(&mut w, op::SELECTION_MERGE, &[22, 0]);
+        push(&mut w, op::BRANCH_CONDITIONAL, &[21, 23, 22]);
+        push(&mut w, op::LABEL, &[23]);
+        push(&mut w, op::ATOMIC_OR, &[1, 24, 8, 14, 7, 13]);
+        push(&mut w, op::BRANCH, &[22]);
+        push(&mut w, op::LABEL, &[22]);
+        push(&mut w, op::BRANCH, &[15]);
+
+        assert_eq!(apply(&mut w.clone()), 0, "baseline apply keeps exact build-240 matching");
+        assert_eq!(apply_dedup(&mut w.clone()), (0, 0));
+        let mut expected = w.clone();
+        expected[load..load + 4].copy_from_slice(&[(4 << 16) | 83, 1, 40, 7]);
+        assert_eq!(apply_dedup_expanded(&mut w), (1, 0));
+        assert_eq!(w, expected);
+        assert_eq!(apply_dedup_expanded(&mut w), (0, 0));
+    }
+
+    #[test]
+    fn expand_candidate_excludes_taken_shaders() {
+        assert!(expand_candidate("vs=db98f588d878d1d5 ps=6a95a0ddf9ce7d21"));
+        assert!(expand_candidate("vs=903776ba469c8bac ps=47ec43235084505f"));
+        assert!(!expand_candidate("vs=b9bfd76bc677085e ps=624563dd4b610b6c"));
+        assert!(!expand_candidate("vs=9453de2c1f865e27 ps=5cf00dc39042edaf"));
+    }
+
+    #[test]
+    #[ignore = "offline input modules for check_direct_marks.py"]
+    fn export_direct_marks() {
+        let dir = |name| std::path::PathBuf::from(std::env::var_os(name).expect(name));
+        let out_old = dir("OW_MARKS_OUT").join("old");
+        let out_new = dir("OW_MARKS_OUT").join("new");
+        let _ = std::fs::create_dir_all(&out_old);
+        let _ = std::fs::create_dir_all(&out_new);
+        let to_bytes = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        for entry in std::fs::read_dir(dir("OW_MARKS_IN")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "spv") {
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            let orig: Vec<u32> = bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            let mut old_w = orig.clone();
+            let old_n = apply(&mut old_w);
+            let mut new_w = orig;
+            let (new_d, new_dd) = apply_dedup_expanded(&mut new_w);
+            let name = path.file_name().unwrap();
+            std::fs::write(out_old.join(name), to_bytes(&old_w)).unwrap();
+            std::fs::write(out_new.join(name), to_bytes(&new_w)).unwrap();
+            println!("MARKS {} old={} new_direct={} new_dedup={}", name.to_string_lossy(), old_n, new_d, new_dd);
+        }
     }
 
     #[test]

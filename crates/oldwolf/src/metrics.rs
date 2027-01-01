@@ -240,6 +240,196 @@ fn format_slow_frame(frame_seq: u64, wall: Duration, prev: PresentSnapshot, cur:
     )
 }
 
+const DOUBLE_FRAME_WINDOW: usize = 30;
+const DOUBLE_FRAME_MIN_SAMPLES: usize = 10;
+const MAX_DOUBLE_FRAME_LOGS: u32 = 2000;
+
+#[derive(Clone, Copy, Default)]
+struct FrameBreakdown {
+    render_gpu_ns: u64,
+    present_wait_ns: u64,
+    wsi_acquire_ns: u64,
+    wsi_present_ns: u64,
+    driver_submit_ns: u64,
+    driver_bind_ns: u64,
+    clock_wait_ns: u64,
+    label_wait_ns: u64,
+    render_record_ns: u64,
+    batches: u64,
+}
+
+fn classify_late_part(wall_ns: u64, median_ns: u64, parts: FrameBreakdown) -> &'static str {
+    let extra = wall_ns.saturating_sub(median_ns);
+    let half_extra = (extra / 2).max(5_000_000);
+    // Direct wall-clock stalls that explain at least half of the overshoot.
+    let direct = [
+        ("wsi_present", parts.wsi_present_ns),
+        ("driver_submit", parts.driver_submit_ns),
+        ("driver_bind", parts.driver_bind_ns),
+        ("wsi_acquire", parts.wsi_acquire_ns),
+        ("clock_wait", parts.clock_wait_ns),
+        ("label_wait", parts.label_wait_ns),
+    ];
+    if let Some((name, _)) = direct
+        .into_iter()
+        .filter(|&(_, ns)| ns >= half_extra)
+        .max_by_key(|&(_, ns)| ns)
+    {
+        return name;
+    }
+    if u128::from(parts.render_gpu_ns) * 10 > u128::from(median_ns) * 15 {
+        return "render_gpu";
+    }
+    if parts.present_wait_ns >= extra && parts.present_wait_ns >= 10_000_000 {
+        return "present_wait";
+    }
+    let accounted = parts
+        .present_wait_ns
+        .saturating_add(parts.wsi_acquire_ns)
+        .saturating_add(parts.wsi_present_ns)
+        .saturating_add(parts.driver_submit_ns)
+        .saturating_add(parts.driver_bind_ns)
+        .saturating_add(parts.clock_wait_ns)
+        .saturating_add(parts.label_wait_ns)
+        .saturating_add(parts.render_record_ns);
+    let outside = wall_ns.saturating_sub(accounted);
+    [
+        ("wsi_present", parts.wsi_present_ns),
+        ("driver_submit", parts.driver_submit_ns),
+        ("driver_bind", parts.driver_bind_ns),
+        ("wsi_acquire", parts.wsi_acquire_ns),
+        ("clock_wait", parts.clock_wait_ns),
+        ("label_wait", parts.label_wait_ns),
+        ("present_wait", parts.present_wait_ns),
+        ("render_record", parts.render_record_ns),
+        ("outside_present", outside),
+    ]
+    .into_iter()
+    .max_by_key(|&(_, ns)| ns)
+    .map_or("outside_present", |(name, _)| name)
+}
+
+/// Detects frames longer than 1.6x the median of the last 30 frames and names
+/// the late part. Does no sorting, allocation, or locking on normal frames.
+struct DoubleFrameTracker {
+    recent: [u64; DOUBLE_FRAME_WINDOW],
+    len: usize,
+    cursor: usize,
+    prev_driver_submit_ns: u64,
+    prev_driver_bind_ns: u64,
+    prev_clock_wait_ns: u64,
+    said: u32,
+}
+
+impl DoubleFrameTracker {
+    fn begin() -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+        Self {
+            recent: [0; DOUBLE_FRAME_WINDOW],
+            len: 0,
+            cursor: 0,
+            prev_driver_submit_ns: crate::copy_backing::SUBMIT_PARTS[5].load(Relaxed),
+            prev_driver_bind_ns: crate::copy_backing::SUBMIT_PARTS[3].load(Relaxed),
+            prev_clock_wait_ns: crate::frame::clock_wait_ns(),
+            said: 0,
+        }
+    }
+
+    fn record(
+        &mut self,
+        frame_seq: u64,
+        frame_dt: Duration,
+        prev: &PresentSnapshot,
+        cur: &PresentSnapshot,
+    ) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let driver_submit_total = crate::copy_backing::SUBMIT_PARTS[5].load(Relaxed);
+        let driver_bind_total = crate::copy_backing::SUBMIT_PARTS[3].load(Relaxed);
+        let clock_wait_total = crate::frame::clock_wait_ns();
+        let driver_submit_ns = driver_submit_total.saturating_sub(self.prev_driver_submit_ns);
+        let driver_bind_ns = driver_bind_total.saturating_sub(self.prev_driver_bind_ns);
+        let clock_wait_ns = clock_wait_total.saturating_sub(self.prev_clock_wait_ns);
+        self.prev_driver_submit_ns = driver_submit_total;
+        self.prev_driver_bind_ns = driver_bind_total;
+        self.prev_clock_wait_ns = clock_wait_total;
+
+        let frame_ns = frame_dt.as_nanos().min(u128::from(u64::MAX)) as u64;
+        if let Some(line) = self.check_line(
+            frame_seq,
+            frame_ns,
+            FrameBreakdown {
+                render_gpu_ns: cur.render.gpu.saturating_sub(prev.render.gpu).as_nanos() as u64,
+                present_wait_ns: cur.present.submit_wait.saturating_sub(prev.present.submit_wait).as_nanos() as u64,
+                wsi_acquire_ns: cur.acquire.saturating_sub(prev.acquire).as_nanos() as u64,
+                wsi_present_ns: cur.pacing.saturating_sub(prev.pacing).as_nanos() as u64,
+                driver_submit_ns,
+                driver_bind_ns,
+                clock_wait_ns,
+                label_wait_ns: cur.wait_stall.saturating_sub(prev.wait_stall).as_nanos() as u64,
+                render_record_ns: cur.render.record.saturating_sub(prev.render.record).as_nanos() as u64,
+                batches: cur.render.batches.saturating_sub(prev.render.batches),
+            },
+        ) {
+            eprintln!("{line}");
+        }
+    }
+
+    fn check_line(&mut self, frame_seq: u64, frame_ns: u64, parts: FrameBreakdown) -> Option<String> {
+        let mut out = None;
+        if self.len >= DOUBLE_FRAME_MIN_SAMPLES && self.said < MAX_DOUBLE_FRAME_LOGS {
+            // Necessary condition for frame_ns > 1.6 * median(recent[..len]):
+            // at least half of the window must be < frame_ns / 1.6.
+            let mut below = 0usize;
+            for &t in &self.recent[..self.len] {
+                if u128::from(frame_ns) * 10 > u128::from(t) * 16 {
+                    below += 1;
+                }
+            }
+            if below * 2 >= self.len {
+                out = self.format_if_double(frame_seq, frame_ns, parts);
+            }
+        }
+        self.recent[self.cursor] = frame_ns;
+        self.cursor = (self.cursor + 1) % DOUBLE_FRAME_WINDOW;
+        if self.len < DOUBLE_FRAME_WINDOW {
+            self.len += 1;
+        }
+        out
+    }
+
+    #[cold]
+    fn format_if_double(&mut self, frame_seq: u64, frame_ns: u64, parts: FrameBreakdown) -> Option<String> {
+        let mut sorted = [0u64; DOUBLE_FRAME_WINDOW];
+        let n = self.len;
+        sorted[..n].copy_from_slice(&self.recent[..n]);
+        sorted[..n].sort_unstable();
+        let median_ns = sorted[(n - 1) / 2].midpoint(sorted[n / 2]);
+        if median_ns == 0 || u128::from(frame_ns) * 10 <= u128::from(median_ns) * 16 {
+            return None;
+        }
+        self.said += 1;
+        let late = classify_late_part(frame_ns, median_ns, parts);
+        let ms = |ns: u64| ns as f64 / 1_000_000.0;
+        let ratio = frame_ns as f64 / median_ns as f64;
+        Some(format!(
+            "oldwolf double frame | frame={frame_seq} wall_ms={:.2} median_ms={:.2} ratio={ratio:.2} late={late} | gpu_ms={:.2} present_wait_ms={:.2} wsi_acquire_ms={:.2} wsi_present_ms={:.2} driver_submit_ms={:.2} driver_bind_ms={:.2} clock_wait_ms={:.2} label_wait_ms={:.2} record_ms={:.2} batches={} screen={}",
+            ms(frame_ns),
+            ms(median_ns),
+            ms(parts.render_gpu_ns),
+            ms(parts.present_wait_ns),
+            ms(parts.wsi_acquire_ns),
+            ms(parts.wsi_present_ns),
+            ms(parts.driver_submit_ns),
+            ms(parts.driver_bind_ns),
+            ms(parts.clock_wait_ns),
+            ms(parts.label_wait_ns),
+            ms(parts.render_record_ns),
+            parts.batches,
+            crate::wsi::screen_now(),
+        ))
+    }
+}
+
 pub(crate) struct TitleFrames {
     begin: PresentSnapshot,
     prev: PresentSnapshot,
@@ -249,6 +439,7 @@ pub(crate) struct TitleFrames {
     times: Vec<Duration>,
     world: WorldFrames,
     long: crate::long_frames::LongFrames,
+    double: DoubleFrameTracker,
 }
 
 impl TitleFrames {
@@ -262,6 +453,7 @@ impl TitleFrames {
             times: Vec::with_capacity(120),
             world: WorldFrames::default(),
             long: crate::long_frames::LongFrames::default(),
+            double: DoubleFrameTracker::begin(),
         }
     }
 
@@ -287,6 +479,7 @@ impl TitleFrames {
         {
             eprintln!("{}", format_slow_frame(self.frame_seq, frame_dt, self.prev, snapshot));
         }
+        self.double.record(self.frame_seq, frame_dt, &self.prev, &snapshot);
         let (was, is) = (&self.prev, &snapshot);
         self.long.frame(self.frame_seq, frame_dt, [
             is.render.gpu.saturating_sub(was.render.gpu),
@@ -417,5 +610,72 @@ mod tests {
         assert!(line.contains("render_submit_wait_ms=12000.000"));
         assert!(line.contains("wait_stall_ms=8000.000"));
         assert!(line.contains("outside_queue_ms=6397.000"));
+    }
+
+    #[test]
+    fn double_frame_tracker_ignores_steady_frames_and_names_late_part() {
+        let mut tracker = DoubleFrameTracker::begin();
+        let ms = |n: u64| n * 1_000_000;
+        let steady = FrameBreakdown {
+            render_gpu_ns: ms(46),
+            present_wait_ns: ms(26),
+            wsi_acquire_ns: 100_000,
+            wsi_present_ns: 100_000,
+            driver_submit_ns: 100_000,
+            batches: 24,
+            ..Default::default()
+        };
+        for seq in 1..=35 {
+            assert_eq!(tracker.check_line(seq, ms(47), steady), None);
+        }
+        // Slightly slow (1.5x) does not trigger (> 1.6x required).
+        assert_eq!(tracker.check_line(36, ms(70), steady), None);
+
+        // FIFO/2 driver submit stall on double frame.
+        let fifo_stall = FrameBreakdown {
+            driver_submit_ns: ms(47),
+            ..steady
+        };
+        let line = tracker.check_line(37, ms(94), fifo_stall).expect("must log > 1.6x");
+        assert!(line.contains("late=driver_submit"), "{line}");
+        assert!(line.contains("median_ms=47.00"), "{line}");
+
+        // Short catch-up frame after a double frame never triggers.
+        assert_eq!(tracker.check_line(38, ms(3), steady), None);
+
+        // IMMEDIATE/2 vkQueuePresentKHR stall on double frame.
+        let wsi_stall = FrameBreakdown {
+            wsi_present_ns: ms(44),
+            ..steady
+        };
+        let line = tracker.check_line(39, ms(92), wsi_stall).expect("must log > 1.6x");
+        assert!(line.contains("late=wsi_present"), "{line}");
+
+        // Two title frames merged (GPU work doubled) attributes to render_gpu.
+        let two_gpu = FrameBreakdown {
+            render_gpu_ns: ms(92),
+            present_wait_ns: ms(72),
+            batches: 48,
+            ..steady
+        };
+        let line = tracker.check_line(40, ms(96), two_gpu).expect("must log > 1.6x");
+        assert!(line.contains("late=render_gpu"), "{line}");
+
+        // Fence handed back late with normal GPU work attributes to present_wait.
+        let late_fence = FrameBreakdown {
+            present_wait_ns: ms(72),
+            ..steady
+        };
+        let line = tracker.check_line(41, ms(94), late_fence).expect("must log > 1.6x");
+        assert!(line.contains("late=present_wait"), "{line}");
+
+        // Alternating 94 ms / 3 ms double frames still keep firing (> 1.6x median).
+        let mut alt = DoubleFrameTracker::begin();
+        for seq in 1..=30 {
+            let dt = if seq % 2 == 0 { ms(94) } else { ms(3) };
+            let _ = alt.check_line(seq, dt, wsi_stall);
+        }
+        let line = alt.check_line(31, ms(94), wsi_stall).expect("50/50 alternating double frames still detected");
+        assert!(line.contains("late=wsi_present"), "{line}");
     }
 }

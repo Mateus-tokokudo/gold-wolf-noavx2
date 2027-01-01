@@ -96,6 +96,14 @@ if (-not [string]::IsNullOrWhiteSpace($ListsDir) -and (Test-Path $ListsDir)) {
 # The trainer (F4), used only when the player switches it on.
 Copy-Item "$PSScriptRoot\Templates\trainer" "$Out\engine\trainer" -Recurse -Force
 if (-not (Test-Path "$Out\engine\trainer\shvi\shvi_core.dll")) { throw 'the trainer is missing in the package' }
+# The list of the preparation has to be the one the engine holds (world.z: 4 bytes of length, then zlib).
+$worldList = Join-Path $PSScriptRoot '..\crates\oldwolf\src\direct\graphics\world.z'
+$packed = [IO.File]::ReadAllBytes($worldList)
+$inflate = [IO.Compression.ZLibStream]::new([IO.MemoryStream]::new($packed, 4, $packed.Length - 4), [IO.Compression.CompressionMode]::Decompress)
+$inEngine = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($inflate))
+if ($inEngine -ne (Get-FileHash "$Out\engine\lists\graphics.bin" -Algorithm SHA256).Hash) { throw 'lists\graphics.bin is not the list of this engine' }
+
+if (-not (Test-Path "$Out\engine\trainer\kerosene\ViceHook.dll")) { throw 'Kerosene is missing in the package' }
 
 foreach ($doc in @('LICENSE', 'THIRD_PARTY_NOTICES.txt')) {
     $p = Join-Path $PSScriptRoot $doc

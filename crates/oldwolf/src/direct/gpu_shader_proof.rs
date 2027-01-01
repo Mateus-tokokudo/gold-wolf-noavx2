@@ -2362,4 +2362,657 @@ mod tests {
         }
         Ok(())
     }
+
+    fn find_native_owc(prefix16: &str) -> Option<std::path::PathBuf> {
+        let dir = std::env::var_os("OLDWOLF_SHADER_CACHE_DIR")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("LOCALAPPDATA").map(|la| {
+                    std::path::PathBuf::from(la)
+                        .join(r"RpfViewer\paket-dev238\GoldWolf\data\shaders\native")
+                })
+            })?;
+        let mut best: Option<std::path::PathBuf> = None;
+        for entry in std::fs::read_dir(&dir).ok()?.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with(prefix16) && s.contains(".clean4-") && s.ends_with(".owc") {
+                best = Some(entry.path());
+            }
+        }
+        best
+    }
+
+    fn extract_owc_spv(path: &Path) -> Result<Vec<u32>> {
+        let data = std::fs::read(path)?;
+        let magic = [0x03u8, 0x02, 0x23, 0x07];
+        let at = data
+            .windows(4)
+            .position(|w| w == magic)
+            .ok_or_else(|| anyhow::anyhow!("no SPIR-V magic in {}", path.display()))?;
+        let tail = &data[at..];
+        let aligned = (tail.len() / 4) * 4;
+        bytes_to_words(&tail[..aligned])
+    }
+
+    /// CPU-only test: validates `BOUND_BASE_CLAMP` output on the 5 card-test compute
+    /// `.clean4` modules (plus `d97ed0ff` and `b48d48f8`) with `spirv-val`, and verifies
+    /// `b48d48f8` (hybrid PSB) is skipped identically to `build-245`.
+    #[test]
+    fn bound_base_clamp_real_owc_pass_spirv_val() -> Result<()> {
+        let slots = crate::direct::bindless::CANONICAL_VIEWS;
+        let samplers = crate::direct::bindless::SAMPLER_SLOTS;
+        let const_samplers = crate::direct::bindless::CONSTANT_SAMPLERS;
+        let cases: &[(&str, bool, bool)] = &[
+            ("7dc3d9d5da33c639", false, true),
+            ("e2ba7256e1b8061e", true, true),
+            ("12e2797002edac78", true, true),
+            ("55679a0547649d0b", false, true),
+            ("be6ce5d849d51127", true, true),
+            ("d97ed0ffcb095ec1", true, true),
+            ("b48d48f8304e5bd3", true, false), // hybrid PSB -> skipped by general rule
+        ];
+        for &(h16, ut, expect_clamped) in cases {
+            let Some(path) = find_native_owc(h16) else { continue };
+            let raw = extract_owc_spv(&path)?;
+            let mut old = raw.clone();
+            let mut new = raw;
+            if ut {
+                let _ = crate::buffer_views::bound_uniform_tables(&mut old, slots, samplers);
+            } else {
+                let _ = crate::buffer_views::bound_tables(&mut old, slots, samplers);
+            }
+            let (_, _, clamped) = crate::buffer_views::bound_base_clamp_tables(
+                &mut new, slots, samplers, const_samplers, ut,
+            );
+            if expect_clamped {
+                assert!(clamped > 0, "{h16}: expected base_clamped > 0");
+            } else {
+                assert_eq!(clamped, 0, "{h16}: hybrid PSB must not be base-clamped");
+                assert_eq!(new, old, "{h16}: skipped module must be byte-for-byte identical to build-245");
+            }
+            spirv_val_if_present(&new, &format!("bbc_{}", &h16[..8]));
+        }
+        Ok(())
+    }
+
+    /// RX 580 card test for Job 1 (`BOUND_BASE_CLAMP`):
+    /// Shared RX 580 bindless compute A/B proof harness: compiles `old_w` vs `new_w`
+    /// for each target shader, queries `VK_AMD_shader_info` stats + disassembly counts,
+    /// verifies bit-for-bit identical outputs across all storage images, Set-1 buffers,
+    /// texel UAVs and usage buffers, and reports 11-pair ABBA median GPU ms.
+    fn run_bindless_compute_ab_proof(
+        tag: &str,
+        isa_metric_name: &str,
+        isa_metric: fn(&str) -> usize,
+        targets: &[(&str, bool, u32, u32)],
+        transform: impl Fn(&str, &[u32], bool, u32, u32, u32) -> Result<(Vec<u32>, Vec<u32>)>,
+    ) -> Result<()> {
+        let gpu = crate::gpu::Gpu::open()?;
+        let info_ext = gpu.shader_info.as_ref();
+        let d = &gpu.device;
+        let q = gpu.queue;
+        let mem_props = &gpu.memory;
+        let ts_period_ns = f64::from(gpu.properties.limits.timestamp_period);
+        let stage = vk::ShaderStageFlags::COMPUTE;
+        let host_vis =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+
+        const TEST_SLOTS: u32 = 4096; // > GUARD_SLOTS (512), fast pool alloc
+        let samplers = crate::direct::bindless::SAMPLER_SLOTS;
+        let const_samplers = crate::direct::bindless::CONSTANT_SAMPLERS;
+
+        use vk::DescriptorBindingFlags as F;
+        let late = F::UPDATE_AFTER_BIND | F::PARTIALLY_BOUND | F::UPDATE_UNUSED_WHILE_PENDING;
+        let s0_bindings = [
+            vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(stage),
+            vk::DescriptorSetLayoutBinding::default().binding(1).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(TEST_SLOTS).stage_flags(stage),
+            vk::DescriptorSetLayoutBinding::default().binding(2).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(TEST_SLOTS).stage_flags(stage),
+            vk::DescriptorSetLayoutBinding::default().binding(3).descriptor_type(vk::DescriptorType::SAMPLER).descriptor_count(samplers).stage_flags(stage),
+            vk::DescriptorSetLayoutBinding::default().binding(4).descriptor_type(vk::DescriptorType::UNIFORM_TEXEL_BUFFER).descriptor_count(TEST_SLOTS).stage_flags(stage),
+            vk::DescriptorSetLayoutBinding::default().binding(5).descriptor_type(vk::DescriptorType::STORAGE_TEXEL_BUFFER).descriptor_count(TEST_SLOTS).stage_flags(stage),
+            vk::DescriptorSetLayoutBinding::default().binding(6).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(stage),
+        ];
+        let s0_flags = [F::empty(), late, late, late, late, late, F::empty()];
+        let mut s0_bf = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&s0_flags);
+        let dsl0 = unsafe {
+            d.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default()
+                    .flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
+                    .bindings(&s0_bindings)
+                    .push_next(&mut s0_bf),
+                None,
+            )?
+        };
+        let s1_count = TEST_SLOTS + 65_536;
+        let s1_bindings = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(s1_count)
+            .stage_flags(stage)];
+        let s1_flags = [late];
+        let mut s1_bf = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&s1_flags);
+        let dsl1 = unsafe {
+            d.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default()
+                    .flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
+                    .bindings(&s1_bindings)
+                    .push_next(&mut s1_bf),
+                None,
+            )?
+        };
+        let push_ranges = [vk::PushConstantRange::default().stage_flags(stage).offset(0).size(128)];
+        let dsls = [dsl0, dsl1];
+        let pl = unsafe {
+            d.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&dsls)
+                    .push_constant_ranges(&push_ranges),
+                None,
+            )?
+        };
+
+        let cmd_pool = unsafe {
+            d.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(gpu.family)
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )?
+        };
+        let cmd = unsafe {
+            d.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(cmd_pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )?[0]
+        };
+        let qpool = unsafe {
+            d.create_query_pool(
+                &vk::QueryPoolCreateInfo::default()
+                    .query_type(vk::QueryType::TIMESTAMP)
+                    .query_count(2),
+                None,
+            )?
+        };
+
+        // Shared synthetic resources covering slots 0..256 (valid deterministic non-zero data).
+        const W: u32 = 256;
+        const H: u32 = 256;
+        const BUF_BYTES: u64 = 65_536;
+        const NUM_SLOTS: usize = 256;
+
+        let s0b0 = OwnedBuffer::new(d, mem_props, (TEST_SLOTS as u64) * 32, vk::BufferUsageFlags::STORAGE_BUFFER, host_vis)?;
+        let s0b6 = OwnedBuffer::new(d, mem_props, 65_536, vk::BufferUsageFlags::STORAGE_BUFFER, host_vis)?;
+        let mut rec_words = vec![0u32; (TEST_SLOTS as usize) * 8];
+        for g in 0..NUM_SLOTS {
+            rec_words[g * 8 + 2] = BUF_BYTES as u32; // size
+            rec_words[g * 8 + 3] = 16;               // stride
+            rec_words[g * 8 + 5] = 0;                // plain float format kind
+        }
+        let rec_bytes: Vec<u8> = rec_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        s0b0.write_bytes(d, &rec_bytes)?;
+
+        // Input sampled image (256x256 RGBA32F, non-zero smooth data)
+        let in_img = OwnedImage::new(
+            d, mem_props, vk::Format::R32G32B32A32_SFLOAT, W, H,
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            vk::ImageCreateFlags::empty(), None,
+        )?;
+        {
+            let byte_len = (W as usize) * (H as usize) * 16;
+            let stg = OwnedBuffer::new(d, mem_props, byte_len as u64, vk::BufferUsageFlags::TRANSFER_SRC, host_vis)?;
+            let mut raw = vec![0u8; byte_len];
+            for y in 0..H {
+                for x in 0..W {
+                    let off = ((y * W + x) as usize) * 16;
+                    let vals = [
+                        (0.25 + 0.5 * (x as f32 / W as f32)).to_bits(),
+                        (0.25 + 0.5 * (y as f32 / H as f32)).to_bits(),
+                        (0.3 + 0.4 * (((x ^ y) & 255) as f32 / 255.0)).to_bits(),
+                        0.5f32.to_bits(),
+                    ];
+                    for k in 0..4 {
+                        raw[off + k * 4..off + k * 4 + 4].copy_from_slice(&vals[k].to_le_bytes());
+                    }
+                }
+            }
+            stg.write_bytes(d, &raw)?;
+            unsafe {
+                d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
+                d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+            }
+            cmd_image_barrier(d, cmd, in_img.img, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::TRANSFER);
+            let reg = [vk::BufferImageCopy::default().image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 }).image_extent(vk::Extent3D { width: W, height: H, depth: 1 })];
+            unsafe { d.cmd_copy_buffer_to_image(cmd, stg.buf, in_img.img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &reg); }
+            cmd_image_barrier(d, cmd, in_img.img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::SHADER_READ, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COMPUTE_SHADER);
+            unsafe { d.end_command_buffer(cmd)?; }
+            submit_and_wait(d, q, cmd)?;
+            unsafe { stg.destroy(d) };
+        }
+
+        // 16 distinct UAV storage images (slots mapped modulo 16) + texel buffers + Set-1 buffers
+        let mut uav_imgs = Vec::new();
+        for _ in 0..16 {
+            uav_imgs.push(OwnedImage::new(
+                d, mem_props, vk::Format::R32G32B32A32_SFLOAT, W, H,
+                vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC,
+                vk::ImageCreateFlags::empty(), None,
+            )?);
+        }
+        // `OW_INPUTS_LOCAL=1`: what the programs read lies in the card's own memory.
+        let inputs = if std::env::var_os("OW_INPUTS_LOCAL").is_some() { host_vis | vk::MemoryPropertyFlags::DEVICE_LOCAL } else { host_vis | vk::MemoryPropertyFlags::HOST_CACHED };
+        let texel_ro = OwnedBuffer::new(d, mem_props, BUF_BYTES, vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER | vk::BufferUsageFlags::STORAGE_BUFFER, inputs)?;
+        let texel_rw = OwnedBuffer::new(d, mem_props, BUF_BYTES, vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER | vk::BufferUsageFlags::STORAGE_BUFFER, host_vis)?;
+        let s1_ro = OwnedBuffer::new(d, mem_props, BUF_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER, inputs)?;
+        let s1_rw = OwnedBuffer::new(d, mem_props, BUF_BYTES, vk::BufferUsageFlags::STORAGE_BUFFER, host_vis)?;
+        let mut init_u32 = vec![0u32; (BUF_BYTES / 4) as usize];
+        for (i, w) in init_u32.iter_mut().enumerate() {
+            // Small finite float / modest uint values so loops & viewport bounds stay safe & active.
+            *w = match i % 4 {
+                0 => 256.0f32.to_bits(),
+                1 => 256.0f32.to_bits(),
+                2 => (1.0f32 / 256.0).to_bits(),
+                _ => (1.0f32 / 256.0).to_bits(),
+            };
+        }
+        let init_bytes: Vec<u8> = init_u32.iter().flat_map(|w| w.to_le_bytes()).collect();
+        texel_ro.write_bytes(d, &init_bytes)?;
+        s1_ro.write_bytes(d, &init_bytes)?;
+        let zero_buf = vec![0u8; BUF_BYTES as usize];
+
+        let bv_ro = unsafe {
+            d.create_buffer_view(&vk::BufferViewCreateInfo::default().buffer(texel_ro.buf).format(vk::Format::R32_UINT).offset(0).range(BUF_BYTES), None)?
+        };
+        let bv_rw = unsafe {
+            d.create_buffer_view(&vk::BufferViewCreateInfo::default().buffer(texel_rw.buf).format(vk::Format::R32_UINT).offset(0).range(BUF_BYTES), None)?
+        };
+        let samp = unsafe {
+            d.create_sampler(&vk::SamplerCreateInfo::default().mag_filter(vk::Filter::LINEAR).min_filter(vk::Filter::LINEAR).address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE).address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE).address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE), None)?
+        };
+
+        let pool_sizes = [
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: s1_count + 4 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: TEST_SLOTS },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: TEST_SLOTS },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLER, descriptor_count: samplers },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_TEXEL_BUFFER, descriptor_count: TEST_SLOTS },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_TEXEL_BUFFER, descriptor_count: TEST_SLOTS },
+        ];
+        let dpool = unsafe {
+            d.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
+                    .max_sets(4)
+                    .pool_sizes(&pool_sizes),
+                None,
+            )?
+        };
+        let sets = unsafe {
+            d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(dpool).set_layouts(&dsls))?
+        };
+        let (ds0, ds1) = (sets[0], sets[1]);
+
+        let b0_info = [vk::DescriptorBufferInfo::default().buffer(s0b0.buf).offset(0).range(s0b0.size)];
+        let b6_info = [vk::DescriptorBufferInfo::default().buffer(s0b6.buf).offset(0).range(s0b6.size)];
+        let s0_img_infos = vec![vk::DescriptorImageInfo::default().image_view(in_img.view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL); NUM_SLOTS];
+        let s0_uav_infos: Vec<_> = (0..NUM_SLOTS)
+            .map(|i| vk::DescriptorImageInfo::default().image_view(uav_imgs[i % uav_imgs.len()].view).image_layout(vk::ImageLayout::GENERAL))
+            .collect();
+        let s0_samp_infos = vec![vk::DescriptorImageInfo::default().sampler(samp); 32];
+        let s0_bv_ro = vec![bv_ro; NUM_SLOTS];
+        let s0_bv_rw = vec![bv_rw; NUM_SLOTS];
+        // Bind even Set-1 slots to s1_ro and odd Set-1 slots to s1_rw so both reads and writes are checked.
+        let s1_infos: Vec<_> = (0..NUM_SLOTS)
+            .map(|i| {
+                let buf = if i % 2 == 0 { &s1_ro } else { &s1_rw };
+                vk::DescriptorBufferInfo::default().buffer(buf.buf).offset(0).range(buf.size)
+            })
+            .collect();
+        let writes = [
+            vk::WriteDescriptorSet::default().dst_set(ds0).dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&b0_info),
+            vk::WriteDescriptorSet::default().dst_set(ds0).dst_binding(6).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&b6_info),
+            vk::WriteDescriptorSet::default().dst_set(ds0).dst_binding(1).dst_array_element(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&s0_img_infos),
+            vk::WriteDescriptorSet::default().dst_set(ds0).dst_binding(2).dst_array_element(0).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&s0_uav_infos),
+            vk::WriteDescriptorSet::default().dst_set(ds0).dst_binding(3).dst_array_element(16128).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&s0_samp_infos),
+            vk::WriteDescriptorSet::default().dst_set(ds0).dst_binding(4).dst_array_element(0).descriptor_type(vk::DescriptorType::UNIFORM_TEXEL_BUFFER).texel_buffer_view(&s0_bv_ro),
+            vk::WriteDescriptorSet::default().dst_set(ds0).dst_binding(5).dst_array_element(0).descriptor_type(vk::DescriptorType::STORAGE_TEXEL_BUFFER).texel_buffer_view(&s0_bv_rw),
+            vk::WriteDescriptorSet::default().dst_set(ds1).dst_binding(0).dst_array_element(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&s1_infos),
+        ];
+        unsafe { d.update_descriptor_sets(&writes, &[]) };
+
+        let readback = OwnedBuffer::new(d, mem_props, (W as u64) * (H as u64) * 16, vk::BufferUsageFlags::TRANSFER_DST, host_vis)?;
+        // The last words are how many threads a packed program may run.
+        let pc_bytes = std::cell::Cell::new([0u8; 128]);
+
+        let clear_outputs = || -> Result<()> {
+            texel_rw.write_bytes(d, &zero_buf)?;
+            s1_rw.write_bytes(d, &zero_buf)?;
+            s0b6.write_bytes(d, &zero_buf)?;
+            unsafe {
+                d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
+                d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+            }
+            let zero = vk::ClearColorValue { uint32: [0, 0, 0, 0] };
+            let range = [vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 }];
+            for im in &uav_imgs {
+                cmd_image_barrier(d, cmd, im.img, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::TRANSFER);
+                unsafe { d.cmd_clear_color_image(cmd, im.img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &zero, &range); }
+                cmd_image_barrier(d, cmd, im.img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::SHADER_READ, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COMPUTE_SHADER);
+            }
+            unsafe { d.end_command_buffer(cmd)?; }
+            submit_and_wait(d, q, cmd)
+        };
+
+        let capture_outputs = |pipe: vk::Pipeline, gx: u32, gy: u32| -> Result<(Vec<u8>, usize)> {
+            clear_outputs()?;
+            unsafe {
+                d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
+                d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe);
+                d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, pl, 0, &[ds0, ds1], &[]);
+                d.cmd_push_constants(cmd, pl, stage, 0, &pc_bytes.get());
+                d.cmd_dispatch(cmd, gx, gy, 1);
+                d.end_command_buffer(cmd)?;
+            }
+            submit_and_wait(d, q, cmd)?;
+            let mut all = Vec::new();
+            for buf in [&texel_rw, &s1_rw, &s0b6] {
+                all.extend_from_slice(&buf.read_bytes(d, buf.size as usize)?);
+            }
+            let img_bytes = (W as usize) * (H as usize) * 16;
+            for im in &uav_imgs {
+                unsafe {
+                    d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
+                    d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+                }
+                cmd_image_barrier(d, cmd, im.img, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::AccessFlags::SHADER_WRITE, vk::AccessFlags::TRANSFER_READ, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::TRANSFER);
+                let reg = [vk::BufferImageCopy::default().image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 }).image_extent(vk::Extent3D { width: W, height: H, depth: 1 })];
+                unsafe {
+                    d.cmd_copy_image_to_buffer(cmd, im.img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, readback.buf, &reg);
+                    d.end_command_buffer(cmd)?;
+                }
+                submit_and_wait(d, q, cmd)?;
+                all.extend_from_slice(&readback.read_bytes(d, img_bytes)?);
+            }
+            let nz = all.iter().filter(|&&b| b != 0).count();
+            Ok((all, nz))
+        };
+
+        // The card at the clock it has in a game, and long enough to be above the noise.
+        let heat = OwnedBuffer::new(d, mem_props, 64 << 20, vk::BufferUsageFlags::TRANSFER_DST, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+        const REPEATS: u32 = 8;
+        let time_once_ms = |pipe: vk::Pipeline, gx: u32, gy: u32| -> Result<f64> {
+            let wait = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
+            let all = || unsafe {
+                d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &wait, &[], &[]);
+            };
+            unsafe {
+                d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())?;
+                d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+                d.cmd_reset_query_pool(cmd, qpool, 0, 2);
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe);
+                d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, pl, 0, &[ds0, ds1], &[]);
+                d.cmd_push_constants(cmd, pl, stage, 0, &pc_bytes.get());
+                for _ in 0..150 {
+                    d.cmd_fill_buffer(cmd, heat.buf, 0, vk::WHOLE_SIZE, 1);
+                    all();
+                }
+                d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qpool, 0);
+                for _ in 0..REPEATS {
+                    d.cmd_dispatch(cmd, gx, gy, 1);
+                    all();
+                }
+                d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qpool, 1);
+                d.end_command_buffer(cmd)?;
+            }
+            submit_and_wait(d, q, cmd)?;
+            let mut ts = [0u64; 2];
+            unsafe {
+                d.get_query_pool_results(qpool, 0, &mut ts, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT)?;
+            }
+            Ok((ts[1].wrapping_sub(ts[0]) as f64) * ts_period_ns / 1_000_000.0 / f64::from(REPEATS))
+        };
+
+        eprintln!("{tag} | shader | old_vgpr/sgpr/w/scr/{isa_metric_name} | new_vgpr/sgpr/w/scr/{isa_metric_name} | diffs | nz_bytes | old_ms | new_ms | delta");
+        let mut wrong = Vec::new();
+        for &(h16, ut, gx, gy) in targets {
+            let Some(path) = find_native_owc(h16) else {
+                eprintln!("{tag} | {h16} | SKIP (no .clean4 .owc found)");
+                continue;
+            };
+            let raw = extract_owc_spv(&path)?;
+            let mut push = [0u8; 128];
+            if crate::programs::get(h16).has("pack") {
+                push[120..124].copy_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
+            }
+            pc_bytes.set(push);
+            let (old_w, new_w) = match transform(h16, &raw, ut, TEST_SLOTS, samplers, const_samplers) {
+                Ok(both) => both,
+                Err(why) => {
+                    eprintln!("{tag} | {h16} | NOT MADE {why}");
+                    wrong.push(h16);
+                    continue;
+                }
+            };
+
+            let mk_pipe = |w: &[u32]| -> Result<(vk::ShaderModule, vk::Pipeline)> {
+                let m = unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(w), None)? };
+                let ci = vk::ComputePipelineCreateInfo::default().layout(pl).stage(
+                    vk::PipelineShaderStageCreateInfo::default().stage(stage).module(m).name(c"main"),
+                );
+                let p = unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None) }
+                    .map_err(|(_, e)| anyhow::anyhow!("compile {h16}: {e:?}"))?[0];
+                Ok((m, p))
+            };
+            let (m_old, p_old) = mk_pipe(&old_w)?;
+            let (m_new, p_new) = mk_pipe(&new_w)?;
+
+            let query_isa = |pipe: vk::Pipeline| -> String {
+                let Some(ext) = info_ext else { return "no-amd-info".into() };
+                let Ok(stats) = (unsafe { ext.get_shader_info_statistics(pipe, stage) }) else {
+                    return "stats-err".into();
+                };
+                let vg = stats.resource_usage.num_used_vgprs;
+                let sg = stats.resource_usage.num_used_sgprs;
+                let wv = polaris_waves_per_simd(vg, sg, stats.resource_usage.lds_usage_size_in_bytes as u32);
+                let scr = stats.resource_usage.scratch_mem_usage_in_bytes;
+                let metric = unsafe { ext.get_shader_info_disassembly(pipe, stage) }
+                    .ok()
+                    .map(|bytes| {
+                        if let Some(out) = std::env::var_os("OW_ISA_OUT") {
+                            let form = if pipe == p_old { "old" } else { "new" };
+                            let _ = std::fs::write(Path::new(&out).join(format!("{h16}.{form}.isa")), &bytes);
+                        }
+                        isa_metric(&String::from_utf8_lossy(&bytes))
+                    })
+                    .unwrap_or(0);
+                format!("{vg}/{sg}/{wv}/{scr}/{metric}")
+            };
+            let isa_old = query_isa(p_old);
+            let isa_new = query_isa(p_new);
+
+            let (out_old, nz_old) = capture_outputs(p_old, gx, gy)?;
+            let (out_new, nz_new) = capture_outputs(p_new, gx, gy)?;
+            let diffs = out_old.iter().zip(&out_new).filter(|(a, b)| a != b).count();
+            // The old form against itself: what differs there is the program's own race.
+            let mut own = 0;
+            for _ in 0..4 {
+                let (again, _) = capture_outputs(p_old, gx, gy)?;
+                own = own.max(out_old.iter().zip(&again).filter(|(a, b)| a != b).count());
+            }
+            if diffs != 0 {
+                eprintln!("{tag} | {h16} | MISMATCH {diffs} byte diffs, old against itself {own}, nz {nz_old}/{nz_new}");
+                if own == 0 {
+                    wrong.push(h16);
+                }
+            }
+
+            // Warmup + 11 interleaved ABBA timing pairs
+            for _ in 0..3 {
+                let _ = time_once_ms(p_old, gx, gy)?;
+                let _ = time_once_ms(p_new, gx, gy)?;
+            }
+            let (mut old_t, mut new_t) = (Vec::new(), Vec::new());
+            for _ in 0..11 {
+                old_t.push(time_once_ms(p_old, gx, gy)?);
+                new_t.push(time_once_ms(p_new, gx, gy)?);
+                new_t.push(time_once_ms(p_new, gx, gy)?);
+                old_t.push(time_once_ms(p_old, gx, gy)?);
+            }
+            let med_old = median_f64(old_t);
+            let med_new = median_f64(new_t);
+            let pct = if med_old > 0.0 { 100.0 * (med_new - med_old) / med_old } else { 0.0 };
+            eprintln!(
+                "{tag} | {h16} | {isa_old:22} | {isa_new:22} | {diffs:5} | {nz_old:8} | {med_old:.4} | {med_new:.4} | {pct:+.2}%"
+            );
+
+            unsafe {
+                d.destroy_pipeline(p_new, None);
+                d.destroy_pipeline(p_old, None);
+                d.destroy_shader_module(m_new, None);
+                d.destroy_shader_module(m_old, None);
+            }
+        }
+
+        unsafe {
+            heat.destroy(d);
+            d.destroy_descriptor_pool(dpool, None);
+            d.destroy_sampler(samp, None);
+            d.destroy_buffer_view(bv_rw, None);
+            d.destroy_buffer_view(bv_ro, None);
+            readback.destroy(d);
+            s1_rw.destroy(d);
+            s1_ro.destroy(d);
+            texel_rw.destroy(d);
+            texel_ro.destroy(d);
+            for im in uav_imgs { im.destroy(d); }
+            in_img.destroy(d);
+            s0b6.destroy(d);
+            s0b0.destroy(d);
+            d.destroy_query_pool(qpool, None);
+            d.destroy_command_pool(cmd_pool, None);
+            d.destroy_pipeline_layout(pl, None);
+            d.destroy_descriptor_set_layout(dsl1, None);
+            d.destroy_descriptor_set_layout(dsl0, None);
+        }
+        ensure!(wrong.is_empty(), "other output: {wrong:?}");
+        Ok(())
+    }
+
+    /// Compares old (`build-245` `bound`/`bound_uniform`) vs new (`BOUND_BASE_CLAMP`)
+    /// on 7dc3d9d5, e2ba7256, 12e27970, 55679a05 and be6ce5d8:
+    /// - Exact RX 580 Polaris `VK_AMD_shader_info` (`vgpr/sgpr/waves/scratch/s_min_u32`)
+    /// - Bit-for-bit identical outputs across storage images + Set-1 buffers + texel UAVs
+    /// - Interleaved ABBA Vulkan GPU timestamp median ms for both forms.
+    #[test]
+    #[ignore = "requires RX 580 GPU (VK_AMD_shader_info); run with the game closed"]
+    fn gpu_proof_bound_base_clamp_ms() -> Result<()> {
+        let targets: &[(&str, bool, u32, u32)] = &[
+            ("7dc3d9d5da33c639", false, 32, 64), // 8x4x1 -> 256x256
+            ("e2ba7256e1b8061e", true, 32, 32),  // 8x8x1 -> 256x256
+            ("12e2797002edac78", true, 32, 64),  // 8x4x1 -> 256x256
+            ("55679a0547649d0b", false, 16, 1),  // 64x1x1 -> 1024 threads
+            ("be6ce5d849d51127", true, 32, 16),  // 8x16x1 -> 256x256
+        ];
+        run_bindless_compute_ab_proof(
+            "gpu_proof_bound_base_clamp_ms",
+            "smin",
+            |txt| txt.lines().filter(|l| l.trim_start().starts_with("s_min_u32")).count(),
+            targets,
+            |_, raw, ut, slots, samplers, const_samplers| {
+                let mut old_w = raw.to_vec();
+                let mut new_w = raw.to_vec();
+                if ut {
+                    let _ = crate::buffer_views::bound_uniform_tables(&mut old_w, slots, samplers);
+                } else {
+                    let _ = crate::buffer_views::bound_tables(&mut old_w, slots, samplers);
+                }
+                let (_, _, clamped) = crate::buffer_views::bound_base_clamp_tables(
+                    &mut new_w, slots, samplers, const_samplers, ut,
+                );
+                ensure!(clamped > 0, "expected base_clamped > 0");
+                Ok((old_w, new_w))
+            },
+        )
+    }
+
+    /// Compares old (`BOUND_BASE_CLAMP` only) vs new (`BOUND_BASE_CLAMP + QUAD_SHUFFLE_OPT`)
+    /// on the 4 offline-feedable `.clean4` Set-0/Set-1 quad/XOR shuffle compute programs
+    /// (`e2ba7256`, `8c13d044`, `9806f617`, `2f03a2df`; `6d7fe774` and `03447d65` use
+    /// `PhysicalStorageBuffer` BDA into title memory and are also on the old translation list):
+    /// - Exact RX 580 Polaris `VK_AMD_shader_info` (`vgpr/sgpr/waves/scratch/ds_bpermute`)
+    /// - Bit-for-bit identical outputs across storage images + Set-1 buffers + texel UAVs
+    /// - Interleaved ABBA Vulkan GPU timestamp median ms for both forms.
+    #[test]
+    #[ignore = "requires RX 580 GPU (VK_AMD_shader_info); run with the game closed"]
+    fn gpu_proof_quad_shuffle_opt_ms() -> Result<()> {
+        let targets: &[(&str, bool, u32, u32)] = &[
+            ("e2ba7256e1b8061e", true, 32, 32),  // 8x8x1 -> 256x256 (42 quad + 40 xor)
+            ("8c13d0440f18e5c9", true, 32, 32),  // 8x8x1 -> 256x256 (6 quad + 6 xor)
+            ("9806f617855b4a97", true, 32, 32),  // 8x8x1 -> 256x256 (21 quad)
+            ("2f03a2df10503cef", true, 32, 32),  // 8x8x1 -> 256x256 (6 quad + 9 xor)
+        ];
+        run_bindless_compute_ab_proof(
+            "gpu_proof_quad_shuffle_opt_ms",
+            "bperm",
+            |txt| txt.lines().filter(|l| l.contains("ds_bpermute")).count(),
+            targets,
+            |_, raw, ut, slots, samplers, const_samplers| {
+                let mut old_w = raw.to_vec();
+                let _ = crate::buffer_views::bound_base_clamp_tables(
+                    &mut old_w, slots, samplers, const_samplers, ut,
+                );
+                let mut new_w = raw.to_vec();
+                let (nq, nx) = crate::direct::quad_shuffle_opt::rewrite_counts(&mut new_w);
+                ensure!(nq + nx > 0, "expected quad_shuffle_opt rewrites > 0");
+                let _ = crate::buffer_views::bound_base_clamp_tables(
+                    &mut new_w, slots, samplers, const_samplers, ut,
+                );
+                Ok((old_w, new_w))
+            },
+        )
+    }
+
+    /// Another translation of a program against the package's own, on the card:
+    /// `OW_FORMS=<16 hex>:<options>:<groups x>:<groups y>;...`, programs of the title
+    /// in `OLDWOLF_CONTAINERS`, both with the steps the game runs them with.
+    #[test]
+    #[ignore = "needs the card and programs of the title"]
+    fn gpu_another_form_of_a_program() -> Result<()> {
+        let folder = std::path::PathBuf::from(std::env::var_os("OLDWOLF_CONTAINERS").expect("OLDWOLF_CONTAINERS"));
+        let asked = std::env::var("OW_FORMS").expect("OW_FORMS");
+        let forms: Vec<Vec<&str>> = asked.split(';').map(|f| f.split(':').collect()).collect();
+        let targets: Vec<(&str, bool, u32, u32)> =
+            forms.iter().map(|f| (f[0], true, f[2].parse().unwrap(), f[3].parse().unwrap())).collect();
+        run_bindless_compute_ab_proof("form", "lines", |text| text.lines().count(), &targets,
+            |hash, raw, ut, slots, samplers, const_samplers| {
+                let options = forms.iter().find(|f| f[0] == hash).unwrap()[1];
+                let container = std::fs::read_dir(&folder)?.flatten().map(|e| e.path())
+                    .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(hash)))
+                    .ok_or_else(|| anyhow::anyhow!("no program {hash}"))?;
+                let container = std::fs::read(container)?;
+                let made = tempfile::tempdir()?;
+                let program = crate::programs::with_options(Some(options.to_owned()), || crate::programs::with_clean(
+                    || crate::direct::bindless::Prepared::load_unthrottled(made.path(), &container)))
+                    .map_err(|why| anyhow::anyhow!("{hash}: {why}"))?;
+                let other = extract_owc_spv(program.cached_path().unwrap())?;
+                spirv_val_if_present(&other, hash);
+                let packed = crate::programs::get(hash).has("pack");
+                let live = |words: &[u32]| -> Result<Vec<u32>> {
+                    let mut words = words.to_vec();
+                    if packed {
+                        words = crate::direct::pack64::rewrite(&words).map_err(|why| anyhow::anyhow!("{hash}: {why}"))?;
+                    }
+                    crate::direct::packed_fields::forward(&mut words);
+                    crate::direct::quad_shuffle_opt::rewrite(&mut words);
+                    let _ = crate::buffer_views::bound_base_clamp_tables(&mut words, slots, samplers, const_samplers, ut);
+                    Ok(words)
+                };
+                Ok((live(raw)?, live(&other)?))
+            })
+    }
 }

@@ -12,6 +12,11 @@
 //! the oldest. `unpacked.idx` has a line for each load. Every load has a sum that
 //! is compared at each read; one that is not right (the PC went off in the middle
 //! of a write, or the ring went over it meanwhile) is unpacked as ever.
+//!
+//! A second ring of the same kind (`OLDWOLF_SSD_COPY_GB`, `hdd-copy.bin`) is for a
+//! game that lies on a hard drive beside a solid state one. It keeps the bytes as
+//! they are in the archives, still packed: far fewer to write, and no more than the
+//! hard drive can give. Only who asks for it in the launcher has it.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -38,6 +43,8 @@ const LARGEST: usize = 32 << 20;
 const WAITING: usize = 128 << 20;
 /// Left free on the drive in any case.
 const LEFT_FREE: u64 = 10 << 30;
+/// The same for the copy of a hard drive's files.
+const COPY_LEFT_FREE: u64 = 20 << 30;
 const WORDS: usize = 7;
 
 /// Which bytes: the archive ([`stamp`]), where in it, how long, how long unpacked
@@ -144,6 +151,8 @@ struct Cache {
     number: u64,
     data: PathBuf,
     room: u64,
+    /// Nothing more is written when the drive has less than this free.
+    left: u64,
     state: Mutex<State>,
     wake: Condvar,
     /// Looked for, served, their KiB, written, not written for want of room in the
@@ -180,10 +189,10 @@ fn head_words(room: u64) -> [u64; WORDS] {
 }
 
 impl Cache {
-    fn open(dir: &Path, room: u64) -> std::io::Result<(Arc<Cache>, File, File)> {
+    fn open(dir: &Path, name: &str, room: u64, left: u64) -> std::io::Result<(Arc<Cache>, File, File)> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         std::fs::create_dir_all(dir)?;
-        let (data, index) = (dir.join("unpacked.bin"), dir.join("unpacked.idx"));
+        let (data, index) = (dir.join(format!("{name}.bin")), dir.join(format!("{name}.idx")));
         let mut state = State::default();
         let known = data.exists().then(|| read_index(&index, room)).flatten();
         let writer = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&data)?;
@@ -204,7 +213,7 @@ impl Cache {
         }
         // Lines of what the ring has gone over: written anew without them.
         if lines > 2 * state.places.len() + 1024 {
-            let new = dir.join("unpacked.new");
+            let new = dir.join(format!("{name}.new"));
             let mut to = std::io::BufWriter::new(File::create(&new)?);
             to.write_all(&to_bytes(&head_words(room)))?;
             for (at, key) in &state.order {
@@ -225,6 +234,7 @@ impl Cache {
             number: NEXT.fetch_add(1, Relaxed),
             data,
             room,
+            left,
             state: Mutex::new(state),
             wake: Condvar::new(),
             counts: Default::default(),
@@ -343,7 +353,14 @@ impl Cache {
             drop(state);
             let place = Place { at, sum: sum(&bytes) };
             let mut done = 0;
-            let mut failed = false;
+            // Others fill the drive too, while the ring still grows to its size.
+            let mut failed = at < self.room
+                && self.left != 0
+                && at >> 26 != (at + size) >> 26
+                && self.data.parent().and_then(free_on).is_some_and(|free| free < self.left / 2);
+            if failed {
+                eprintln!("oldwolf loads on disk | the drive is nearly full, no more is kept: {}", self.data.display());
+            }
             while done < bytes.len() && !failed {
                 match data.seek_write(&bytes[done..], at % self.room + done as u64) {
                     Ok(n) if n != 0 => done += n,
@@ -393,28 +410,36 @@ fn free_on(dir: &Path) -> Option<u64> {
 
 fn cache() -> Option<&'static Arc<Cache>> {
     static CACHE: OnceLock<Option<Arc<Cache>>> = OnceLock::new();
-    CACHE
-        .get_or_init(|| {
-            let gb = std::env::var("OLDWOLF_UNPACKED_GB").ok()?.trim().parse::<u64>().ok().filter(|gb| *gb != 0)?;
+    CACHE.get_or_init(|| start("unpacked", "OLDWOLF_UNPACKED_GB", "OLDWOLF_UNPACKED_DIR", LEFT_FREE)).as_ref()
+}
+
+/// The copy of what was read from a hard drive.
+fn copy() -> Option<&'static Arc<Cache>> {
+    static COPY: OnceLock<Option<Arc<Cache>>> = OnceLock::new();
+    COPY.get_or_init(|| start("hdd-copy", "OLDWOLF_SSD_COPY_GB", "OLDWOLF_SSD_COPY_DIR", COPY_LEFT_FREE)).as_ref()
+}
+
+fn start(name: &str, room: &str, place: &str, left: u64) -> Option<Arc<Cache>> {
+            let gb = std::env::var(room).ok()?.trim().parse::<u64>().ok().filter(|gb| *gb != 0)?;
             let room = gb.min(1024) << 30;
-            let dir = std::env::var_os("OLDWOLF_UNPACKED_DIR").map(PathBuf::from).or_else(|| {
+            let dir = std::env::var_os(place).map(PathBuf::from).or_else(|| {
                 std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("oldwolf-unpacked"))
             })?;
             let opened = (|| {
                 std::fs::create_dir_all(&dir)?;
-                let has = std::fs::metadata(dir.join("unpacked.bin")).map_or(0, |about| about.len());
+                let has = std::fs::metadata(dir.join(format!("{name}.bin"))).map_or(0, |about| about.len());
                 let free = free_on(&dir).unwrap_or(0);
-                if free + has < room + LEFT_FREE {
+                if free + has < room + left {
                     return Err(std::io::Error::other(format!("only {} GB free on that drive", free >> 30)));
                 }
-                Cache::open(&dir, room)
+                Cache::open(&dir, name, room, left)
             })();
             match opened {
                 Ok((cache, data, mut index)) => {
                     let state = cache.lock();
                     let held: u64 = state.places.keys().map(|key| u64::from(key.size)).sum();
                     eprintln!(
-                        "oldwolf loads on disk | dir={} room_gb={gb} holds={} mib={}",
+                        "oldwolf loads on disk | {name}: dir={} room_gb={gb} holds={} mib={}",
                         dir.display(), state.places.len(), held >> 20
                     );
                     drop(state);
@@ -430,12 +455,10 @@ fn cache() -> Option<&'static Arc<Cache>> {
                     writer.is_ok().then_some(cache)
                 }
                 Err(error) => {
-                    eprintln!("oldwolf loads on disk | off: dir={} {error}", dir.display());
+                    eprintln!("oldwolf loads on disk | {name} off: dir={} {error}", dir.display());
                     None
                 }
             }
-        })
-        .as_ref()
 }
 
 pub(super) fn look(key: &Key) -> Look {
@@ -447,6 +470,47 @@ pub(super) fn look(key: &Key) -> Look {
 
 pub(super) fn read(key: &Key, place: Place, out: &mut [u8]) -> bool {
     cache().is_some_and(|cache| cache.read(key, place, out))
+}
+
+/// Bytes of an archive as they are in it.
+fn as_they_are(file: u64, offset: u64, len: u32) -> Key {
+    Key { file, offset, packed: len, between: 0, size: len, how: u32::MAX }
+}
+
+/// Whether the copy has these bytes, so that nobody need wait for the hard drive.
+pub(super) fn copied(file: u64, offset: u64, len: u32) -> bool {
+    ON.load(Relaxed) && copy().is_some_and(|copy| copy.lock().places.contains_key(&as_they_are(file, offset, len)))
+}
+
+/// Fills `out`, memory of our own, with the bytes at `offset` of an archive: from the
+/// copy, or by `read`, and then the copy gets them.
+pub(super) fn by_the_copy<E>(file: u64, offset: u64, out: &mut [u8], read: impl FnOnce(&mut [u8]) -> Result<(), E>) -> Result<(), E> {
+    let Some(copy) = copy().filter(|_| ON.load(Relaxed)) else { return read(out) };
+    through(copy, &as_they_are(file, offset, out.len() as u32), out, read)
+}
+
+fn through<E>(copy: &Cache, key: &Key, out: &mut [u8], read: impl FnOnce(&mut [u8]) -> Result<(), E>) -> Result<(), E> {
+    match copy.look(key) {
+        Look::Here(place) => if copy.read(key, place, out) { Ok(()) } else { read(out) },
+        Look::Keep => {
+            let done = read(out);
+            copy.keep(*key, done.is_ok().then(|| out.to_vec()));
+            done
+        }
+        Look::No => read(out),
+    }
+}
+
+/// Whether there is a copy at all.
+pub(super) fn copies() -> bool {
+    ON.load(Relaxed) && copy().is_some()
+}
+
+/// What the copy has there led to nothing good: it is read from the archive again.
+pub(super) fn forget(file: u64, offset: u64, len: u32) {
+    if let Some(copy) = copy() {
+        copy.lock().places.remove(&as_they_are(file, offset, len));
+    }
 }
 
 /// What [`Look::Keep`] waits for: goes to the disk with `bytes`, and is let go without.
@@ -475,19 +539,26 @@ impl Drop for Wanted {
 
 /// For the log, since the last call, for each of `frames`.
 pub fn line(frames: f64) -> Option<String> {
-    let cache = cache()?;
+    let lines: Vec<String> = [("unpacked", cache()), ("hdd-copy", copy())]
+        .into_iter()
+        .filter_map(|(name, cache)| Some(format!("{name}: {}", line_of(cache?, frames))))
+        .collect();
+    (!lines.is_empty()).then(|| lines.join(" || "))
+}
+
+fn line_of(cache: &Cache, frames: f64) -> String {
     let state = cache.lock();
     let (holds, waiting) = (state.places.len(), state.waiting_bytes >> 20);
     let (round, over) = (state.head as f64 / cache.room as f64, state.over);
     drop(state);
     let [looked, here, kib, put, left, bad, nanos] =
         cache.counts.each_ref().map(|count| count.swap(0, Relaxed) as f64 / frames.max(1.0));
-    Some(format!(
+    format!(
         "on={} loads={looked:.1} served={here:.1} their_kib={kib:.0} read_ms={:.2} written={put:.1} no_room={left:.2} \
          not_right={bad:.3} | holds={holds} waiting_mib={waiting} rounds={round:.3} over={over}",
         u8::from(ON.load(Relaxed)),
         nanos / 1e6,
-    ))
+    )
 }
 
 #[cfg(test)]
@@ -504,7 +575,7 @@ mod tests {
     }
 
     fn with<R>(dir: &Path, room: u64, run: impl FnOnce(&Cache) -> R) -> R {
-        let (cache, data, mut index) = Cache::open(dir, room).unwrap();
+        let (cache, data, mut index) = Cache::open(dir, "unpacked", room, 0).unwrap();
         std::thread::scope(|s| {
             s.spawn(|| cache.write(&data, &mut index));
             struct End<'a>(&'a Cache);
@@ -554,6 +625,39 @@ mod tests {
         with(dir.path(), 64 << 20, |cache| for k in &keys { assert!(load(cache, *k)); });
         // Another size of the ring begins anew.
         with(dir.path(), 32 << 20, |cache| assert!(!load(cache, keys[5])));
+    }
+
+    /// The copy of a hard drive's files: the archive is asked once for each piece, also
+    /// over a new start; an error is told and not kept; what is broken is read again.
+    #[test]
+    fn a_copy_asks_the_archive_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let asked = AtomicU64::new(0);
+        let get = |cache: &Cache, n: u64| {
+            let key = as_they_are(5, n * 100_000, 30_000 + n as u32);
+            let mut out = vec![0; key.size as usize];
+            let done = through(cache, &key, &mut out, |out| {
+                asked.fetch_add(1, Relaxed);
+                out.copy_from_slice(&bytes(&key));
+                if n == 99 { Err("end of the file") } else { Ok(()) }
+            });
+            assert!(out == bytes(&key));
+            done
+        };
+        with(dir.path(), 64 << 20, |cache| {
+            for n in 0..50 { get(cache, n).unwrap(); }
+            settle(cache);
+            for n in 0..50 { get(cache, n).unwrap(); }
+            assert_eq!(asked.swap(0, Relaxed), 50);
+            assert!(get(cache, 99).is_err() && get(cache, 99).is_err());
+            assert_eq!(asked.swap(0, Relaxed), 2);
+        });
+        let file = OpenOptions::new().write(true).open(dir.path().join("unpacked.bin")).unwrap();
+        file.seek_write(&[1, 2, 3], 10).unwrap();
+        with(dir.path(), 64 << 20, |cache| {
+            for n in 0..50 { get(cache, n).unwrap(); }
+            assert_eq!(asked.load(Relaxed), 1, "the broken one");
+        });
     }
 
     #[test]

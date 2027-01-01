@@ -102,7 +102,28 @@ fn count(which: usize) {
     });
 }
 
+/// Slots that became light, and that went back.
+pub(super) fn add(counted: [u64; 2]) {
+    for (all, count) in COUNTS[2..4].iter().zip(counted) {
+        all.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
 impl Bindless {
+    /// Slot `g`, whose page is held, is not light any more. If it was, whether
+    /// set 1 has a buffer there.
+    #[inline]
+    pub(super) fn light_goes(&self, g: u32) -> Option<bool> {
+        let light = self.light.slots.get(g as usize)?;
+        if light.key.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        light.key.store(0, Ordering::Relaxed);
+        let place = light.place.load(Ordering::Relaxed);
+        light.place.store(0, Ordering::Relaxed);
+        Some(place & DESCRIBED != 0)
+    }
+
     #[inline]
     pub(in crate::direct) fn light_view(&self, g: u32) -> Option<LightView> {
         let key = self.light.slots.get(g as usize)?.key.load(Ordering::Relaxed);
@@ -133,15 +154,19 @@ impl Bindless {
         let Some(light) = self.light.slots.get(g as usize) else { return false };
         let mut described = false;
         if let Some(mut slot) = self.slots.existing(g) {
-            let state = slot.state();
-            if !state.bare() {
+            if !slot.state().bare() && !(out.short_images && self.image_goes(out, &mut slot, g)) {
                 return false;
             }
+            let state = slot.state();
             described = std::mem::take(&mut state.described);
             out.retired.extend(state.set_buffer(None).map(Keep::Buffer));
         }
         light.place.store(if described { DESCRIBED } else { 0 }, Ordering::Relaxed);
-        count(2);
+        if out.short_images {
+            out.tally[0] += 1;
+        } else {
+            count(2);
+        }
         true
     }
 
@@ -205,6 +230,20 @@ impl Bindless {
         light.key.store(key, Ordering::Relaxed);
         count(1);
         true
+    }
+
+    /// What shaders have at the slots `from..to`, and what is kept of them here.
+    #[cfg(test)]
+    pub(in crate::direct) fn test_slots(&self, from: u32, to: u32) -> Vec<([u32; 8], u64, u64)> {
+        let mapped = self.records.mapping().expect("bindless records").as_ptr().cast::<[u32; 8]>();
+        (from..to)
+            .map(|g| {
+                let light = &self.light.slots[g as usize];
+                // SAFETY: a record is 32 bytes, and nobody writes them now.
+                let record = unsafe { mapped.add(g as usize).read_volatile() };
+                (record, light.key.load(Ordering::Relaxed), light.place.load(Ordering::Relaxed))
+            })
+            .collect()
     }
 
     #[cold]

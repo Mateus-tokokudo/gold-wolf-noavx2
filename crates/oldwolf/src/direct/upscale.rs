@@ -312,12 +312,15 @@ impl Upscale {
         Ok((pictures, views))
     }
 
-    /// Whether it was recorded; if not, the output stays as it was.
+    /// Whether it was recorded; if not, the output stays as it was. `after`:
+    /// see [`Fsr3::record`].
     ///
     /// # Safety
     /// `cmd` is open outside a render pass, and the images are in the general
     /// layout when it runs.
-    pub(super) unsafe fn record(&self, gpu: &Arc<Gpu>, cmd: vk::CommandBuffer) -> bool {
+    pub(super) unsafe fn record(
+        &self, gpu: &Arc<Gpu>, cmd: vk::CommandBuffer, after: &mut dyn FnMut(vk::CommandBuffer, &'static str),
+    ) -> bool {
         let Some(made) = self.upscaler.made(gpu, &self.output) else { return false };
         let pictures = if (self.output.desc.format == PACKED) == made.packed {
             self.pictures(gpu)
@@ -333,7 +336,7 @@ impl Upscale {
             }
         };
         // SAFETY: the caller's; the views live as long as the command.
-        unsafe { made.fsr.record(cmd, &self.frame, &pictures) };
+        unsafe { made.fsr.record(cmd, &self.frame, &pictures, after) };
         self.views.lock().unwrap_or_else(PoisonError::into_inner).push(views);
         true
     }

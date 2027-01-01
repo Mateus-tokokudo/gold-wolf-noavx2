@@ -369,6 +369,8 @@ pub(crate) struct Image {
     memory: Option<ImageMemory>,
     /// Attachment views of a depth image that is written by drawing.
     write_views: std::sync::Mutex<Vec<((u32, u32, u32), vk::ImageView)>>,
+    /// Sampled / storage 2D-array views used by direct depth-UAV copies (`DEPTH_UAV_DIRECT`).
+    copy_views: std::sync::Mutex<Vec<((u32, vk::Format, vk::ImageAspectFlags, vk::ImageUsageFlags), vk::ImageView)>>,
     state: AtomicU8,
     /// Core 2: the submission that holds this image's first transition, zero
     /// until one does.
@@ -1152,6 +1154,7 @@ impl Image {
             storage_planes: Default::default(),
             memory: None,
             write_views: Default::default(),
+            copy_views: Default::default(),
             state: AtomicU8::new(0),
             birth: None,
             rests: Default::default(),
@@ -1403,6 +1406,14 @@ impl Image {
         }).sum()
     }
 
+    /// Already-created depth/stencil UAV storage-plane handles (never allocates).
+    pub(crate) fn storage_plane_handles(&self) -> [Option<vk::Image>; 2] {
+        [0, 1].map(|i| {
+            let plane = self.storage_planes[i].lock().unwrap_or_else(|e| e.into_inner());
+            plane.as_ref().map(|image| image.image)
+        })
+    }
+
     pub(crate) fn memory_bytes(&self) -> u64 {
         self.memory.as_ref().map_or(0, |m| m.bytes())
     }
@@ -1497,6 +1508,37 @@ impl Image {
             .push_next(&mut usage);
         let view = unsafe { self.gpu.device.create_image_view(&info, None) }.context("depth write view")?;
         views.push(((level, layer, layers), view));
+        Ok(view)
+    }
+
+    /// Cached 2D-array view of one mip level across all layers for direct depth-UAV copies.
+    pub(crate) fn copy_view(
+        &self,
+        level: u32,
+        format: vk::Format,
+        aspect: vk::ImageAspectFlags,
+        usage: vk::ImageUsageFlags,
+    ) -> Result<vk::ImageView> {
+        let key = (level, format, aspect, usage);
+        let mut views = self.copy_views.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, view)) = views.iter().find(|(k, _)| *k == key) {
+            return Ok(*view);
+        }
+        let range = vk::ImageSubresourceRange::default()
+            .aspect_mask(aspect)
+            .base_mip_level(level)
+            .level_count(1)
+            .base_array_layer(0)
+            .layer_count(self.layers);
+        let mut usage_ci = vk::ImageViewUsageCreateInfo::default().usage(usage);
+        let info = vk::ImageViewCreateInfo::default()
+            .image(self.image)
+            .view_type(vk::ImageViewType::TYPE_2D_ARRAY)
+            .format(format)
+            .subresource_range(range)
+            .push_next(&mut usage_ci);
+        let view = unsafe { self.gpu.device.create_image_view(&info, None) }.context("depth copy view")?;
+        views.push((key, view));
         Ok(view)
     }
 
@@ -1662,6 +1704,11 @@ impl Drop for Image {
         let mut views: Vec<_> = std::mem::take(self.write_views.get_mut().unwrap_or_else(|e| e.into_inner()))
             .into_iter()
             .map(|(_, view)| view)
+            .chain(
+                std::mem::take(self.copy_views.get_mut().unwrap_or_else(|e| e.into_inner()))
+                    .into_iter()
+                    .map(|(_, view)| view),
+            )
             .collect();
         unsafe {
             if grave.is_none() {

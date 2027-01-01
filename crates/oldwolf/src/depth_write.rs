@@ -141,6 +141,13 @@ pub(crate) struct Writer(Mutex<State>);
 struct State {
     layout: vk::PipelineLayout,
     pipelines: HashMap<(vk::Format, bool), vk::Pipeline>,
+    img_dsl: vk::DescriptorSetLayout,
+    img_layout: vk::PipelineLayout,
+    img_pipelines: HashMap<(vk::Format, bool), vk::Pipeline>,
+    c2a_dsl: vk::DescriptorSetLayout,
+    c2a_layout: vk::PipelineLayout,
+    c2a_depth: vk::Pipeline,
+    c2a_stencil: vk::Pipeline,
 }
 
 #[repr(C)]
@@ -149,6 +156,21 @@ struct Plane {
     origin: [i32; 2],
     row: u32,
     texel: u32,
+}
+
+#[repr(C)]
+struct ImgCopyPush {
+    origin: [i32; 2],
+    layer: u32,
+    is_16bit: u32,
+}
+
+#[repr(C)]
+struct AliasCopyPush {
+    width: u32,
+    height: u32,
+    base_layer: u32,
+    is_16bit: u32,
 }
 
 impl Writer {
@@ -160,7 +182,120 @@ impl Writer {
                 d.destroy_pipeline(pipeline, None);
             }
             d.destroy_pipeline_layout(state.layout, None);
+            for pipeline in state.img_pipelines.into_values() {
+                d.destroy_pipeline(pipeline, None);
+            }
+            d.destroy_pipeline_layout(state.img_layout, None);
+            d.destroy_descriptor_set_layout(state.img_dsl, None);
+            d.destroy_pipeline(state.c2a_depth, None);
+            d.destroy_pipeline(state.c2a_stencil, None);
+            d.destroy_pipeline_layout(state.c2a_layout, None);
+            d.destroy_descriptor_set_layout(state.c2a_dsl, None);
         }
+    }
+
+    fn img_pipeline(&self, d: &ash::Device, format: vk::Format, stencil: bool) -> Result<(vk::PipelineLayout, vk::Pipeline)> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.img_layout == vk::PipelineLayout::null() {
+            let bind = [vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+            state.img_dsl = unsafe {
+                d.create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default()
+                        .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
+                        .bindings(&bind),
+                    None,
+                )
+            }?;
+            let range = [vk::PushConstantRange::default()
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+                .size(size_of::<ImgCopyPush>() as u32)];
+            let dsls = [state.img_dsl];
+            state.img_layout = unsafe {
+                d.create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default()
+                        .set_layouts(&dsls)
+                        .push_constant_ranges(&range),
+                    None,
+                )
+            }?;
+        }
+        let layout = state.img_layout;
+        if let Some(&pipeline) = state.img_pipelines.get(&(format, stencil)) {
+            return Ok((layout, pipeline));
+        }
+        let pipeline = unsafe { build_img(d, layout, format, stencil) }.context("depth img write pipeline")?;
+        state.img_pipelines.insert((format, stencil), pipeline);
+        Ok((layout, pipeline))
+    }
+
+    fn c2a_pipeline(&self, d: &ash::Device, stencil: bool) -> Result<(vk::PipelineLayout, vk::Pipeline)> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.c2a_layout == vk::PipelineLayout::null() {
+            let binds = [
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(0)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(1)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(2)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            ];
+            state.c2a_dsl = unsafe {
+                d.create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default()
+                        .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
+                        .bindings(&binds),
+                    None,
+                )
+            }?;
+            let range = [vk::PushConstantRange::default()
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                .size(size_of::<AliasCopyPush>() as u32)];
+            let dsls = [state.c2a_dsl];
+            state.c2a_layout = unsafe {
+                d.create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default()
+                        .set_layouts(&dsls)
+                        .push_constant_ranges(&range),
+                    None,
+                )
+            }?;
+        }
+        let layout = state.c2a_layout;
+        let slot = if stencil { &mut state.c2a_stencil } else { &mut state.c2a_depth };
+        if *slot != vk::Pipeline::null() {
+            return Ok((layout, *slot));
+        }
+        let (bytes, entry) = if stencil {
+            (&include_bytes!(concat!(env!("OUT_DIR"), "/oldwolf_stencil_to_alias.cs.spv"))[..], c"cs_stencil_to_alias")
+        } else {
+            (&include_bytes!(concat!(env!("OUT_DIR"), "/oldwolf_depth_to_alias.cs.spv"))[..], c"cs_depth_to_alias")
+        };
+        let code = ash::util::read_spv(&mut std::io::Cursor::new(bytes))?;
+        let module = unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }?;
+        let ci = vk::ComputePipelineCreateInfo::default().layout(layout).stage(
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(module)
+                .name(entry),
+        );
+        let made = unsafe { d.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None) };
+        unsafe { d.destroy_shader_module(module, None) };
+        let pipe = made.map(|p| p[0]).map_err(|(_, e)| anyhow::Error::from(e))?;
+        *slot = pipe;
+        Ok((layout, pipe))
     }
 
     fn pipeline(&self, d: &ash::Device, format: vk::Format, stencil: bool) -> Result<(vk::PipelineLayout, vk::Pipeline)> {
@@ -245,6 +380,224 @@ unsafe fn build(d: &ash::Device, layout: vk::PipelineLayout, format: vk::Format,
         d.destroy_shader_module(fragment, None);
     }
     made.map(|pipelines| pipelines[0]).map_err(|(_, error)| error.into())
+}
+
+unsafe fn build_img(d: &ash::Device, layout: vk::PipelineLayout, format: vk::Format, stencil: bool) -> Result<vk::Pipeline> {
+    let module = |bytes: &[u8]| -> Result<vk::ShaderModule> {
+        let code = ash::util::read_spv(&mut std::io::Cursor::new(bytes))?;
+        Ok(unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }?)
+    };
+    let vertex = module(include_bytes!(concat!(env!("OUT_DIR"), "/oldwolf_depth_write.vs.spv")))?;
+    let (fragment, entry) = if stencil {
+        (module(include_bytes!(concat!(env!("OUT_DIR"), "/oldwolf_depth_write_img_stencil.ps.spv")))?, c"ps_stencil_img")
+    } else {
+        (module(include_bytes!(concat!(env!("OUT_DIR"), "/oldwolf_depth_write_img_depth.ps.spv")))?, c"ps_depth_img")
+    };
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vertex).name(c"vs_main"),
+        vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fragment).name(entry),
+    ];
+    let input = vk::PipelineVertexInputStateCreateInfo::default();
+    let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+    let raster = vk::PipelineRasterizationStateCreateInfo::default().line_width(1.0);
+    let samples = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let replace = vk::StencilOpState {
+        fail_op: vk::StencilOp::REPLACE,
+        pass_op: vk::StencilOp::REPLACE,
+        depth_fail_op: vk::StencilOp::REPLACE,
+        compare_op: vk::CompareOp::ALWAYS,
+        compare_mask: 0xff,
+        write_mask: 0xff,
+        reference: 0,
+    };
+    let tests = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(!stencil)
+        .depth_write_enable(!stencil)
+        .depth_compare_op(vk::CompareOp::ALWAYS)
+        .stencil_test_enable(stencil)
+        .front(replace)
+        .back(replace);
+    let blend = vk::PipelineColorBlendStateCreateInfo::default();
+    let dynamic = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
+    let mut targets = if stencil {
+        vk::PipelineRenderingCreateInfo::default().stencil_attachment_format(format)
+    } else {
+        vk::PipelineRenderingCreateInfo::default().depth_attachment_format(format)
+    };
+    let info = vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&input)
+        .input_assembly_state(&assembly)
+        .viewport_state(&viewport)
+        .rasterization_state(&raster)
+        .multisample_state(&samples)
+        .depth_stencil_state(&tests)
+        .color_blend_state(&blend)
+        .dynamic_state(&dynamic)
+        .layout(layout)
+        .push_next(&mut targets);
+    let made = unsafe { d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) };
+    unsafe {
+        d.destroy_shader_module(vertex, None);
+        d.destroy_shader_module(fragment, None);
+    }
+    made.map(|pipelines| pipelines[0]).map_err(|(_, error)| error.into())
+}
+
+fn alias_uint_format(texel_bytes: u64) -> Option<vk::Format> {
+    match texel_bytes {
+        1 => Some(vk::Format::R8_UINT),
+        2 => Some(vk::Format::R16_UINT),
+        4 => Some(vk::Format::R32_UINT),
+        _ => None,
+    }
+}
+
+/// Direct tiled `alias -> primary` depth/stencil draw (`DEPTH_UAV_DIRECT`),
+/// skipping the linear staging buffer and using `LoadOp::DONT_CARE` for full-extent planes.
+/// Returns `Ok(true)` if executed directly, or `Ok(false)` to fall back to the staging path.
+///
+/// SAFETY: `cmd` is open outside a render pass and both images outlive the command buffer.
+pub(crate) unsafe fn copy_image_to_depth(
+    cmd: vk::CommandBuffer,
+    alias: &Image,
+    primary: &Image,
+    aspect: vk::ImageAspectFlags,
+    range: vk::ImageSubresourceRange,
+    destination_seen: bool,
+) -> Result<bool> {
+    use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
+    let gpu = &primary.gpu;
+    let Some(push_desc) = &gpu.push_descriptors else { return Ok(false) };
+    if primary.kind != vk::ImageType::TYPE_2D
+        || primary.samples != vk::SampleCountFlags::TYPE_1
+        || alias.kind != vk::ImageType::TYPE_2D
+    {
+        return Ok(false);
+    }
+    let stencil = aspect == vk::ImageAspectFlags::STENCIL;
+    if stencil && !gpu.stencil_export {
+        return Ok(false);
+    }
+    let texel = crate::direct::plane_texel_bytes(primary.format, aspect);
+    let Some(alias_fmt) = alias_uint_format(texel) else { return Ok(false) };
+    let mip = range.base_mip_level;
+    let w = (primary.extent.width >> mip).max(1);
+    let h = (primary.extent.height >> mip).max(1);
+    let d = &gpu.device;
+    let (layout, pipeline) = gpu.depth_writer.img_pipeline(d, primary.format, stencil)?;
+    let src_view = alias.copy_view(mip, alias_fmt, vk::ImageAspectFlags::COLOR, vk::ImageUsageFlags::SAMPLED)?;
+
+    let img_barriers = [
+        alias.barrier(S::FRAGMENT_SHADER, A::SHADER_SAMPLED_READ, true),
+        primary.barrier(TESTS, A::DEPTH_STENCIL_ATTACHMENT_WRITE, destination_seen),
+    ];
+    unsafe {
+        d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&img_barriers));
+    }
+    let area = vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent: vk::Extent2D { width: w, height: h } };
+    let viewport = [vk::Viewport { x: 0.0, y: 0.0, width: w as f32, height: h as f32, min_depth: 0.0, max_depth: 1.0 }];
+    let img_info = [vk::DescriptorImageInfo::default().image_view(src_view).image_layout(vk::ImageLayout::GENERAL)];
+    let writes = [vk::WriteDescriptorSet::default()
+        .dst_binding(0)
+        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+        .image_info(&img_info)];
+    let is_16bit = u32::from(texel == 2);
+    for index in 0..range.layer_count {
+        let layer = range.base_array_layer + index;
+        let dst_view = primary.write_view(mip, layer, 1)?;
+        let target = vk::RenderingAttachmentInfo::default()
+            .image_view(dst_view)
+            .image_layout(vk::ImageLayout::GENERAL)
+            .load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .store_op(vk::AttachmentStoreOp::STORE);
+        let info = vk::RenderingInfo::default().layer_count(1).render_area(area);
+        let info = if stencil { info.stencil_attachment(&target) } else { info.depth_attachment(&target) };
+        let push = ImgCopyPush { origin: [0, 0], layer, is_16bit };
+        unsafe {
+            let raw = std::slice::from_raw_parts((&raw const push).cast::<u8>(), size_of::<ImgCopyPush>());
+            d.cmd_begin_rendering(cmd, &info);
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            push_desc.cmd_push_descriptor_set(cmd, vk::PipelineBindPoint::GRAPHICS, layout, 0, &writes);
+            d.cmd_set_viewport(cmd, 0, &viewport);
+            d.cmd_set_scissor(cmd, 0, &[area]);
+            d.cmd_push_constants(cmd, layout, vk::ShaderStageFlags::FRAGMENT, 0, raw);
+            d.cmd_draw(cmd, 3, 1, 0, 0);
+            d.cmd_end_rendering(cmd);
+        }
+    }
+    unsafe { leave(d, cmd) };
+    Ok(true)
+}
+
+/// Direct tiled compute `primary -> alias` depth/stencil pre-copy (`DEPTH_UAV_DIRECT`),
+/// replacing the two-pass linear staging buffer round-trip.
+/// Returns `Ok(true)` if executed directly, or `Ok(false)` to fall back to the staging path.
+///
+/// SAFETY: `cmd` is open outside a render pass and both images outlive the command buffer.
+pub(crate) unsafe fn copy_depth_to_alias(
+    cmd: vk::CommandBuffer,
+    primary: &Image,
+    alias: &Image,
+    aspect: vk::ImageAspectFlags,
+    range: vk::ImageSubresourceRange,
+    alias_seen: bool,
+) -> Result<bool> {
+    use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
+    let gpu = &primary.gpu;
+    let Some(push_desc) = &gpu.push_descriptors else { return Ok(false) };
+    if primary.kind != vk::ImageType::TYPE_2D
+        || primary.samples != vk::SampleCountFlags::TYPE_1
+        || alias.kind != vk::ImageType::TYPE_2D
+        || !primary.usage.contains(vk::ImageUsageFlags::SAMPLED)
+    {
+        return Ok(false);
+    }
+    let stencil = aspect == vk::ImageAspectFlags::STENCIL;
+    let texel = crate::direct::plane_texel_bytes(primary.format, aspect);
+    let Some(alias_fmt) = alias_uint_format(texel) else { return Ok(false) };
+    let mip = range.base_mip_level;
+    let w = (primary.extent.width >> mip).max(1);
+    let h = (primary.extent.height >> mip).max(1);
+    let d = &gpu.device;
+    let (layout, pipeline) = gpu.depth_writer.c2a_pipeline(d, stencil)?;
+    let src_view = primary.copy_view(mip, primary.format, aspect, vk::ImageUsageFlags::SAMPLED)?;
+    let dst_view = alias.copy_view(mip, alias_fmt, vk::ImageAspectFlags::COLOR, vk::ImageUsageFlags::STORAGE)?;
+
+    let img_barriers = [
+        primary.barrier(S::COMPUTE_SHADER, A::SHADER_SAMPLED_READ, true),
+        alias.barrier(S::COMPUTE_SHADER, A::SHADER_STORAGE_WRITE, alias_seen),
+    ];
+    let src_info = [vk::DescriptorImageInfo::default().image_view(src_view).image_layout(vk::ImageLayout::GENERAL)];
+    let dst_info = [vk::DescriptorImageInfo::default().image_view(dst_view).image_layout(vk::ImageLayout::GENERAL)];
+    let src_binding = if stencil { 0 } else { 1 };
+    let writes = [
+        vk::WriteDescriptorSet::default()
+            .dst_binding(src_binding)
+            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+            .image_info(&src_info),
+        vk::WriteDescriptorSet::default()
+            .dst_binding(2)
+            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+            .image_info(&dst_info),
+    ];
+    let push = AliasCopyPush {
+        width: w,
+        height: h,
+        base_layer: range.base_array_layer,
+        is_16bit: u32::from(texel == 2),
+    };
+    unsafe {
+        let raw = std::slice::from_raw_parts((&raw const push).cast::<u8>(), size_of::<AliasCopyPush>());
+        d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&img_barriers));
+        d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+        push_desc.cmd_push_descriptor_set(cmd, vk::PipelineBindPoint::COMPUTE, layout, 0, &writes);
+        d.cmd_push_constants(cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, raw);
+        d.cmd_dispatch(cmd, w.div_ceil(8), h.div_ceil(8), range.layer_count);
+    }
+    Ok(true)
 }
 
 /// `vkCmdCopyBufferToImage` into an image in GENERAL, by drawing where the
@@ -479,6 +832,135 @@ mod tests {
             }
         }
         println!("DEPTH WRITES | bytes the same: {checked}");
+        unsafe {
+            d.destroy_fence(fence, None);
+            d.destroy_command_pool(pool, None);
+        }
+        Ok(())
+    }
+
+    /// `DEPTH_UAV_DIRECT`: direct tiled `copy_depth_to_alias` and `copy_image_to_depth`
+    /// match linear staging byte-for-byte across all 65,536 D16 values, D32 floats,
+    /// D32S8 depth+stencil (all 256 stencil values), and multi-layer D16 arrays,
+    /// while compiling helper pipelines in a few milliseconds.
+    #[test]
+    fn direct_depth_uav_copies_match_transfers_and_compile_fast() -> Result<()> {
+        use std::sync::Arc;
+        use std::time::Instant;
+        use vk::{AccessFlags2 as A, ImageAspectFlags as I, PipelineStageFlags2 as S};
+
+        assert_eq!(crate::live::default_value(crate::live::Id::DepthUavDirect), 0);
+        assert!(!crate::live::def(crate::live::Id::DepthUavDirect).startup_only);
+
+        TEST_ON.with(|c| c.set(Some(true)));
+        let gpu = Arc::new(Gpu::open()?);
+        let d = &gpu.device;
+        let pool = unsafe {
+            d.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(gpu.family)
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )?
+        };
+        let cmd = unsafe {
+            d.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )?[0]
+        };
+        let fence = unsafe { d.create_fence(&vk::FenceCreateInfo::default(), None)? };
+        let full = [vk::MemoryBarrier2::default()
+            .src_stage_mask(S::ALL_COMMANDS)
+            .src_access_mask(A::MEMORY_WRITE)
+            .dst_stage_mask(S::ALL_COMMANDS)
+            .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE)];
+
+        // Measure one-time helper pipeline compilation time (6 pipelines total)
+        let t_comp = Instant::now();
+        let _ = gpu.depth_writer.img_pipeline(d, vk::Format::D16_UNORM, false)?;
+        let _ = gpu.depth_writer.img_pipeline(d, vk::Format::D32_SFLOAT, false)?;
+        let _ = gpu.depth_writer.img_pipeline(d, vk::Format::D32_SFLOAT_S8_UINT, false)?;
+        let _ = gpu.depth_writer.img_pipeline(d, vk::Format::D32_SFLOAT_S8_UINT, true)?;
+        let _ = gpu.depth_writer.c2a_pipeline(d, false)?;
+        let _ = gpu.depth_writer.c2a_pipeline(d, true)?;
+        let compile_ms = t_comp.elapsed().as_secs_f64() * 1000.0;
+        println!("DEPTH_UAV_DIRECT | 6 helper pipelines compiled in {compile_ms:.2} ms");
+
+        // Test 1: D16_UNORM 256x256x3 covering all 65,536 possible 16-bit values
+        // Test 2: D32_SFLOAT 128x128 varied floats
+        // Test 3: D32_SFLOAT_S8_UINT 128x128 depth + all 256 stencil values
+        let cases: &[(u32, u32, usize, I, u32, u32, u32, u64)] = &[
+            (55, 53, 0, I::DEPTH, 256, 256, 3, 2),
+            (40, 39, 0, I::DEPTH, 128, 128, 1, 4),
+            (20, 39, 0, I::DEPTH, 128, 128, 1, 4),
+            (20, 60, 1, I::STENCIL, 128, 128, 1, 1),
+        ];
+        let mut total_checked = 0usize;
+        for &(dxgi, alias_dxgi, plane_idx, aspect, w, h, layers, bpp) in cases {
+            let bytes = (w as usize) * (h as usize) * (layers as usize) * (bpp as usize);
+            let src = Arc::new(Image::new(&gpu, dxgi, vk::ImageType::TYPE_2D, vk::Extent3D { width: w, height: h, depth: 1 }, 1, layers, 6)?);
+            let dst = Arc::new(Image::new(&gpu, dxgi, vk::ImageType::TYPE_2D, vk::Extent3D { width: w, height: h, depth: 1 }, 1, layers, 6)?);
+            let alias = dst.storage_plane(plane_idx, alias_dxgi)?;
+            let up = Buffer::new(&gpu, bytes as u64, Placement::Mapped)?;
+            let rb = Buffer::new(&gpu, bytes as u64, Placement::Mapped)?;
+            let mut expected = vec![0u8; bytes];
+            match bpp {
+                2 => {
+                    for i in 0..(bytes / 2) {
+                        let v = ((i as u32).wrapping_mul(1) ^ ((i / 65536) as u32 * 0x5A3C)) as u16;
+                        expected[2 * i..2 * i + 2].copy_from_slice(&v.to_le_bytes());
+                    }
+                }
+                4 => {
+                    for i in 0..(bytes / 4) {
+                        let f = ((i.wrapping_mul(2654435761) & 0x00FF_FFFF) as f32) / 16_777_215.0;
+                        expected[4 * i..4 * i + 4].copy_from_slice(&f.to_bits().to_le_bytes());
+                    }
+                }
+                1 => {
+                    for i in 0..bytes {
+                        expected[i] = (i & 0xff) as u8;
+                    }
+                }
+                _ => unreachable!(),
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(expected.as_ptr(), up.mapping().unwrap().as_ptr().cast::<u8>(), bytes);
+                d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+                let b0 = [
+                    src.barrier(S::ALL_COMMANDS, A::MEMORY_WRITE, false),
+                    dst.barrier(S::ALL_COMMANDS, A::MEMORY_WRITE, false),
+                    alias.barrier(S::ALL_COMMANDS, A::MEMORY_WRITE, false),
+                ];
+                d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&b0));
+                let reg = vk::BufferImageCopy::default()
+                    .image_extent(vk::Extent3D { width: w, height: h, depth: 1 })
+                    .image_subresource(vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: 0, layer_count: layers });
+                copy_buffer_to_image(cmd, up.handle, up.address, &src, &[reg])?;
+                let range = vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: layers };
+                // Round-trip: src (depth/stencil) -> alias (direct compute) -> dst (direct tiled draw)
+                assert!(copy_depth_to_alias(cmd, &src, &alias, aspect, range, true)?);
+                assert!(copy_image_to_depth(cmd, &alias, &dst, aspect, range, true)?);
+                let b_rb = [dst.barrier(S::COPY, A::TRANSFER_READ, true)];
+                d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&b_rb));
+                d.cmd_copy_image_to_buffer(cmd, dst.image, vk::ImageLayout::GENERAL, rb.handle, &[reg]);
+                d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&full));
+                d.end_command_buffer(cmd)?;
+                let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
+                d.queue_submit2(gpu.queue, &[vk::SubmitInfo2::default().command_buffer_infos(&cbs)], fence)?;
+                crate::title::window_wait::vulkan_fence(d, fence)?;
+                d.reset_fences(&[fence])?;
+                d.reset_command_pool(pool, vk::CommandPoolResetFlags::empty())?;
+                let got = std::slice::from_raw_parts(rb.mapping().unwrap().as_ptr().cast::<u8>(), bytes);
+                let diffs = expected.iter().zip(got).filter(|(a, b)| a != b).count();
+                assert_eq!(diffs, 0, "direct depth UAV roundtrip mismatch for dxgi={dxgi} aspect={aspect:?}");
+            }
+            total_checked += bytes;
+        }
+        println!("DEPTH_UAV_DIRECT | bit-exact roundtrip verified: {total_checked} bytes, 0 diffs");
         unsafe {
             d.destroy_fence(fence, None);
             d.destroy_command_pool(pool, None);

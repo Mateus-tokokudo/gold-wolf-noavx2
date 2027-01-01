@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Condvar, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
@@ -291,6 +291,14 @@ pub(crate) fn states(total: usize) {
 
 /// Called with every frame of the title before it is shown.
 pub(crate) fn frame(draws: u32) {
+    // The films of the start are skipped, not those in the world: its first
+    // frames have thousands of draws, splash screens and menus a few dozen.
+    static WORLD: AtomicBool = AtomicBool::new(false);
+    if draws >= 1_000 && !WORLD.load(Relaxed) {
+        WORLD.store(true, Relaxed);
+        victory_hle::modules::bink::world_is_there();
+        println!("oldwolf movie | the world is there, films play in full from now on");
+    }
     if SCREEN.frame(draws) {
         drop(GONE.0.lock().unwrap_or_else(|e| e.into_inner()));
         GONE.1.notify_all();

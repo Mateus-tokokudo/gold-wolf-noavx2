@@ -4,9 +4,11 @@ fn main() {
     println!("cargo:rerun-if-changed=src/oldwolf_memory_probe.hlsl");
     println!("cargo:rerun-if-changed=src/oldwolf_present_probe.hlsl");
     println!("cargo:rerun-if-changed=src/oldwolf_present_draw.hlsl");
+    println!("cargo:rerun-if-changed=src/oldwolf_look.hlsl");
     println!("cargo:rerun-if-changed=src/oldwolf_hud.hlsl");
     println!("cargo:rerun-if-changed=src/oldwolf_detile.hlsl");
     println!("cargo:rerun-if-changed=src/oldwolf_depth_write.hlsl");
+    println!("cargo:rerun-if-changed=src/oldwolf_depth_uav_direct.hlsl");
     println!("cargo:rerun-if-changed=src/oldwolf_mesh_indices.hlsl");
     println!("cargo:rerun-if-changed=src/oldwolf_mesh_draws.hlsl");
     println!("cargo:rerun-if-changed=src/oldwolf_mesh_expand.hlsl");
@@ -98,6 +100,7 @@ fn main() {
         ("src/oldwolf_mesh_elements.hlsl", "cs_6_0", "elements", "oldwolf_mesh_elements.spv"),
         ("src/oldwolf_mesh_expand.hlsl", "cs_6_0", "expand", "oldwolf_mesh_expand.spv"),
         ("src/oldwolf_mesh_order.hlsl", "cs_6_0", "order", "oldwolf_mesh_order.spv"),
+        ("src/oldwolf_mesh_order.hlsl", "cs_6_0", "order64", "oldwolf_mesh_order64.spv"),
         ("src/oldwolf_own_merge.hlsl", "cs_6_0", "merge", "oldwolf_own_merge.spv"),
         ("src/oldwolf_stencil_read.hlsl", "cs_6_0", "read", "oldwolf_stencil_read.spv"),
         ("src/oldwolf_pipe_break.hlsl", "vs_6_0", "neutral", "oldwolf_pipe_break_neutral.spv"),
@@ -180,6 +183,7 @@ fn main() {
             "ps_main",
             "oldwolf_present_draw.ps.spv",
         ),
+        ("src/oldwolf_look.hlsl", "ps_6_0", "ps_main", "oldwolf_look.ps.spv"),
         (
             "src/oldwolf_hud.hlsl",
             "vs_6_0",
@@ -195,6 +199,10 @@ fn main() {
         ("src/oldwolf_depth_write.hlsl", "vs_6_0", "vs_main", "oldwolf_depth_write.vs.spv"),
         ("src/oldwolf_depth_write.hlsl", "ps_6_0", "ps_depth", "oldwolf_depth_write_depth.ps.spv"),
         ("src/oldwolf_depth_write.hlsl", "ps_6_0", "ps_stencil", "oldwolf_depth_write_stencil.ps.spv"),
+        ("src/oldwolf_depth_uav_direct.hlsl", "ps_6_0", "ps_depth_img", "oldwolf_depth_write_img_depth.ps.spv"),
+        ("src/oldwolf_depth_uav_direct.hlsl", "ps_6_0", "ps_stencil_img", "oldwolf_depth_write_img_stencil.ps.spv"),
+        ("src/oldwolf_depth_uav_direct.hlsl", "cs_6_0", "cs_depth_to_alias", "oldwolf_depth_to_alias.cs.spv"),
+        ("src/oldwolf_depth_uav_direct.hlsl", "cs_6_0", "cs_stencil_to_alias", "oldwolf_stencil_to_alias.cs.spv"),
     ] {
         let result = Command::new(&dxc)
             .args([

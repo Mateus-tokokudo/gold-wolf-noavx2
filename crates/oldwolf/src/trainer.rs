@@ -4,6 +4,11 @@
 //! The test trainer (`OLDWOLF_TRAINER=1`, off): teleport, time, weather, cars.
 //! It is a local install; ours is only the start. F4 is its menu then, not the
 //! HUD's ([`on`]).
+//!
+//! With `kerosene\ViceHook.dll` in its folder that is the one: Kerosene by
+//! ACDevkit on ViceHook by 0x000NULL. Its menu is a window of its own over the
+//! title's, so nothing of it is drawn here. `OLDWOLF_TRAINER_MENU=shvi` keeps
+//! the small one.
 
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
@@ -58,6 +63,24 @@ pub(crate) fn on() -> bool {
     RUNS.load(Relaxed)
 }
 
+/// It shows its menu in a window of its own, above the title's. Alone on the screen the
+/// driver shows the title's pictures without that window.
+pub(crate) fn has_window() -> bool {
+    HAS_WINDOW.load(Relaxed)
+}
+static HAS_WINDOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Its menu is ours to draw.
+pub(crate) fn draws() -> bool {
+    ITEMS.get().is_some()
+}
+
+/// Whether Kerosene is there and wanted. Under `root`, which is not in the game's folder.
+fn kerosene(root: &Path, menu: Option<&str>) -> Option<PathBuf> {
+    let dll = root.join("kerosene").join("ViceHook.dll").canonicalize().ok()?;
+    (dll.starts_with(root) && menu != Some("shvi")).then_some(dll)
+}
+
 pub(crate) struct Text<'a> {
     pub text: &'a str,
     /// Height of the line, a part of the window's height.
@@ -106,19 +129,25 @@ pub(crate) fn start(title_dir: &Path, base: usize, size: u64, timestamp: u32) {
     let paths = || -> std::io::Result<_> {
         let game = title_dir.canonicalize()?;
         let root = folder()?;
+        let outside = || std::io::Error::other("oldwolf trainer | it must be outside the game folder");
+        if root.starts_with(&game) {
+            return Err(outside());
+        }
+        // Both take the same start (Coroq's 32 bytes are the hosted ABI's) before the title's first code.
+        if let Some(dll) = kerosene(&root, std::env::var("OLDWOLF_TRAINER_MENU").ok().as_deref()) {
+            return Ok((root, dll, "Kerosene (ViceHook)", c"coroq_on_title_mapped"));
+        }
         let shvi = root.join("shvi").canonicalize()?;
         let dll = shvi.join("shvi_core.dll").canonicalize()?;
-        if root.starts_with(&game) || !shvi.starts_with(&root) || !dll.starts_with(&shvi) {
-            return Err(std::io::Error::other(
-                "oldwolf trainer | ScriptHook VI must be outside the game folder",
-            ));
+        if !shvi.starts_with(&root) || !dll.starts_with(&shvi) {
+            return Err(outside());
         }
-        Ok((root, dll))
+        Ok((root, dll, "ScriptHook VI", c"victory_on_title_mapped"))
     };
-    let (root, dll) = match paths() {
+    let (root, dll, name, export) = match paths() {
         Ok(paths) => paths,
         Err(error) => {
-            eprintln!("oldwolf trainer | ScriptHook VI skipped: {error}.");
+            eprintln!("oldwolf trainer | skipped: {error}.");
             return;
         }
     };
@@ -133,17 +162,17 @@ pub(crate) fn start(title_dir: &Path, base: usize, size: u64, timestamp: u32) {
     };
     if module.is_null() {
         eprintln!(
-            "oldwolf trainer | ScriptHook VI could not load the local core: {}.",
+            "oldwolf trainer | {name} could not be loaded: {}.",
             std::io::Error::last_os_error()
         );
         return;
     }
     // SAFETY: this is a live module and the export name is a C string.
-    let entry = unsafe { GetProcAddress(module, c"victory_on_title_mapped".as_ptr().cast()) };
+    let entry = unsafe { GetProcAddress(module, export.as_ptr().cast()) };
     if entry.is_null() {
         // SAFETY: no exported function has been called and this is our loader reference.
         unsafe { FreeLibrary(module) };
-        eprintln!("oldwolf trainer | ScriptHook VI skipped: the local core has no hosted startup export.");
+        eprintln!("oldwolf trainer | {name} skipped: it has no hosted startup export.");
         return;
     }
 
@@ -165,17 +194,36 @@ pub(crate) fn start(title_dir: &Path, base: usize, size: u64, timestamp: u32) {
         RUNS.store(true, Relaxed);
         // SAFETY: a live module, a C string, and the export has the type `Items`.
         let items = unsafe { GetProcAddress(module, c"shvi_overlay_items".as_ptr().cast()) };
-        if items.is_null() {
+        if items.is_null() && export == c"coroq_on_title_mapped" {
+            HAS_WINDOW.store(true, Relaxed);
+        } else if items.is_null() {
             eprintln!("oldwolf trainer | this core cannot hand over its menu; keys only.");
         } else {
             let _ = ITEMS.set(unsafe { std::mem::transmute::<*mut c_void, Items>(items) });
         }
         eprintln!(
-            "oldwolf trainer | ScriptHook VI accepted hosted startup. See the local shvi.log for initialization."
+            "oldwolf trainer | {name} accepted hosted startup. Its own log is beside its dll."
         );
     } else {
         eprintln!(
-            "oldwolf trainer | ScriptHook VI rejected hosted startup with code {result}. Continuing the title."
+            "oldwolf trainer | {name} rejected hosted startup with code {result}. Continuing the title."
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kerosene_goes_first_where_it_is() {
+        let root = std::env::temp_dir().join(format!("oldwolf-trainer-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("kerosene")).unwrap();
+        let root = root.canonicalize().unwrap();
+        assert_eq!(kerosene(&root, None), None, "no dll");
+        std::fs::write(root.join("kerosene").join("ViceHook.dll"), b"x").unwrap();
+        assert!(kerosene(&root, None).is_some_and(|d| d.ends_with("kerosene/ViceHook.dll")));
+        assert_eq!(kerosene(&root, Some("shvi")), None, "the small one was asked for");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

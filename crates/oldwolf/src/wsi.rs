@@ -1,5 +1,7 @@
 pub(crate) mod frame_capture;
 #[cfg(test)]
+mod frame_pace;
+#[cfg(test)]
 mod window_binds;
 
 use std::{
@@ -20,6 +22,7 @@ const PRESENT_DRAW_VS: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/oldwolf_present_draw.vs.spv"));
 const PRESENT_DRAW_PS: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/oldwolf_present_draw.ps.spv"));
+const LOOK_PS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/oldwolf_look.ps.spv"));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PresentPath {
@@ -125,6 +128,17 @@ fn source_supports_linear_blit(gpu: &Gpu, source: &crate::image::Image) -> bool 
     features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)
 }
 
+/// What a [`PresentDraw`] does with its picture.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Paint {
+    /// As it is.
+    Copy,
+    /// Over what the target holds, colour already times alpha.
+    Over,
+    /// As `look.rs` says.
+    Look,
+}
+
 /// Self-contained Vulkan 1.3 dynamic-rendering fullscreen triangle sampler for
 /// opt-in `OLDWOLF_PRESENT_PATH=draw`, avoiding `vkCmdBlitImage` on Polaris.
 struct PresentDraw {
@@ -140,11 +154,10 @@ struct PresentDraw {
 }
 
 impl PresentDraw {
-    /// `over`: drawn over what the target holds, colour already times alpha.
-    fn new(gpu: Arc<Gpu>, format: vk::Format, filter: PresentFilter, over: bool) -> Result<Self> {
+    fn new(gpu: Arc<Gpu>, format: vk::Format, filter: PresentFilter, paint: Paint) -> Result<Self> {
         let vert = ash::util::read_spv(&mut std::io::Cursor::new(PRESENT_DRAW_VS))
             .context("read present draw vertex SPIR-V")?;
-        let frag = ash::util::read_spv(&mut std::io::Cursor::new(PRESENT_DRAW_PS))
+        let frag = ash::util::read_spv(&mut std::io::Cursor::new(if paint == Paint::Look { LOOK_PS } else { PRESENT_DRAW_PS }))
             .context("read present draw fragment SPIR-V")?;
         let mut out = Self {
             gpu,
@@ -208,8 +221,9 @@ impl PresentDraw {
                     .max_lod(0.0),
                 None,
             )?;
+            let constants = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::FRAGMENT).size(crate::look::SIZE)];
             out.pipeline_layout = device.create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts),
+                &vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts).push_constant_ranges(&constants),
                 None,
             )?;
             let vertex_module = device
@@ -246,7 +260,7 @@ impl PresentDraw {
             let samples = vk::PipelineMultisampleStateCreateInfo::default()
                 .rasterization_samples(vk::SampleCountFlags::TYPE_1);
             let color = [vk::PipelineColorBlendAttachmentState::default()
-                .blend_enable(over)
+                .blend_enable(paint == Paint::Over)
                 .src_color_blend_factor(vk::BlendFactor::ONE)
                 .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
                 .src_alpha_blend_factor(vk::BlendFactor::ZERO)
@@ -318,6 +332,7 @@ impl PresentDraw {
         dst_view: vk::ImageView,
         extent: vk::Extent2D,
         load_op: vk::AttachmentLoadOp,
+        look: Option<&crate::look::Values>,
     ) {
         let rect = vk::Rect2D {
             offset: vk::Offset2D::default(),
@@ -361,6 +376,11 @@ impl PresentDraw {
                 &[self.descriptor_set],
                 &[],
             );
+            if let Some(look) = look {
+                // SAFETY: plain floats of exactly this size.
+                let bytes = std::slice::from_raw_parts(std::ptr::from_ref(look).cast::<u8>(), crate::look::SIZE as usize);
+                device.cmd_push_constants(cmd, self.pipeline_layout, vk::ShaderStageFlags::FRAGMENT, 0, bytes);
+            }
             device.cmd_draw(cmd, 3, 1, 0, 0);
             device.cmd_end_rendering(cmd);
         }
@@ -391,9 +411,11 @@ impl Drop for PresentDraw {
 }
 
 /// The second plane of a frame (the interface on Series S), drawn over the
-/// scene. One per frame slot, so no frame waits for the one before it.
+/// scene, or the scene itself with a look. One per frame slot, so no frame waits
+/// for the one before it.
 struct Over {
     draw: PresentDraw,
+    look: Option<crate::look::Values>,
     /// What the slot's last frame read; kept until its fence is through.
     held: Option<(vk::ImageView, Arc<crate::image::Image>)>,
 }
@@ -432,7 +454,8 @@ impl Over {
         unsafe {
             crate::copy_backing::barrier(device, cmd, Stage::ALL_COMMANDS, Access::MEMORY_WRITE,
                 Stage::FRAGMENT_SHADER, Access::SHADER_SAMPLED_READ);
-            self.draw.record_draw(cmd, view, extent, vk::AttachmentLoadOp::LOAD);
+            let load = if self.look.is_some() { vk::AttachmentLoadOp::DONT_CARE } else { vk::AttachmentLoadOp::LOAD };
+            self.draw.record_draw(cmd, view, extent, load, self.look.as_ref());
         }
     }
 }
@@ -459,9 +482,12 @@ pub(crate) fn screen_now() -> &'static str {
 
 /// `WINDOW_AT_ONCE`: a picture for a window goes to the desktop when it is ready, and the
 /// desktop shows it with its own next one, whole. The driver has nothing to wait for.
-/// Over the whole monitor the pictures could be torn, so there it stays as it is.
-fn at_once(covers: bool) -> bool {
-    !covers && crate::live::on(crate::live::Id::WindowAtOnce)
+/// Over the whole monitor when exclusive, pictures could be torn, so there it stays FIFO.
+/// When `PRESENT_READY` is on and the screen is already shared with DWM (`screen_shared`),
+/// DWM composites fullscreen whole without tearing too, avoiding FIFO acquire/submit waits.
+fn at_once(covers: bool, screen_shared: bool) -> bool {
+    let shared_at_once = screen_shared && crate::live::on(crate::live::Id::PresentReady);
+    (!covers || shared_at_once) && crate::live::on(crate::live::Id::WindowAtOnce)
 }
 
 fn images_wanted() -> u32 {
@@ -538,11 +564,16 @@ pub(crate) struct Presenter {
     capture: frame_capture::PresentCapture,
     present_draw: Option<PresentDraw>,
     overs: [Option<Over>; 2],
+    looks: [Option<Over>; 2],
+    shots: [Option<crate::shot::Shot>; 2],
     /// Planes of the coming present that `VALUE_DIAG` asked for.
     pub(crate) planes_taken: Vec<(bool, Arc<crate::image::Image>)>,
     hud: Option<crate::hud::HudRenderer>,
     /// There while `FRAME_GEN` is on.
     frame_gen: Option<crate::frame_gen::FrameGen>,
+    /// Last core work timeline value seen at present, used by `PRESENT_READY`
+    /// to pace slightly ahead of frame completion without draining CPU-bound frames.
+    last_work_end: u64,
 }
 
 impl Presenter {
@@ -589,9 +620,12 @@ impl Presenter {
             capture: frame_capture::PresentCapture::default(),
             present_draw: None,
             overs: [None, None],
+            looks: [None, None],
+            shots: [None, None],
             planes_taken: Vec::new(),
             hud: None,
             frame_gen: None,
+            last_work_end: 0,
         };
         let family = out.gpu.family;
         ensure!(
@@ -669,10 +703,12 @@ impl Presenter {
     /// The frame generation shows its pictures in a window above the title's. Once the
     /// title covers its monitor (F11) the driver shows the title's pictures alone, without
     /// that window, unless it is told not to. `OLDWOLF_FRAME_GEN_FULL=0`: it is not told.
+    /// The same goes for a trainer with a window of its own.
     fn shares_screen(&self) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         self.gpu.full_screen_choice
             && (crate::live::on(crate::live::Id::ScreenShared)
+                || crate::trainer::has_window()
                 || crate::live::int(crate::live::Id::FrameGen) >= 2
                     && *ON.get_or_init(|| std::env::var_os("OLDWOLF_FRAME_GEN_FULL").is_none_or(|v| v != "0")))
     }
@@ -688,7 +724,7 @@ impl Presenter {
         if same_size
             && self.images_wanted == images_wanted()
             && self.screen_shared == self.shares_screen()
-            && self.at_once == at_once(self.covers_monitor())
+            && self.at_once == at_once(self.covers_monitor(), self.shares_screen())
         {
             return Ok(());
         }
@@ -796,13 +832,13 @@ impl Presenter {
                 .get_physical_device_surface_present_modes(physical, self.surface)?
         };
         let covers = self.covers_monitor();
-        self.at_once = at_once(covers);
+        self.screen_shared = self.shares_screen();
+        self.at_once = at_once(covers, self.screen_shared);
         let first = if self.at_once { vk::PresentModeKHR::IMMEDIATE } else { vk::PresentModeKHR::MAILBOX };
         let present_mode = [first, vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::FIFO]
             .into_iter()
             .find(|m| modes.contains(m))
             .context("surface present mode")?;
-        self.screen_shared = self.shares_screen();
         let screen_is = match (covers, self.screen_shared) {
             (false, _) => 1,
             (true, true) => 2,
@@ -906,6 +942,9 @@ impl Presenter {
             *self.pending_fence_wait.get_or_insert(Duration::ZERO) += wait_elapsed;
         }
         self.frames[slot_idx].pending = false;
+        if let Some(shot) = self.shots[slot_idx].take() {
+            shot.keep();
+        }
         unsafe {
             if hud_drew {
                 let mut times = [0u64; 4];
@@ -980,10 +1019,28 @@ impl Presenter {
     ) -> Result<()> {
         use vk::{AccessFlags2 as Access, PipelineStageFlags2 as Stage};
         let _watchdog = crate::title::watchdog::Wait::fence();
+        let present_ready = crate::live::on(crate::live::Id::PresentReady);
+        let work_end = if present_ready {
+            crate::guest::core_memory::last_work_value(&self.gpu)
+        } else {
+            0
+        };
+        let frame_batches = if present_ready && self.last_work_end != 0 {
+            work_end.saturating_sub(self.last_work_end)
+        } else {
+            0
+        };
+        if present_ready {
+            self.last_work_end = work_end;
+        }
         let frame_idx = self.frame_cursor;
         self.frame_cursor = (self.frame_cursor + 1) & 1;
         unsafe {
             self.finish_slot(frame_idx)?;
+            // The wait for our own last picture, as the one above but a frame later.
+            if crate::live::on(crate::live::Id::WindowPaced) && screen_now() != "alone" {
+                self.finish_slot(frame_idx ^ 1)?;
+            }
             self.switch_frame_gen()?;
         }
 
@@ -1089,10 +1146,16 @@ impl Presenter {
                 .frame_gen
                 .as_mut()
                 .and_then(|f| f.record(cmd, image, self.extent, self.format, hud_bounds));
-            let finished = match picture {
+            let mut finished = match picture {
                 Some(_) => vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 None => vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
             };
+            if self.swapchain_transfer_src {
+                self.shots[frame_idx] = crate::shot::Shot::record(&self.gpu, cmd, image, finished, self.extent, self.format);
+                if self.shots[frame_idx].is_some() {
+                    finished = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+                }
+            }
             device.cmd_write_timestamp2(cmd, Stage::ALL_COMMANDS, frame_queries, 1);
             let end = vk::ImageMemoryBarrier2::default()
                 .image(image)
@@ -1121,14 +1184,15 @@ impl Presenter {
             if let (Some(f), Some(p)) = (&self.frame_gen, &picture) {
                 signals[1] = signal.semaphore(f.copied()).value(p.value);
             }
-            let submission = crate::copy_backing::submit_infos(
-                &self.gpu,
-                &[vk::SubmitInfo2::default()
-                    .command_buffer_infos(&commands)
-                    .wait_semaphore_infos(&waits)
-                    .signal_semaphore_infos(&signals[..1 + usize::from(picture.is_some())])],
-                frame_fence,
-            );
+            let submit_info = [vk::SubmitInfo2::default()
+                .command_buffer_infos(&commands)
+                .wait_semaphore_infos(&waits)
+                .signal_semaphore_infos(&signals[..1 + usize::from(picture.is_some())])];
+            let submission = if present_ready {
+                crate::copy_backing::submit_present(&self.gpu, &submit_info, frame_fence)
+            } else {
+                crate::copy_backing::submit_infos(&self.gpu, &submit_info, frame_fence)
+            };
             if submission == Err(vk::Result::ERROR_DEVICE_LOST) {
                 self.gpu.faults.report("vkQueueSubmit2(present)", |out| {
                     let _ = writeln!(out, "present image={index} fence={:?}", frame_fence);
@@ -1161,8 +1225,33 @@ impl Presenter {
             self.frames[frame_idx].hud_cpu_us = hud_cpu_us;
             self.frames[frame_idx].index = index;
             self.frames[frame_idx].done = done;
+            // With `PRESENT_READY`, pace the main queue to ~87.5% of this frame's
+            // submitted batches (leaving ~12.5% in flight on the GPU). On CPU-bound
+            // frames that milestone is already finished (`0 ms` wait, zero slowdown);
+            // on GPU-bound or balanced frames the CPU wakes early enough to feed
+            // frame k+1 before the GPU goes idle, while bounding any WDDM waiting-bind
+            // drain to ~1.13x instead of a 2.0x double frame.
             if sync_after || !async_present() {
                 self.finish_slot(frame_idx)?;
+            } else if present_ready {
+                if frame_batches >= 2 {
+                    let margin = (frame_batches / 8).clamp(1, frame_batches - 1);
+                    let target = work_end - margin;
+                    match crate::guest::core_memory::wait_work_value(&self.gpu, target) {
+                        Ok(Some(waited)) => self.totals.submit_wait += waited,
+                        Ok(None) => {}
+                        Err(error) => {
+                            if error == vk::Result::ERROR_DEVICE_LOST {
+                                self.gpu.faults.report("vkWaitSemaphores(present_ready)", |out| {
+                                    let _ = writeln!(out, "target={target} work_end={work_end}");
+                                });
+                            }
+                            return Err(error).context("wait for frame work milestone");
+                        }
+                    }
+                } else if frame_batches == 1 {
+                    self.finish_slot(frame_idx)?;
+                }
             }
             result.context("Vulkan present")?;
             crate::hud::note_present();
@@ -1206,29 +1295,45 @@ impl Presenter {
     /// # Safety
     /// The source image stays resident and the caller owns the graphics queue.
     pub(crate) unsafe fn blit(&mut self, source: &crate::image::Image, diagnose: bool) -> Result<()> {
-        unsafe { self.blit_over(source, None, diagnose) }
+        unsafe { self.blit_over(source, None, None, diagnose) }
     }
 
-    /// The frame slot the next frame takes, ready to draw `over`.
+    /// What the frame slot of the next frame draws `image` with: over the scene, or
+    /// with `look` as the scene. Good until the slot's next turn.
     /// SAFETY: the caller owns the graphics queue.
-    unsafe fn prepare_over(&mut self, over: &Arc<crate::image::Image>) -> Result<usize> {
-        let (supported, filter) = source_supports_present_draw(&self.gpu, over, configured_present_filter());
-        ensure!(supported, "the second plane cannot be sampled | format={:?} usage={:?}", over.format, over.usage);
+    unsafe fn prepare_over(&mut self, image: &Arc<crate::image::Image>, look: Option<crate::look::Values>) -> Result<*const Over> {
+        let (supported, filter) = source_supports_present_draw(&self.gpu, image, configured_present_filter());
+        ensure!(supported, "the plane cannot be sampled | format={:?} usage={:?}", image.format, image.usage);
         let at = self.frame_cursor;
-        unsafe {
-            self.finish_slot(at)?;
-            if self.overs[at].as_ref().is_none_or(|o| o.draw.format != self.format || o.draw.filter != filter) {
-                self.overs[at] = None;
-                self.overs[at] = Some(Over {
-                    draw: PresentDraw::new(self.gpu.clone(), self.format, filter, true)?,
-                    held: None,
-                });
-            }
-            self.overs[at].as_mut().unwrap().hold(over)?;
+        unsafe { self.finish_slot(at)? };
+        let (slot, paint) = if look.is_some() { (&mut self.looks[at], Paint::Look) } else { (&mut self.overs[at], Paint::Over) };
+        if slot.as_ref().is_none_or(|o| o.draw.format != self.format || o.draw.filter != filter) {
+            *slot = None;
+            *slot = Some(Over { draw: PresentDraw::new(self.gpu.clone(), self.format, filter, paint)?, look, held: None });
         }
-        Ok(at)
+        let drawn = slot.as_mut().unwrap();
+        drawn.look = look;
+        unsafe { drawn.hold(image)? };
+        Ok(std::ptr::from_ref(drawn))
     }
 
+    /// The scene with the player's look (`LOOK_STYLE`). `None`: it is copied as it is,
+    /// also where it cannot be read as it has to be.
+    /// SAFETY: as [`Presenter::prepare_over`].
+    unsafe fn prepare_look(&mut self, scene: &Arc<crate::image::Image>) -> Option<*const Over> {
+        let look = crate::look::now([scene.extent.width, scene.extent.height])?;
+        // These two turn colours into light on the way, which the look does not expect.
+        let light = |f| matches!(f, vk::Format::R8G8B8A8_SRGB | vk::Format::B8G8R8A8_SRGB | vk::Format::R16G16B16A16_SFLOAT);
+        let drawn = if light(scene.format) || light(self.format) {
+            Err(anyhow::anyhow!("scene {:?}, window {:?}", scene.format, self.format))
+        } else {
+            unsafe { self.prepare_over(scene, Some(look)) }
+        };
+        static SAID: std::sync::Once = std::sync::Once::new();
+        drawn.inspect_err(|error| SAID.call_once(|| println!("oldwolf look | not drawn: {error:#}"))).ok()
+    }
+
+    /// `scene`: `source` once more if the player's look may go on it.
     /// `over`: the second plane, its colour already times its alpha, scaled to
     /// the window over the scene as the console's display does.
     ///
@@ -1237,17 +1342,19 @@ impl Presenter {
     pub(crate) unsafe fn blit_over(
         &mut self,
         source: &crate::image::Image,
+        scene: Option<&Arc<crate::image::Image>>,
         over: Option<&Arc<crate::image::Image>>,
         diagnose: bool,
     ) -> Result<()> {
         use vk::{AccessFlags2 as Access, PipelineStageFlags2 as Stage};
         unsafe { self.refresh_extent()? };
         let over = match over {
-            Some(over) => {
-                let at = unsafe { self.prepare_over(over)? };
-                self.overs[at].as_ref().map(std::ptr::from_ref)
-            }
+            Some(over) => Some(unsafe { self.prepare_over(over, None)? }),
             None => None,
+        };
+        let look = match scene {
+            Some(scene) if !diagnose && !frame_capture::active() => unsafe { self.prepare_look(scene) },
+            _ => None,
         };
         source.require_presentable(self.format)?;
         let gpu = self.gpu.clone();
@@ -1290,7 +1397,7 @@ impl Presenter {
                 .as_ref()
                 .is_none_or(|pd| pd.format != self.format || pd.filter != active_filter);
             if need_rebuild {
-                self.present_draw = Some(PresentDraw::new(gpu.clone(), self.format, active_filter, false)?);
+                self.present_draw = Some(PresentDraw::new(gpu.clone(), self.format, active_filter, Paint::Copy)?);
             }
             let view_info = vk::ImageViewCreateInfo::default()
                 .image(source.image)
@@ -1358,7 +1465,10 @@ impl Presenter {
                     .aspect_mask(vk::ImageAspectFlags::COLOR)
                     .layer_count(1);
 
-                if let Some(pd_ptr) = present_draw_ptr {
+                if let Some(look) = look {
+                    // SAFETY: `looks` is not touched before this call returns.
+                    (*look).record(cmd, view, size);
+                } else if let Some(pd_ptr) = present_draw_ptr {
                     // Opt-in native fullscreen sample/draw present path:
                     // 1) Optional diagnostic readback in GENERAL layout before sampling.
                     if sample.is_some() || capture_plan.present_buffer.is_some() {
@@ -1411,7 +1521,7 @@ impl Presenter {
 
                     // 3) Draw directly into the swapchain's COLOR_ATTACHMENT_OPTIMAL view.
                     let pd = &*pd_ptr;
-                    pd.record_draw(cmd, view, size, vk::AttachmentLoadOp::CLEAR);
+                    pd.record_draw(cmd, view, size, vk::AttachmentLoadOp::CLEAR, None);
 
                     if let Some(buffer) = capture_plan.swapchain_buffer {
                         frame_capture::PresentCapture::record_swapchain_after_draw_copy(
@@ -1433,7 +1543,7 @@ impl Presenter {
                             Stage::COLOR_ATTACHMENT_OUTPUT,
                             Access::COLOR_ATTACHMENT_READ | Access::COLOR_ATTACHMENT_WRITE,
                         );
-                        pd.record_draw(cmd, off_view, size, vk::AttachmentLoadOp::LOAD);
+                        pd.record_draw(cmd, off_view, size, vk::AttachmentLoadOp::LOAD, None);
                         frame_capture::PresentCapture::record_offscreen_readback(
                             device,
                             cmd,
@@ -1627,6 +1737,7 @@ impl Drop for Presenter {
             self.capture.release_buffers();
             self.present_draw = None;
             self.overs = [None, None];
+            self.looks = [None, None];
             self.destroy_swapchain();
             let device = &self.gpu.device;
             for slot in &self.frames {
@@ -1720,7 +1831,8 @@ mod tests {
         let (scene, over) = (image(4), image(8));
         let out = crate::memory::Buffer::new(&gpu, 64, crate::memory::Placement::Mapped).unwrap();
         let mut second = Over {
-            draw: PresentDraw::new(gpu.clone(), scene.format, PresentFilter::Linear, true).unwrap(),
+            draw: PresentDraw::new(gpu.clone(), scene.format, PresentFilter::Linear, Paint::Over).unwrap(),
+            look: None,
             held: None,
         };
         let d = &gpu.device;
@@ -1760,6 +1872,104 @@ mod tests {
                 }
             }
             d.destroy_fence(fence, None);
+            d.destroy_command_pool(pool, None);
+            d.destroy_image_view(view, None);
+        }
+    }
+
+    /// Each look on the card. With `OLDWOLF_LOOK_SHOTS`=folder `scene.rgba` there
+    /// (1920x1080) is the picture, and `look-<n>.rgba` and the times come out.
+    #[test]
+    fn gpu_a_look_goes_on_the_scene() {
+        use vk::{AccessFlags2 as Access, ImageLayout as Layout, PipelineStageFlags2 as Stage};
+        let gpu = Gpu::open().expect("Vulkan device");
+        let dir = std::env::var_os("OLDWOLF_LOOK_SHOTS").map(std::path::PathBuf::from);
+        let (w, h) = if dir.is_some() { (1920u32, 1080u32) } else { (64, 36) };
+        let bytes = (w * h * 4) as usize;
+        let picture = dir.as_ref().map_or_else(|| [90u8, 120, 60, 255].repeat(bytes / 4), |d| std::fs::read(d.join("scene.rgba")).unwrap());
+        let extent = vk::Extent3D { width: w, height: h, depth: 1 };
+        let image = || Arc::new(crate::image::Image::new(&gpu, 28, vk::ImageType::TYPE_2D, extent, 1, 1, 1).unwrap());
+        let (scene, target) = (image(), image());
+        let buffer = || crate::memory::Buffer::new(&gpu, bytes as u64, crate::memory::Placement::Mapped).unwrap();
+        let (from, out) = (buffer(), buffer());
+        let mut drawn = Over {
+            draw: PresentDraw::new(gpu.clone(), target.format, PresentFilter::Linear, Paint::Look).unwrap(),
+            look: None,
+            held: None,
+        };
+        let d = &gpu.device;
+        let set = |id, v| crate::live::set_for_test(id, v);
+        unsafe {
+            from.mapping().unwrap().as_ptr().cast::<u8>().copy_from_nonoverlapping(picture.as_ptr(), bytes);
+            drawn.hold(&scene).unwrap();
+            let view = d.create_image_view(&vk::ImageViewCreateInfo::default().image(target.image)
+                .view_type(vk::ImageViewType::TYPE_2D).format(target.format).subresource_range(color_range()), None).unwrap();
+            let pool = d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family), None).unwrap();
+            let times = d.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(4), None).unwrap();
+            let tick = gpu.instance.get_physical_device_properties(gpu.physical).limits.timestamp_period;
+            let layer = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+            let whole = [vk::BufferImageCopy::default().image_subresource(layer).image_extent(extent)];
+            for style in 0..6 {
+                set(crate::live::Id::LookStyle, style);
+                drawn.look = crate::look::now([w, h]);
+                assert_eq!(drawn.look.is_some(), style != 0);
+                let Some(look) = drawn.look else { continue };
+                let cmd = d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).unwrap()[0];
+                d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default()).unwrap();
+                d.cmd_reset_query_pool(cmd, times, 0, 4);
+                // `Image` gives both their first layout here.
+                scene.clear(cmd, [0.0; 4], false);
+                target.clear(cmd, [0.0; 4], false);
+                let all = |from, to| crate::copy_backing::barrier(d, cmd, Stage::ALL_COMMANDS, from, Stage::ALL_COMMANDS, to);
+                all(Access::MEMORY_WRITE, Access::MEMORY_WRITE);
+                d.cmd_copy_buffer_to_image(cmd, from.handle, scene.image, Layout::GENERAL, &whole);
+                let turn = |from, to| {
+                    let barrier = [vk::ImageMemoryBarrier2::default().image(target.image).subresource_range(color_range())
+                        .old_layout(from).new_layout(to)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .src_stage_mask(Stage::ALL_COMMANDS).src_access_mask(Access::MEMORY_WRITE)
+                        .dst_stage_mask(Stage::ALL_COMMANDS).dst_access_mask(Access::MEMORY_READ | Access::MEMORY_WRITE)];
+                    d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&barrier));
+                };
+                turn(Layout::GENERAL, Layout::COLOR_ATTACHMENT_OPTIMAL);
+                d.cmd_write_timestamp2(cmd, Stage::ALL_COMMANDS, times, 0);
+                // Many, so that the card is at its full clock; then the copy they take the place of.
+                let rounds = if dir.is_some() { 200 } else { 1 };
+                for _ in 0..rounds {
+                    drawn.record(cmd, view, vk::Extent2D { width: w, height: h });
+                    all(Access::MEMORY_WRITE, Access::MEMORY_READ | Access::MEMORY_WRITE);
+                }
+                d.cmd_write_timestamp2(cmd, Stage::ALL_COMMANDS, times, 1);
+                turn(Layout::COLOR_ATTACHMENT_OPTIMAL, Layout::GENERAL);
+                d.cmd_copy_image_to_buffer(cmd, target.image, Layout::GENERAL, out.handle, &whole);
+                crate::copy_backing::barrier(d, cmd, Stage::COPY, Access::TRANSFER_WRITE, Stage::HOST, Access::HOST_READ);
+                let corner = [vk::Offset3D::default(), vk::Offset3D { x: w as i32, y: h as i32, z: 1 }];
+                let copy = [vk::ImageBlit::default().src_subresource(layer).dst_subresource(layer).src_offsets(corner).dst_offsets(corner)];
+                all(Access::MEMORY_WRITE, Access::MEMORY_WRITE);
+                d.cmd_write_timestamp2(cmd, Stage::ALL_COMMANDS, times, 2);
+                for _ in 0..rounds {
+                    d.cmd_blit_image(cmd, scene.image, Layout::GENERAL, target.image, Layout::GENERAL, &copy, vk::Filter::NEAREST);
+                    all(Access::MEMORY_WRITE, Access::MEMORY_READ | Access::MEMORY_WRITE);
+                }
+                d.cmd_write_timestamp2(cmd, Stage::ALL_COMMANDS, times, 3);
+                d.end_command_buffer(cmd).unwrap();
+                let fence = d.create_fence(&vk::FenceCreateInfo::default(), None).unwrap();
+                crate::copy_backing::submit(&gpu, &[vk::CommandBufferSubmitInfo::default().command_buffer(cmd)], fence).unwrap();
+                d.wait_for_fences(&[fence], true, 5_000_000_000).unwrap();
+                d.destroy_fence(fence, None);
+                let mut at = [0u64; 4];
+                d.get_query_pool_results(times, 0, &mut at, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT).unwrap();
+                let ms = |i: usize| (at[i + 1] - at[i]) as f32 * tick / 1e6 / rounds as f32;
+                println!("look {style}: {:.3} ms, the copy {:.3} ms at {w}x{h}", ms(0), ms(2));
+                let got = std::slice::from_raw_parts(out.mapping().unwrap().as_ptr().cast::<u8>(), bytes);
+                if let Some(dir) = &dir {
+                    std::fs::write(dir.join(format!("look-{style}.rgba")), got).unwrap();
+                }
+                let middle = &got[(h as usize / 2 * w as usize + w as usize / 2) * 4..][..4];
+                assert!(dir.is_some() || middle[3] == 255 && middle[..3] != picture[..3] && middle[1] > 60 && middle[1] < 200, "{style} {middle:?} {look:?}");
+            }
+            set(crate::live::Id::LookStyle, 0);
+            d.destroy_query_pool(times, None);
             d.destroy_command_pool(pool, None);
             d.destroy_image_view(view, None);
         }

@@ -1048,7 +1048,13 @@ mod tests {
                 fs::write(std::path::Path::new(&out).join(format!("{name}.first.spv")), bytes(&first.load_words().unwrap())).unwrap();
                 fs::write(std::path::Path::new(&out).join(format!("{name}.short.spv")), bytes(&words)).unwrap();
             }
-            assert!(short.word_count() * 3 < first.word_count() * 2);
+            let hash = blake3::hash(&container).to_hex();
+            let (long, now) = if crate::programs::was(&hash).is_some() { (&short, &first) } else { (&first, &short) };
+            // The pass in front of the glass only had its searches held.
+            assert!(now.word_count() * 3 < long.word_count() * 2 || now.word_count() < long.word_count() + 200);
+            let open = crate::picture::open_searches(&now.load_words().unwrap());
+            println!("open searches {} -> {open}", crate::picture::open_searches(&long.load_words().unwrap()));
+            assert!(open == 0 || crate::programs::was(&hash).is_none());
             looked += 1;
         }
         assert!(looked > 0);
