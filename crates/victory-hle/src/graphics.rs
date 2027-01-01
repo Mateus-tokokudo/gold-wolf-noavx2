@@ -8,11 +8,19 @@ pub(crate) use victory_gpu::title_memory_reading;
 #[cfg(all(windows, feature = "legacy-graphics"))]
 pub(crate) use victory_gpu::{
     denormals_on, dstorage_file_reads_on, kernel_will_write, kernel_writing, priority_boost_on,
-    ram_census, title_memory_allocated, title_memory_freed,
+    ram_census, title_memory_freed,
     title_memory_remapped, title_memory_remapping, title_memory_section,
     title_memory_section_gone, title_memory_splitting, title_memory_unmapping, title_memory_view,
     title_memory_written,
 };
+// The legacy watch only needs the range: what was known of holes there is
+// asked again, committed or not. The Old Wolf backend also records whether
+// the allocation committed and the protection asked for, so the shared
+// call site passes both and this adapter drops them.
+#[cfg(all(windows, feature = "legacy-graphics"))]
+pub(crate) fn title_memory_allocated(address: usize, size: usize, _committed: bool, _flags: u32) {
+    victory_gpu::title_memory_allocated(address, size);
+}
 #[cfg(all(windows, feature = "legacy-graphics"))]
 pub(crate) fn title_memory_reserved(_: usize, _: usize) {}
 #[cfg(all(windows, feature = "legacy-graphics"))]
