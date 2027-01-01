@@ -430,7 +430,7 @@ public partial class MainWindow : Window
     {
         var live = LiveSettingsService.Read(_paths.LiveFilePath);
         string hudMode = NormalizeHudMode(_settings.HudMode);
-        bool trainerOn = _settings.TrainerEnabled;
+        string trainer = !_settings.TrainerEnabled ? "off" : _settings.OldTrainer ? "old" : "kerosene";
         bool gameRunning = _session.IsRunning && !_inPrepareFlow;
 
         _loadingGameSettings = true;
@@ -473,8 +473,8 @@ public partial class MainWindow : Window
                 hudMode);
 
             PopulateCombo(GameTrainerCombo,
-                [(false, Loc.T("Off")), (true, Loc.T("On"))],
-                trainerOn);
+                [("off", Loc.T("Off")), ("kerosene", "Kerosene"), ("old", Loc.T("Old trainer"))],
+                trainer);
 
             PopulateCombo(GameHddCombo,
                 [
@@ -1101,6 +1101,8 @@ public partial class MainWindow : Window
             if (_settings.TrainerEnabled)
             {
                 env["OLDWOLF_TRAINER"] = "1";
+                env["OLDWOLF_TRAINER_MENU"] = _settings.OldTrainer ? "shvi" : "";
+                PrepareKerosene();
             }
             else
             {
@@ -1501,13 +1503,33 @@ public partial class MainWindow : Window
 
     private void GameTrainerCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_initializing || _loadingGameSettings || GameTrainerCombo.SelectedItem is not ComboBoxItem { Tag: bool enabled })
+        if (_initializing || _loadingGameSettings || GameTrainerCombo.SelectedItem is not ComboBoxItem { Tag: string trainer })
         {
             return;
         }
 
-        _settings.TrainerEnabled = enabled;
+        _settings.TrainerEnabled = trainer != "off";
+        _settings.OldTrainer = trainer == "old";
         _settings.Save(_paths.SettingsPath);
+    }
+
+    /// Kerosene's first settings: F4 as in our texts, F3 left to our own display, and no look for
+    /// updates. Only where it has none, so that the player's own stay through an update of ours.
+    private void PrepareKerosene()
+    {
+        try
+        {
+            string dir = Path.Combine(_paths.EngineDir, "trainer", "kerosene", "Kerosene");
+            string file = Path.Combine(dir, "settings.ini");
+            if (Directory.Exists(dir) && !File.Exists(file))
+            {
+                File.WriteAllText(file, "menu_key=F4\nghost_key=none\nupdate_check=0\n");
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // It starts with its own keys then.
+        }
     }
 
     private void GameHddCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -1562,6 +1584,7 @@ public partial class MainWindow : Window
         LiveSettingsService.WriteAllDefaults(_paths.LiveFilePath);
         _settings.HudMode = "off";
         _settings.TrainerEnabled = false;
+        _settings.OldTrainer = false;
         _settings.HddMode = "auto";
         _settings.SsdCopyGb = 0;
         SsdCopyService.Delete(_paths);

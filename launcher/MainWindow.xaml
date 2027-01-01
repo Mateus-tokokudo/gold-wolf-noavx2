@@ -873,7 +873,7 @@
                                     <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
                                         <TextBlock Text="Trainer" FontSize="13" FontWeight="SemiBold"
                                                    Foreground="{StaticResource TextPrimaryBrush}"/>
-                                        <TextBlock Text="In-game trainer menu for spawning vehicles, weather and teleport."
+                                        <TextBlock Text="In-game menu for vehicles, weather and teleport. F4 opens Kerosene, made by ACDevkit."
                                                    FontSize="12" Foreground="{StaticResource TextSecondaryBrush}"
                                                    TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
                                     </StackPanel>

@@ -19,6 +19,8 @@ public sealed class LauncherSettings
     // Launcher-only game start switches (written to process env on Play, never live.txt).
     public string HudMode { get; set; } = "off"; // "off", "compact", "full"
     public bool TrainerEnabled { get; set; }
+    // The small trainer of 0.1.5 and before instead of Kerosene.
+    public bool OldTrainer { get; set; }
 
     // Hard drive mode: "auto" follows the drive the game is on, "on" and "off" are the player's word.
     public string HddMode { get; set; } = "auto";

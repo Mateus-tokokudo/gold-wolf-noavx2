@@ -721,7 +721,7 @@ try
 
     string profilePath = Path.Combine(pkgDir, "engine", "profile.json");
     string origProfile = File.ReadAllText(profilePath);
-    File.WriteAllText(profilePath, origProfile.Replace("\"0.1.5\"", "\"0.2.0\""));
+    File.WriteAllText(profilePath, origProfile.Replace("\"0.1.6\"", "\"0.2.0\""));
     CheckHomeAlertCase("T15 Engine version changed", "engine changed", new(), true);
 
     File.WriteAllText(profilePath, "{ invalid json");

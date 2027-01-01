@@ -1,5 +1,5 @@
 {
-  "version": "0.1.5",
+  "version": "0.1.6",
   "prepare": [
     [
       "precompile",
@@ -215,6 +215,9 @@
     "OLDWOLF_SYNC_ELIDE_DISJOINT": "1",
     "OLDWOLF_CORE2_STORES_MODE": "5",
     "OLDWOLF_MESH_CACHE_MIB": "768",
+    "OLDWOLF_DEPTH_UAV_DIRECT": "1",
+    "OLDWOLF_DRAW_TABLES_AT_ONCE": "1",
+    "OLDWOLF_PRESENT_READY": "1",
     "OLDWOLF_MESH_COUNT_LANES": "1",
     "OLDWOLF_MESH_PREP_SHORT": "1",
     "OLDWOLF_MESH_STATS": "0",
