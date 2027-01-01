@@ -94,9 +94,19 @@ jobs:
         shell: pwsh
         run: cargo test --release -p victory-loader --target x86_64-pc-windows-msvc
 
-      - name: Build oldwolf.exe + victory.exe (release, ivybridge)
+      # Builds SEPARADOS de proposito: oldwolf usa victory-hle sem a feature
+      # legacy-graphics (default-features = false) e victory usa com ela.
+      # Num unico `cargo build -p oldwolf -p victory` o Cargo unifica as
+      # features, liga legacy-graphics tambem pro oldwolf, os simbolos
+      # cfg(not(legacy-graphics)) de oldwolf_graphics somem e o bin oldwolf
+      # quebra com 26x E0425. Nao juntar os dois comandos.
+      - name: Build oldwolf.exe (release, ivybridge)
         shell: pwsh
-        run: cargo build --release -p oldwolf -p victory --target x86_64-pc-windows-msvc
+        run: cargo build --release -p oldwolf --target x86_64-pc-windows-msvc
+
+      - name: Build victory.exe (release, ivybridge)
+        shell: pwsh
+        run: cargo build --release -p victory --target x86_64-pc-windows-msvc
 
       - name: Setup .NET 8 (launcher GoldWolf.exe)
         uses: actions/setup-dotnet@v4
