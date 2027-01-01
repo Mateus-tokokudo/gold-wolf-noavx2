@@ -1,0 +1,150 @@
+# Build do Gold Wolf sem AVX2 (Ivy Bridge / Xeon E5 v2) para Windows x64.
+#
+# IMPORTANTE: este arquivo fica em ci/ porque o app do GitHub nao tem
+# permissao para escrever em .github/workflows/. NENHUM build roda ate
+# voce mover este arquivo para .github/workflows/build-windows-ivybridge.yml
+# (na main, depois do merge) e rodar o workflow manualmente (workflow_dispatch)
+# ou dar push em main mexendo nos caminhos abaixo.
+#
+# O runtime e compilado com target-cpu=ivybridge (.cargo/config.toml),
+# entao oldwolf.exe/victory.exe nao emitem AVX2/FMA/BMI2. O codigo AVX2 do
+# titulo e traduzido em tempo de execucao pelo ivy_bridge (victory-loader).
+#
+# Linux: nao ha build nativo. O Gold Wolf e Windows (Vulkan via Win32/WPF);
+# no Nobara/Linux o caminho e rodar este mesmo pacote win64 via Proton/Wine
+# (ver docs/IVYBRIDGE.md). Por isso nao ha job Linux aqui.
+name: Build Windows (no AVX2 / Ivy Bridge)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "apps/**"
+      - "crates/**"
+      - "launcher/**"
+      - "xtask/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".cargo/**"
+      - ".github/workflows/build-windows-ivybridge.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-windows-ivybridge-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Mostrar toolchain
+        shell: pwsh
+        run: |
+          rustup show
+          cargo --version
+          rustc --version
+
+      - name: Cache do Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-goldwolf-ivybridge-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-goldwolf-ivybridge-
+
+      # dxc.exe 1.9 (build.rs do oldwolf compila os .hlsl para SPIR-V).
+      # Baixa o asset dxc_*.zip da release mais recente do
+      # microsoft/DirectXShaderCompiler pela API do GitHub.
+      - name: Baixar dxc.exe
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; 'User-Agent' = 'gold-wolf-ci' }
+          $rel = Invoke-RestMethod -Headers $headers -Uri 'https://api.github.com/repos/microsoft/DirectXShaderCompiler/releases/latest'
+          Write-Host "DXC release: $($rel.tag_name)"
+          $asset = $rel.assets | Where-Object { $_.name -match '^dxc_.*\.zip$' } | Select-Object -First 1
+          if (-not $asset) { throw "asset dxc_*.zip nao encontrado na release $($rel.tag_name)" }
+          Invoke-WebRequest -Headers $headers -Uri $asset.browser_download_url -OutFile dxc.zip
+          Expand-Archive dxc.zip -DestinationPath dxc -Force
+          $dxc = Get-ChildItem dxc -Recurse -Filter dxc.exe | Where-Object { $_.FullName -match 'x64' } | Select-Object -First 1
+          if (-not $dxc) { throw 'dxc.exe (x64) nao encontrado no zip' }
+          Write-Host "dxc: $($dxc.FullName)"
+          & $dxc.FullName --version
+          "OLDWOLF_DXC=$($dxc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      # Testes do tradutor (native_exec_*, ud2_traps) + loader.
+      - name: Testes victory-loader (tradutor Ivy Bridge)
+        shell: pwsh
+        run: cargo test --release -p victory-loader --target x86_64-pc-windows-msvc
+
+      # Builds SEPARADOS de proposito: oldwolf usa victory-hle sem a feature
+      # legacy-graphics (default-features = false) e victory usa com ela.
+      # Num unico `cargo build -p oldwolf -p victory` o Cargo unifica as
+      # features, liga legacy-graphics tambem pro oldwolf, os simbolos
+      # cfg(not(legacy-graphics)) de oldwolf_graphics somem e o bin oldwolf
+      # quebra com 26x E0425. Nao juntar os dois comandos.
+      - name: Build oldwolf.exe (release, ivybridge)
+        shell: pwsh
+        run: cargo build --release -p oldwolf --target x86_64-pc-windows-msvc
+
+      - name: Build victory.exe (release, ivybridge)
+        shell: pwsh
+        run: cargo build --release -p victory --target x86_64-pc-windows-msvc
+
+      - name: Setup .NET 8 (launcher GoldWolf.exe)
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      # Empacota no layout oficial: GoldWolf.exe + engine/oldwolf.exe
+      # (+ profile.json, lists, trainer) e gera GoldWolf-win-x64.zip.
+      - name: Empacotar (launcher/package.ps1)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $engine = 'target/x86_64-pc-windows-msvc/release/oldwolf.exe'
+          if (-not (Test-Path $engine)) { throw "oldwolf.exe nao encontrado em $engine" }
+          .\launcher\package.ps1 -EngineExe (Resolve-Path $engine) -Out "$PWD\dist\GoldWolf" -Zip
+          Copy-Item 'target/x86_64-pc-windows-msvc/release/victory.exe' 'dist/victory.exe'
+          Copy-Item 'docs/IVYBRIDGE.md' 'dist/IVYBRIDGE.md'
+          @"
+          Gold Wolf sem AVX2 (Ivy Bridge) - build automatico (GitHub Actions)
+          Commit: $env:GITHUB_SHA
+          Runtime compilado com target-cpu=ivybridge; tradutor ivy_bridge
+          ligado por padrao (GOLDWOLF_IVY_BRIDGE=0 desliga).
+          Extraia o GoldWolf-win-x64.zip numa pasta vazia no SSD, abra o
+          GoldWolf.exe, escolha a pasta do jogo, Prepare shaders, Play.
+          Sem AVX2 o aviso de CPU no launcher e so aviso, nao bloqueio.
+          RAM: upstream recomenda 32 GB; 20 GB pode apertar (qualidade
+          Potato / render 50% se travar). Linux/Nobara: Proton, ver IVYBRIDGE.md.
+          "@ | Set-Content 'dist/LEIA-ME-BUILD.txt' -Encoding UTF8
+          Get-ChildItem dist
+
+      - name: Upload do artefato
+        uses: actions/upload-artifact@v4
+        with:
+          name: gold-wolf-noavx2-${{ github.sha }}
+          path: |
+            dist/GoldWolf-win-x64.zip
+            dist/victory.exe
+            dist/IVYBRIDGE.md
+            dist/LEIA-ME-BUILD.txt
+          if-no-files-found: error
+          retention-days: 30
