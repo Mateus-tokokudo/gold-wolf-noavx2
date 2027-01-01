@@ -22,6 +22,10 @@ public sealed class EngineProfile
     [JsonPropertyName("env_ram16")]
     public Dictionary<string, string> EnvRam16 { get; set; } = [];
 
+    /// <summary>For a game folder on a hard drive: its one head reads one thing at a time.</summary>
+    [JsonPropertyName("env_hdd")]
+    public Dictionary<string, string> EnvHdd { get; set; } = [];
+
     public IReadOnlyList<string> ExpandArguments(IReadOnlyList<string> templateArgs, PackagePaths paths, string gameFolder)
     {
         var result = new List<string>(templateArgs.Count);
@@ -33,7 +37,7 @@ public sealed class EngineProfile
         return result;
     }
 
-    public Dictionary<string, string> BuildEnvironment(PackagePaths paths, string gameFolder, bool under24GbRam)
+    public Dictionary<string, string> BuildEnvironment(PackagePaths paths, string gameFolder, bool under24GbRam, bool gameOnHdd = false)
     {
         var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (Env is not null)
@@ -59,6 +63,26 @@ public sealed class EngineProfile
         if (under24GbRam && EnvRam16 is not null)
         {
             foreach (var (key, value) in EnvRam16)
+            {
+                if (string.IsNullOrWhiteSpace(key))
+                {
+                    continue;
+                }
+
+                string raw = value ?? string.Empty;
+                string expanded = ExpandTokens(raw, paths, gameFolder);
+                if (IsMissingOptionalEngineFile(raw, expanded))
+                {
+                    continue;
+                }
+
+                map[key] = expanded;
+            }
+        }
+
+        if (gameOnHdd && EnvHdd is not null)
+        {
+            foreach (var (key, value) in EnvHdd)
             {
                 if (string.IsNullOrWhiteSpace(key))
                 {
@@ -163,6 +187,7 @@ public static class EngineProfileLoader
             profile.Prepare ??= [];
             profile.Env ??= [];
             profile.EnvRam16 ??= [];
+            profile.EnvHdd ??= [];
             foreach (var step in profile.Prepare)
             {
                 if (step is null || step.Count == 0 || step.Any(string.IsNullOrWhiteSpace))

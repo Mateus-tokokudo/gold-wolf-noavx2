@@ -404,5 +404,8 @@
     "OLDWOLF_LOW_RAM": "1",
     "OLDWOLF_TITLE_POOL_MB": "3072",
     "OLDWOLF_LOADS_KEPT": "0"
+  },
+  "env_hdd": {
+    "VICTORY_DSTORAGE_FILE_READS": "1"
   }
 }

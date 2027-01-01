@@ -762,6 +762,7 @@ internal static class HeadlessRound5Tests
             var profValid = EngineProfileLoader.Load(paths);
             var envRam16 = profValid.Profile?.BuildEnvironment(paths, gameDir, under24GbRam: true);
             var envRam32 = profValid.Profile?.BuildEnvironment(paths, gameDir, under24GbRam: false);
+            var envHdd = profValid.Profile?.BuildEnvironment(paths, gameDir, under24GbRam: false, gameOnHdd: true);
             File.WriteAllText(paths.ProfileJsonPath, "{ broken");
             var profBroken = EngineProfileLoader.Load(paths);
             File.Delete(paths.ProfileJsonPath);
@@ -770,6 +771,7 @@ internal static class HeadlessRound5Tests
             bool profOk = profValid.IsOk
                 && envRam16 is not null && envRam16.ContainsKey("OLDWOLF_LOW_RAM")
                 && envRam32 is not null && !envRam32.ContainsKey("OLDWOLF_LOW_RAM")
+                && envHdd is not null && envHdd.Count >= envRam32.Count
                 && !profBroken.IsOk && (profBroken.ErrorDetail?.Contains("not valid JSON", StringComparison.OrdinalIgnoreCase) ?? false)
                 && !profMissing.IsOk && (profMissing.ErrorDetail?.Contains("not found", StringComparison.OrdinalIgnoreCase) ?? false);
             if (profOk) Pass("R6 EngineProfileLoader + env_ram16", "Valid profile, OLDWOLF_LOW_RAM gating, broken JSON & missing file errors verified");

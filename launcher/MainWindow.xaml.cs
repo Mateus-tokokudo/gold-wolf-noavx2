@@ -899,7 +899,7 @@ public partial class MainWindow : Window
         UpdatePrepareButtons(running: true);
 
         var args = profile.ExpandArguments(profile.Prepare[stepIndex], _paths, _settings.GameFolder);
-        var env = profile.BuildEnvironment(_paths, _settings.GameFolder, _hardware.Under24GbRam);
+        var env = profile.BuildEnvironment(_paths, _settings.GameFolder, _hardware.Under24GbRam, _hardware.GameOnHdd == true);
         var startErr = _session.Start(_paths.EngineExePath, _paths.EngineDir, args, env, _paths.LogsDir, isPrepare: true);
         if (startErr is not null)
         {
@@ -1056,7 +1056,7 @@ public partial class MainWindow : Window
 
             var profile = _profileResult.Profile!;
             var args = profile.ExpandArguments(profile.Play, _paths, _settings.GameFolder);
-            var env = profile.BuildEnvironment(_paths, _settings.GameFolder, _hardware.Under24GbRam);
+            var env = profile.BuildEnvironment(_paths, _settings.GameFolder, _hardware.Under24GbRam, _hardware.GameOnHdd == true);
             var live = LiveSettingsService.Read(_paths.LiveFilePath) with { Upscaler = _settings.TitleUpscaler ? 0 : 1 };
             if (LiveSettingsService.NeedsRenderRoom(live.RenderScale))
             {
