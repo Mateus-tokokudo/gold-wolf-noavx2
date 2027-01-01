@@ -763,6 +763,7 @@ internal static class HeadlessRound5Tests
             var profValid = EngineProfileLoader.Load(paths);
             var envRam16 = profValid.Profile?.BuildEnvironment(paths, gameDir, under24GbRam: true);
             var envRam32 = profValid.Profile?.BuildEnvironment(paths, gameDir, under24GbRam: false);
+            var envRam8 = profValid.Profile?.BuildEnvironment(paths, gameDir, under24GbRam: true, under12GbRam: true);
             var envHdd = profValid.Profile?.BuildEnvironment(paths, gameDir, under24GbRam: false, gameOnHdd: true);
             File.WriteAllText(paths.ProfileJsonPath, "{ broken");
             var profBroken = EngineProfileLoader.Load(paths);
@@ -772,6 +773,7 @@ internal static class HeadlessRound5Tests
             bool profOk = profValid.IsOk
                 && envRam16 is not null && envRam16.ContainsKey("OLDWOLF_LOW_RAM")
                 && envRam32 is not null && !envRam32.ContainsKey("OLDWOLF_LOW_RAM")
+                && envRam8?.GetValueOrDefault("OLDWOLF_TITLE_POOL_MB") == "2048" && envRam16.GetValueOrDefault("OLDWOLF_TITLE_POOL_MB") == "3072"
                 && envHdd is not null && envHdd.GetValueOrDefault("VICTORY_HDD_MODE") == "1"
                 && !envRam32.ContainsKey("VICTORY_HDD_MODE")
                 && new LauncherSettings().UseHddMode(true) && !new LauncherSettings().UseHddMode(null)
@@ -780,6 +782,27 @@ internal static class HeadlessRound5Tests
                 && !profMissing.IsOk && (profMissing.ErrorDetail?.Contains("not found", StringComparison.OrdinalIgnoreCase) ?? false);
             if (profOk) Pass("R6 EngineProfileLoader + env_ram16", "Valid profile, OLDWOLF_LOW_RAM gating, broken JSON & missing file errors verified");
             else Fail("R6 EngineProfileLoader + env_ram16", "Profile check failed");
+
+            // R6b: the copy on an SSD: nobody has it who did not ask, it keeps room free, and Off takes it away.
+            string copyDir = SsdCopyService.FolderOf(paths);
+            Directory.CreateDirectory(copyDir);
+            File.WriteAllText(Path.Combine(copyDir, "hdd-copy.bin"), "x");
+            File.WriteAllText(Path.Combine(copyDir, "mine.txt"), "x");
+            var copyOff = new Dictionary<string, string>();
+            var copyOn = new Dictionary<string, string>();
+            SsdCopyService.Apply(copyOff, paths, new LauncherSettings().SsdCopyGb, offered: true);
+            SsdCopyService.Apply(copyOff, paths, 20, offered: false);
+            SsdCopyService.Apply(copyOn, paths, 20, offered: true);
+            bool copyOk = copyOff.Count == 0
+                && copyOn.GetValueOrDefault("OLDWOLF_SSD_COPY_GB") == "20" && copyOn.GetValueOrDefault("OLDWOLF_SSD_COPY_DIR") == copyDir
+                && SsdCopyService.IsOffered(true, false) && !SsdCopyService.IsOffered(false, false)
+                && !SsdCopyService.IsOffered(true, true) && !SsdCopyService.IsOffered(true, null)
+                && SsdCopyService.SizesThatFit(29, 0).SequenceEqual([0]) && SsdCopyService.SizesThatFit(45, 0).SequenceEqual([0, 10, 20])
+                && SsdCopyService.SizesThatFit(25, 20).SequenceEqual([0, 10, 20]) && LauncherSettings.NormalizeSsdCopy(999) == 0
+                && SsdCopyService.Delete(paths) && !File.Exists(Path.Combine(copyDir, "hdd-copy.bin")) && File.Exists(Path.Combine(copyDir, "mine.txt"));
+            File.Delete(Path.Combine(copyDir, "mine.txt"));
+            if (copyOk) Pass("R6b SSD copy", "Off unless picked, 20 GB stay free, Off deletes only its own files");
+            else Fail("R6b SSD copy", "SSD copy check failed");
 
             // R7: GameFolderValidator (valid, wrong folder, missing folder, unplugged drive)
             string wrongDir = Path.Combine(testBase, "Yanlış Klasör");

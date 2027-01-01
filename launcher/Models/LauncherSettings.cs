@@ -38,6 +38,13 @@ public sealed class LauncherSettings
         _ => gameOnHdd == true,
     };
 
+    // GB on the SSD for a copy of what is read from the hard drive; 0: none. Only the player turns it on.
+    public int SsdCopyGb { get; set; }
+
+    public static readonly int[] SsdCopySizes = [0, 10, 20, 40];
+
+    public static int NormalizeSsdCopy(int gb) => SsdCopySizes.Contains(gb) ? gb : 0;
+
     // The title's own upscaler instead of FSR (red glow over people), picked here by the player for
     // a PC where the game does not start with FSR. live.txt alone does not say who picked it: the
     // presets of the in-game menu write UPSCALER=0 too.

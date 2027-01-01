@@ -483,6 +483,7 @@ public partial class MainWindow : Window
                     ("off", Loc.T("Off")),
                 ],
                 LauncherSettings.NormalizeHddMode(_settings.HddMode));
+            LoadSsdCopyIntoUi();
 
             SettingsGameRunningNotice.Visibility = gameRunning ? Visibility.Visible : Visibility.Collapsed;
         }
@@ -907,7 +908,7 @@ public partial class MainWindow : Window
         UpdatePrepareButtons(running: true);
 
         var args = profile.ExpandArguments(profile.Prepare[stepIndex], _paths, _settings.GameFolder);
-        var env = profile.BuildEnvironment(_paths, _settings.GameFolder, _hardware.Under24GbRam, _settings.UseHddMode(_hardware.GameOnHdd));
+        var env = profile.BuildEnvironment(_paths, _settings.GameFolder, _hardware.Under24GbRam, _settings.UseHddMode(_hardware.GameOnHdd), _hardware.RamGb is > 0 and < 12);
         var startErr = _session.Start(_paths.EngineExePath, _paths.EngineDir, args, env, _paths.LogsDir, isPrepare: true);
         if (startErr is not null)
         {
@@ -1064,7 +1065,13 @@ public partial class MainWindow : Window
 
             var profile = _profileResult.Profile!;
             var args = profile.ExpandArguments(profile.Play, _paths, _settings.GameFolder);
-            var env = profile.BuildEnvironment(_paths, _settings.GameFolder, _hardware.Under24GbRam, _settings.UseHddMode(_hardware.GameOnHdd));
+            var env = profile.BuildEnvironment(_paths, _settings.GameFolder, _hardware.Under24GbRam, _settings.UseHddMode(_hardware.GameOnHdd), _hardware.RamGb is > 0 and < 12);
+            SsdCopyService.Apply(env, _paths, LauncherSettings.NormalizeSsdCopy(_settings.SsdCopyGb), SsdCopyOffered());
+            if (_settings.SsdCopyGb == 0)
+            {
+                // Turned off while the game still held it.
+                SsdCopyService.Delete(_paths);
+            }
             var live = LiveSettingsService.Read(_paths.LiveFilePath) with { Upscaler = _settings.TitleUpscaler ? 0 : 1 };
             if (LiveSettingsService.NeedsRenderRoom(live.RenderScale))
             {
@@ -1512,6 +1519,42 @@ public partial class MainWindow : Window
 
         _settings.HddMode = LauncherSettings.NormalizeHddMode(mode);
         _settings.Save(_paths.SettingsPath);
+        _loadingGameSettings = true;
+        try
+        {
+            LoadSsdCopyIntoUi();
+        }
+        finally
+        {
+            _loadingGameSettings = false;
+        }
+    }
+
+    private bool SsdCopyOffered() =>
+        SsdCopyService.IsOffered(_settings.UseHddMode(_hardware?.GameOnHdd), HardwareCheck.IsHardDrive(_paths.DataDir));
+
+    private void LoadSsdCopyIntoUi()
+    {
+        // A copy that is there stays in sight, so that it can be turned off.
+        int picked = LauncherSettings.NormalizeSsdCopy(_settings.SsdCopyGb);
+        GameSsdCopyRow.Visibility = picked != 0 || SsdCopyOffered() ? Visibility.Visible : Visibility.Collapsed;
+        var sizes = SsdCopyService.SizesThatFit(_paths).Append(picked).Distinct().Order();
+        PopulateCombo(GameSsdCopyCombo, [.. sizes.Select(gb => (gb, gb == 0 ? Loc.T("Off") : $"{gb} GB"))], picked);
+    }
+
+    private void GameSsdCopyCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_initializing || _loadingGameSettings || GameSsdCopyCombo.SelectedItem is not ComboBoxItem { Tag: int gb })
+        {
+            return;
+        }
+
+        _settings.SsdCopyGb = LauncherSettings.NormalizeSsdCopy(gb);
+        _settings.Save(_paths.SettingsPath);
+        if (_settings.SsdCopyGb == 0)
+        {
+            SsdCopyService.Delete(_paths);
+        }
     }
 
     private void GameSettingsDefault_Click(object sender, RoutedEventArgs e)
@@ -1520,6 +1563,8 @@ public partial class MainWindow : Window
         _settings.HudMode = "off";
         _settings.TrainerEnabled = false;
         _settings.HddMode = "auto";
+        _settings.SsdCopyGb = 0;
+        SsdCopyService.Delete(_paths);
         _settings.TitleUpscaler = false;
         _settings.Save(_paths.SettingsPath);
         LoadGameSettingsIntoUi();
