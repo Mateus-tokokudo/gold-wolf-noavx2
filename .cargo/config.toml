@@ -1,6 +1,10 @@
 [alias]
 xtask = "run --quiet --package xtask --"
 
-# The title itself needs AVX2 (title.rs checks it at the start), so our code may use it too.
+# This fork targets pre-Haswell CPUs without AVX2/FMA/BMI2 (Ivy Bridge,
+# e.g. Xeon E5-2650 v2). The runtime itself must not emit those
+# instructions; the title's own AVX2 code is translated at load time by
+# the ivy_bridge translator in victory-loader. Scoped to the Windows
+# target so host tooling (xtask, tests on the build machine) is unaffected.
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-Ctarget-cpu=x86-64-v3"]
+rustflags = ["-Ctarget-cpu=ivybridge"]

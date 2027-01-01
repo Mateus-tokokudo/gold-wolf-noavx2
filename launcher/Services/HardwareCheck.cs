@@ -67,11 +67,15 @@ public static class HardwareCheck
             : Avx2.IsSupported;
         if (!hasAvx2)
         {
+            // No-AVX2 fork: the engine's Ivy Bridge translator rewrites the
+            // title's AVX2/FMA/BMI code at load time, so this is a warning
+            // (slower CPU side), not a block. GOLDWOLF_IVY_BRIDGE=0 in the
+            // engine environment turns the translator off.
             items.Add(new HardwareItem(
                 "CPU",
-                "No AVX2",
-                CheckLevel.Block,
-                "This CPU lacks AVX2, which the engine requires."));
+                "No AVX2 (Ivy Bridge translator)",
+                CheckLevel.Warn,
+                "This CPU lacks AVX2. The Ivy Bridge translator will rewrite the game's AVX2/FMA/BMI instructions; expect lower CPU performance."));
         }
 
         // 2. GPU & VRAM
