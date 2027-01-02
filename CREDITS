@@ -19,3 +19,10 @@
   fallbacks in `crates/victory-gpu/src/safecopy.rs` come from the same fork
   line. This fork is a modified version, GPL-3.0-or-later like the rest.
 - **iced-x86** (MIT): x86-64 decoder/encoder used by the translator.
+- **LARP / ps5-mvfg** (**GPL-3.0**): the MVFG frame generator
+  (`crates/oldwolf/src/frame_gen/mvfg.hlsl` and the MVFG parts of
+  `crates/oldwolf/src/frame_gen.rs`, selected by `FRAME_GENERATOR=1`), ported
+  from LARP's `crates/larp-gpu/src/mvfg.rs` + `mvfg.hlsl`, itself ported from
+  the PS5 frame generator of the same title (ps5-mvfg fork,
+  `native/m3b3/mvfg.comp`). Adapted here to estimated optical flow and flat
+  synthetic depth instead of the title's motion vectors and depth.

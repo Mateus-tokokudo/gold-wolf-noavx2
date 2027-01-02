@@ -333,9 +333,10 @@ pub(crate) enum Id {
     OpusReuseMib,
     PresentReady,
     DrawTablesAtOnce,
+    FrameGenerator,
 }
 
-pub(crate) const COUNT: usize = 297;
+pub(crate) const COUNT: usize = 298;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Kind {
@@ -1120,7 +1121,7 @@ pub(crate) static DEFS: [Def; COUNT] = [
         desc: "Core 2, with CORE2_FAST_SLOTS: of a buffer view that shaders only read, in a region of the title's memory, a recorder keeps the title's record and the card's address and nothing else. 2: every such slot is read back and compared.",
     },
     Def { id: Id::FrameGen, name: "FRAME_GEN", kind: Kind::Int { default: 0, min: 0, max: 6, step: 1, trim: true, clamp: true }, startup_only: false,
-        desc: "2 to 6: that many pictures are shown for each of the title's, made ones at even steps between each two real ones (multiplier after Acontese MVFG), on a second graphics card if there is one, else on the title's. The present copies each finished picture into memory and waits for nothing. The log line 'oldwolf frame gen' says how many a second. 0: off, no window, thread or copy." },
+        desc: "2 to 6: that many pictures are shown for each of the title's, made ones at even steps between each two real ones (multiplier after Acontese MVFG; FRAME_GENERATOR picks FSR or MVFG), on a second graphics card if there is one, else on the title's. The present copies each finished picture into memory and waits for nothing. The log line 'oldwolf frame gen' says how many a second. 0: off, no window, thread or copy." },
     Def { id: Id::Upscaler, name: "UPSCALER", kind: Kind::Int { default: 1, min: 0, max: 1, step: 1, trim: true, clamp: true }, startup_only: false,
         desc: "What scales the drawn picture up (needs OLDWOLF_QUALITY_MENU=1 and OLDWOLF_CORE2=1). 1: FSR 3.1; the title changes to its FidelityFX path and makes its targets again, with the same render scale. 0: the title's own." },
     b(Id::ShaderNotice, "SHADER_NOTICE", true,
@@ -1263,6 +1264,8 @@ pub(crate) static DEFS: [Def; COUNT] = [
         startup_only: false,
         desc: "Core 2, with CORE2_DEFER_DRAWS: an image view says itself which descriptor slots it may be in, so that recorders do not wait for the locks of lists, image views go into slots in a row with their page held, and the maps of a segment start with the room the last one needed. Measured in a bench of a city drive only, not in the game. 0: as before. 1: all of it. 16, 32 (with 16) and 64: these parts alone, for tests.",
     },
+    Def { id: Id::FrameGenerator, name: "FRAME_GENERATOR", kind: Kind::Int { default: 0, min: 0, max: 1, step: 1, trim: true, clamp: true }, startup_only: false,
+        desc: "Which generator makes the FRAME_GEN pictures. 0: FSR (the current optical-flow warp). 1: MVFG (scatter/pyramid/resolve ported from LARP/ps5-mvfg, GPL-3.0), fed by the same estimated motion and a flat synthetic depth - no title motion vectors or depth yet, so occlusion handling is motion-only. The HUD rectangle still comes from the real frame; FRAME_GEN 2..6 is the multiplier either way. If MVFG shaders or resources fail to build, it falls back to FSR and logs why. No effect while FRAME_GEN is 0." },
 ];
 
 pub(crate) const fn def(id: Id) -> &'static Def {
