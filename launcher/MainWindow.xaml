@@ -841,6 +841,29 @@
 
                                 <Border Height="1" Background="{StaticResource BorderSubtleBrush}"/>
 
+                                <!-- 4b. Frame generator -->
+                                <Grid Margin="0,6">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                        <TextBlock Text="Frame generator" FontSize="13" FontWeight="SemiBold"
+                                                   Foreground="{StaticResource TextPrimaryBrush}"/>
+                                        <TextBlock Text="What makes the in-between pictures: FSR or MVFG. Same multiplier either way."
+                                                   FontSize="12" Foreground="{StaticResource TextSecondaryBrush}"
+                                                   TextTrimming="CharacterEllipsis" Margin="0,2,0,0"/>
+                                    </StackPanel>
+                                    <ComboBox x:Name="GameFrameGeneratorCombo"
+                                              Grid.Column="1"
+                                              Style="{StaticResource DarkComboBox}"
+                                              Height="32" MinWidth="176"
+                                              VerticalAlignment="Center"
+                                              SelectionChanged="GameFrameGeneratorCombo_SelectionChanged"/>
+                                </Grid>
+
+                                <Border Height="1" Background="{StaticResource BorderSubtleBrush}"/>
+
                                 <!-- 5. Fps overlay -->
                                 <Grid Margin="0,6">
                                     <Grid.ColumnDefinitions>

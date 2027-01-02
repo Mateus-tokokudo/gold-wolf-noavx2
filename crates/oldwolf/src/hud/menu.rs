@@ -143,7 +143,7 @@ struct Look {
 const FAR: &[i64] = &[10, 25, 50, 75, 100, 150, 200];
 const LEVEL: &[i64] = &[-1, 0, 1, 2, 3];
 
-static LOOKS: [Look; 15] = [
+static LOOKS: [Look; 16] = [
     Look { id: Id::LookObjects, steps: FAR, potato: 10, balanced: 50,
         name: w("Nesne uzaklığı", "Object distance"),
         what: w("Eşyalar, binalar ve küçük ayrıntılar ne kadar uzaktan çizilsin. Düşük = hızlı.",
@@ -204,6 +204,10 @@ static LOOKS: [Look; 15] = [
         name: w("Ara kare üretimi", "Frame generation"),
         what: w("Her iki kare arasına bir tane üretir. İkinci ekran kartı varsa onda, yoksa oyunun kartında.",
             "2x to 6x pictures shown for each real one (MVFG-style multiplier). On a second graphics card if there is one, else on the game's.") },
+    Look { id: Id::FrameGenerator, steps: &[0, 1], potato: 0, balanced: 0,
+        name: w("Ara kare üreteci", "Frame generator"),
+        what: w("Ara kareleri hangi yöntem üretir: FSR ya da MVFG. İkisi de aynı çarpanı kullanır.",
+            "What makes the in-between pictures: FSR (the current warp) or MVFG (scatter/pyramid/resolve, estimated motion, flat depth). Same multiplier either way.") },
 ];
 
 const PRESET_NAMES: [Words; 3] =
@@ -231,13 +235,13 @@ impl Look {
     /// The size and the upscaler are no part of a preset: they belong to the
     /// card, and the title's own upscaler draws a red glow over people.
     fn in_presets(&self) -> bool {
-        !matches!(self.id, Id::RenderScale | Id::Upscaler)
+        !matches!(self.id, Id::RenderScale | Id::Upscaler | Id::FrameGenerator)
     }
 
     /// Whether the row does something in this run.
     fn works(&self) -> bool {
         match self.id {
-            Id::LookAmbient | Id::FrameGen => true,
+            Id::LookAmbient | Id::FrameGen | Id::FrameGenerator => true,
             Id::RenderScale => title_look::scale_works(),
             Id::WhiteBalance => title_look::white::active(),
             Id::Upscaler => title_look::scale_works() && title_look::fsr_fits(),
@@ -270,6 +274,8 @@ fn look_value(line: &mut Line, look: &Look, v: i64) {
         line.write_str(if v == 0 { w2("Oyununki", "The game's") } else { "FSR 3" })
     } else if look.id == Id::FrameGen {
         line.write_str(if v == 0 { w2("Kapalı", "Off") } else { "2x" })
+    } else if look.id == Id::FrameGenerator {
+        line.write_str(if v == 0 { "FSR" } else { "MVFG" })
     } else {
         return percent(line, v as f32);
     };
@@ -979,6 +985,7 @@ pub(crate) static META: [Meta; live::COUNT] = [
     m(Id::Upscaler, "Upscaler", G_LOOK, "1: FSR 3.1. 0: the title's own.", "Row of the QUALITY page."),
     m(Id::ShaderNotice, "Shader notice", G_LOOK, "A line at the top while shaders or pipelines are made.", "None."),
     m(Id::FrameGen, "Frame generation", G_LOOK, "2 to 6: multiplier. 0: off.", "Row of the QUALITY page."),
+    m(Id::FrameGenerator, "Frame generator", G_LOOK, "0: FSR warp. 1: MVFG scatter/resolve.", "Row of the QUALITY page. Falls back to FSR if MVFG cannot build."),
     m(Id::Core2DeferDraws, "Defer draw preparation", G_BATCH,
         "Capture thin draw state on title threads and fuse draw preparation with recorder discovery.",
         "Off: prepare Box<NativeDraw> on title threads."),
