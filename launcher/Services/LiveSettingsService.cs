@@ -16,6 +16,7 @@ public sealed record GameLiveSettings(
     int Upscaler,
     int RenderScale,
     int FrameGen,
+    int FrameGenerator,
     QualityPreset QualityPreset,
     IReadOnlyDictionary<string, int> LookValues);
 
@@ -26,12 +27,14 @@ public static class LiveSettingsService
     public const string KeyUpscaler = "UPSCALER";
     public const string KeyRenderScale = "RENDER_SCALE";
     public const string KeyFrameGen = "FRAME_GEN";
+    public const string KeyFrameGenerator = "FRAME_GENERATOR";
 
     public const int DefaultUpscaler = 1;
     public const int DefaultRenderScale = 66;
     public static readonly int[] ValidRenderScales = [20, 33, 50, 66, 0, 75, 100];
     public static readonly int[] ValidUpscalers = [0, 1];
-    public static readonly int[] ValidFrameGens = [0, 2];
+    public static readonly int[] ValidFrameGens = [0, 2, 3, 4, 5, 6];
+    public static readonly int[] ValidFrameGenerators = [0, 1];
 
     public static bool NeedsRenderRoom(int renderScale) => renderScale is 75 or 100;
 
@@ -66,7 +69,7 @@ public static class LiveSettingsService
             looks[spec.Key] = spec.ConsoleDefault;
         }
 
-        return new GameLiveSettings(DefaultUpscaler, DefaultRenderScale, 0, QualityPreset.Console, looks);
+        return new GameLiveSettings(DefaultUpscaler, DefaultRenderScale, 0, 0, QualityPreset.Console, looks);
     }
 
     public static GameLiveSettings Read(string liveFilePath)
@@ -74,6 +77,7 @@ public static class LiveSettingsService
         int upscaler = DefaultUpscaler;
         int renderScale = DefaultRenderScale;
         int frameGen = 0;
+        int frameGenerator = 0;
         var looks = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         foreach (var spec in LookSpecs)
         {
@@ -84,7 +88,7 @@ public static class LiveSettingsService
         {
             if (!File.Exists(liveFilePath))
             {
-                return new GameLiveSettings(upscaler, renderScale, frameGen, QualityPreset.Console, looks);
+                return new GameLiveSettings(upscaler, renderScale, frameGen, frameGenerator, QualityPreset.Console, looks);
             }
 
             string text = File.ReadAllText(liveFilePath, Encoding.UTF8);
@@ -128,6 +132,10 @@ public static class LiveSettingsService
                 {
                     frameGen = Array.IndexOf(ValidFrameGens, val) >= 0 ? val : 0;
                 }
+                else if (key.Equals(KeyFrameGenerator, StringComparison.OrdinalIgnoreCase))
+                {
+                    frameGenerator = Array.IndexOf(ValidFrameGenerators, val) >= 0 ? val : 0;
+                }
                 else if (LookByKey.TryGetValue(key, out var spec))
                 {
                     looks[spec.Key] = (val >= spec.Min && val <= spec.Max) ? val : spec.ConsoleDefault;
@@ -139,7 +147,7 @@ public static class LiveSettingsService
             return Defaults();
         }
 
-        return new GameLiveSettings(upscaler, renderScale, frameGen, DetectPreset(looks), looks);
+        return new GameLiveSettings(upscaler, renderScale, frameGen, frameGenerator, DetectPreset(looks), looks);
     }
 
     public static QualityPreset DetectPreset(IReadOnlyDictionary<string, int> looks)
@@ -199,6 +207,7 @@ public static class LiveSettingsService
         updates[KeyUpscaler] = DefaultUpscaler;
         updates[KeyRenderScale] = DefaultRenderScale;
         updates[KeyFrameGen] = 0;
+        updates[KeyFrameGenerator] = 0;
         WriteUpdates(liveFilePath, updates);
     }
 
@@ -335,6 +344,7 @@ public static class LiveSettingsService
             KeyUpscaler,
             KeyRenderScale,
             KeyFrameGen,
+            KeyFrameGenerator,
             .. LookSpecs.Select(s => s.Key),
         ];
 

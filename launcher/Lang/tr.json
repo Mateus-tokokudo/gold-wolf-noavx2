@@ -274,5 +274,7 @@
   "Up": "Yukarı",
   "Down": "Aşağı",
   "Left": "Sol",
-  "Right": "Sağ"
+  "Right": "Sağ",
+  "Frame generator": "Ara kare üreteci",
+  "What makes the in-between pictures: FSR or MVFG. Same multiplier either way.": "Ara kareleri hangi yöntem üretir: FSR ya da MVFG. İkisi de aynı çarpanı kullanır."
 }
