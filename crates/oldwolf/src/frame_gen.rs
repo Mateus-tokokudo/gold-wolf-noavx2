@@ -572,17 +572,19 @@ fn make(shared: &Shared, lineup: &Lineup, device: &ID3D12Device, pipes: Pipes, n
         unsafe { maker.take(from.as_ptr().cast(), makes)? };
         free();
         turn += 1;
-        let t = &maker.bench.textures;
-        let due = |at, made, of: &ID3D12Resource| Due { at, came, turn, made, slot, size: t.size, format: t.format, picture: of.clone() };
+        // No lasting borrow of the textures here: `maker.make` below needs
+        // `maker` mutably on every made picture of the multiplier loop.
+        let (size, format) = (maker.bench.textures.size, maker.bench.textures.format);
+        let due = |at, made, of: &ID3D12Resource| Due { at, came, turn, made, slot, size, format, picture: of.clone() };
         // Whatever becomes of the made one: the real one is on its way.
-        let real = due(if goes_on { real_due } else { started }, false, &t.pictures[slot]);
+        let real = due(if goes_on { real_due } else { started }, false, &maker.bench.textures.pictures[slot]);
         lineup.change(|l| l.add(real));
         count.real += 1;
         if maker.moved_px > FAST_PX {
             count.fast += 1;
         } else if makes {
             for k in 1..n {
-                let made = due(dues[(k - 1) as usize], true, &t.made[slot * MAX_MADE as usize + (k - 1) as usize]);
+                let made = due(dues[(k - 1) as usize], true, &maker.bench.textures.made[slot * MAX_MADE as usize + (k - 1) as usize]);
                 maker.make(k as f32 / n as f32, picture.hud, (k - 1) as usize)?;
                 lineup.change(|l| l.add(made));
             }
