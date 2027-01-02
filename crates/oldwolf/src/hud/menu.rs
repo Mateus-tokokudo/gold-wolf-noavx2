@@ -200,10 +200,10 @@ static LOOKS: [Look; 15] = [
         name: w("Büyütme", "Upscaler"),
         what: w("Resmi ekrana büyüten yöntem. Oyunu yeniden açınca geçerli olur.",
             "What scales the picture up. Counts from the next start of the game.") },
-    Look { id: Id::FrameGen, steps: &[0, 2], potato: 0, balanced: 0,
+    Look { id: Id::FrameGen, steps: &[0, 2, 3, 4, 5, 6], potato: 0, balanced: 0,
         name: w("Ara kare üretimi", "Frame generation"),
         what: w("Her iki kare arasına bir tane üretir. İkinci ekran kartı varsa onda, yoksa oyunun kartında.",
-            "Makes a picture between each two. On a second graphics card if there is one, else on the game's.") },
+            "2x to 6x pictures shown for each real one (MVFG-style multiplier). On a second graphics card if there is one, else on the game's.") },
 ];
 
 const PRESET_NAMES: [Words; 3] =
@@ -978,7 +978,7 @@ pub(crate) static META: [Meta; live::COUNT] = [
         "The same picture for less of the card's time.", "Off: AMD's own order of steps."),
     m(Id::Upscaler, "Upscaler", G_LOOK, "1: FSR 3.1. 0: the title's own.", "Row of the QUALITY page."),
     m(Id::ShaderNotice, "Shader notice", G_LOOK, "A line at the top while shaders or pipelines are made.", "None."),
-    m(Id::FrameGen, "Frame generation", G_LOOK, "2: a made picture between each two. 0: off.", "Row of the QUALITY page."),
+    m(Id::FrameGen, "Frame generation", G_LOOK, "2 to 6: multiplier. 0: off.", "Row of the QUALITY page."),
     m(Id::Core2DeferDraws, "Defer draw preparation", G_BATCH,
         "Capture thin draw state on title threads and fuse draw preparation with recorder discovery.",
         "Off: prepare Box<NativeDraw> on title threads."),
