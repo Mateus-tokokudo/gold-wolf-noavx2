@@ -16,6 +16,17 @@
 //! The method and its shaders are those of `victory-gpu/src/igpu_fg.rs` (motion
 //! from coarse to fine on a pyramid of brightness and colour). Which motion fits
 //! where is chosen at a quarter of the size; the picture itself is drawn whole.
+//!
+//! `FRAME_GENERATOR` picks how the made pictures are drawn from that motion:
+//! 0 = FSR (the warp above, the default), 1 = MVFG (`frame_gen/mvfg.hlsl`:
+//! scatter with nearest-wins, pyramid gap-fill, resolve both/one/shade, ported
+//! from LARP's `mvfg` / the ps5-mvfg fork, GPL-3.0). MVFG here is fed the same
+//! estimated flow (converted in the shader: UV A->B at the midpoint becomes
+//! rsz pixels B->A at B) and a flat synthetic depth, because the title's own
+//! motion vectors and depth live in the Vulkan upscale hook and are not wired
+//! to this D3D12 thread yet; occlusion handling is therefore motion-only. The
+//! HUD rectangle comes from the real frame either way, and if MVFG's shaders
+//! or resources cannot be built the FSR path is used and the log says why.
 
 use std::{
     collections::VecDeque,
@@ -581,9 +592,10 @@ fn make(shared: &Shared, lineup: &Lineup, device: &ID3D12Device, pipes: Pipes, n
         if maker.moved_px > FAST_PX {
             count.fast += 1;
         } else if makes {
+            let mvfg = live::int(Id::FrameGenerator) == 1;
             for k in 1..n {
                 let made = due(dues[(k - 1) as usize], true, &t.made[slot * MAX_MADE as usize + (k - 1) as usize]);
-                maker.make(k as f32 / n as f32, picture.hud, (k - 1) as usize)?;
+                maker.make(k as f32 / n as f32, picture.hud, (k - 1) as usize, mvfg)?;
                 lineup.change(|l| l.add(made));
             }
             pace.made(came.elapsed(), started.elapsed());
@@ -674,7 +686,8 @@ impl Count {
         let of = |ms: f32| ms / self.made.max(1) as f32;
         let [copy, pyramid, motion, choice, picture] = self.ms.map(of);
         println!(
-            "oldwolf frame gen | {name} | the title's={:.1} shown={:.1} (real={:.1} made={:.1}) a second | real ones left out={left_out} | not made: too fast={} no time={} ready too late={} | ms between two: real to made={to_made} made to real={to_real} real to real={real_real} | ms to make one={:.1}: copy={copy:.1}, on its card: pyramid={pyramid:.1} motion={motion:.1} choice={choice:.1} picture={picture:.1} | real ones shown after ms={:.1}",
+            "oldwolf frame gen | {name} | generator={} | the title's={:.1} shown={:.1} (real={:.1} made={:.1}) a second | real ones left out={left_out} | not made: too fast={} no time={} ready too late={} | ms between two: real to made={to_made} made to real={to_real} real to real={real_real} | ms to make one={:.1}: copy={copy:.1}, on its card: pyramid={pyramid:.1} motion={motion:.1} choice={choice:.1} picture={picture:.1} | real ones shown after ms={:.1}",
+            if live::int(Id::FrameGenerator) == 1 { "mvfg" } else { "fsr" },
             (self.real + left_out) as f32 / took,
             (seen.real + seen.made) as f32 / took,
             seen.real as f32 / took,
@@ -895,6 +908,7 @@ struct Shaders {
 }
 
 const DOWN: &str = include_str!("frame_gen/down.hlsl");
+const MVFG: &str = include_str!("frame_gen/mvfg.hlsl");
 const FLOW: &str = include_str!("frame_gen/flow.hlsl");
 const WARP: &str = include_str!("frame_gen/warp.hlsl");
 
@@ -944,6 +958,10 @@ struct Pipes {
     choose: ID3D12PipelineState,
     /// For the two orders of colours a window can have.
     warp: [ID3D12PipelineState; 2],
+    /// The MVFG generator (`FRAME_GENERATOR=1`), built on first asking for
+    /// it so the FSR path pays nothing for it; `None` until then, and after
+    /// a failed build (logged where it failed, FSR is used instead).
+    mvfg: Option<MvfgPipes>,
 }
 
 impl Pipes {
@@ -964,7 +982,131 @@ impl Pipes {
                 warp.pixel(device, s!("warp_ps"), &[DXGI_FORMAT_B8G8R8A8_UNORM])?,
             ],
             warp_root: warp.root,
+            mvfg: None,
         })
+    }
+}
+
+// ---- The MVFG generator (FRAME_GENERATOR=1) ----
+//
+// Ported from LARP's mvfg (crates/larp-gpu/src/mvfg.rs + mvfg.hlsl, GPL-3.0),
+// itself from the ps5-mvfg fork; see frame_gen/mvfg.hlsl for what is the same
+// and what is adapted (estimated flow instead of title vectors, flat synthetic
+// depth, HUD rectangle instead of the interface pass).
+
+/// MVFG pyramid levels below the motion size (7 textures in all, as LARP).
+const MVFG_LEVELS: usize = 6;
+/// Descriptors in one MVFG table: t0-t2 (frame A, frame B, flow), then u0
+/// (dilated motion), u1 (keys), u2-u8 (the levels), u9 (the made picture).
+const MVFG_TABLE: usize = 13;
+/// The passes, by the shader's PASS number.
+const MVFG_CLEAR: usize = 0;
+const MVFG_PREP: usize = 1;
+const MVFG_KEYS: usize = 2;
+const MVFG_SCATTER: usize = 3;
+const MVFG_DOWN: usize = 4;
+const MVFG_UP: usize = 5;
+const MVFG_RESOLVE: usize = 6;
+const MVFG_PASSES: usize = 7;
+
+/// `Constants` in mvfg.hlsl, as 32-bit root constants.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MvfgConstants {
+    rsz: [u32; 2],
+    osz: [u32; 2],
+    t: f32,
+    level: u32,
+    flags: u32,
+    pad: u32,
+    hud: [f32; 4],
+}
+const MVFG_CONSTANTS: u32 = 12;
+const _: () = assert!(size_of::<MvfgConstants>() == MVFG_CONSTANTS as usize * 4);
+
+/// Whether a made picture is drawn by MVFG: asked for, and both its pipelines
+/// and its per-size resources were built. Anything else is the FSR warp.
+fn use_mvfg(want: bool, pipes: bool, textures: bool) -> bool {
+    want && pipes && textures
+}
+
+struct MvfgPipes {
+    root: ID3D12RootSignature,
+    passes: [ID3D12PipelineState; MVFG_PASSES],
+}
+
+impl MvfgPipes {
+    fn new(device: &ID3D12Device) -> Result<Self> {
+        let range = |kind, count, at| D3D12_DESCRIPTOR_RANGE {
+            RangeType: kind,
+            NumDescriptors: count,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: at,
+        };
+        let ranges = [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0), range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 10, 3)];
+        let params = [
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: MVFG_CONSTANTS },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                        NumDescriptorRanges: ranges.len() as u32,
+                        pDescriptorRanges: ranges.as_ptr(),
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let sampler = D3D12_STATIC_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+            MaxLOD: f32::MAX,
+            ShaderRegister: 0,
+            RegisterSpace: 0,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            ..Default::default()
+        };
+        let desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: params.len() as u32,
+            pParameters: params.as_ptr(),
+            NumStaticSamplers: 1,
+            pStaticSamplers: &sampler,
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        };
+        // SAFETY: the description points at the live parameters, ranges and
+        // sampler; the blob's bytes are used before it is dropped.
+        let root = unsafe {
+            let mut blob: Option<ID3DBlob> = None;
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).context("mvfg root signature")?;
+            let blob = blob.context("mvfg root signature: no blob")?;
+            device.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()))?
+        };
+        let mut passes = Vec::with_capacity(MVFG_PASSES);
+        for pass in 0..MVFG_PASSES {
+            let source = format!("#define PASS {pass}\n{MVFG}");
+            let code = compile(&source, s!("main"), s!("cs_5_1")).with_context(|| format!("mvfg pass {pass}"))?;
+            // SAFETY: code and root signature live until the pipeline is made.
+            let pso = unsafe {
+                device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.GetBufferPointer(), BytecodeLength: code.GetBufferSize() },
+                    ..Default::default()
+                })
+            }
+            .with_context(|| format!("mvfg pass {pass} pipeline"))?;
+            passes.push(pso);
+        }
+        Ok(Self { root, passes: passes.try_into().map_err(|_| anyhow::anyhow!("mvfg passes"))? })
     }
 }
 
@@ -996,7 +1138,17 @@ fn host_buffer(device: &ID3D12Device, bytes: u64, upload: bool) -> Result<(ID3D1
     }
 }
 
-fn texture(device: &ID3D12Device, (width, height): (u32, u32), format: DXGI_FORMAT, state: D3D12_RESOURCE_STATES) -> Result<ID3D12Resource> {
+fn texture(device: &ID3D12Device, size: (u32, u32), format: DXGI_FORMAT, state: D3D12_RESOURCE_STATES) -> Result<ID3D12Resource> {
+    texture_with(device, size, format, state, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+}
+
+fn texture_with(
+    device: &ID3D12Device,
+    (width, height): (u32, u32),
+    format: DXGI_FORMAT,
+    state: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_FLAGS,
+) -> Result<ID3D12Resource> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         Width: u64::from(width),
@@ -1005,7 +1157,7 @@ fn texture(device: &ID3D12Device, (width, height): (u32, u32), format: DXGI_FORM
         MipLevels: 1,
         Format: format,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        Flags: flags,
         ..Default::default()
     };
     let mut made = None;
@@ -1076,6 +1228,9 @@ struct Textures {
     targets: ID3D12DescriptorHeap,
     view_step: usize,
     target_step: usize,
+    /// MVFG's resources, made on first asking for it (see `Pipes::mvfg`);
+    /// `None` until then, and after a failed making (FSR is used instead).
+    mvfg: Option<MvfgTextures>,
 }
 
 impl Textures {
@@ -1105,7 +1260,17 @@ impl Textures {
                 pictures: pictures()?,
                 levels,
                 pyramids: (0..SLOTS).map(|_| pyramid()).collect::<Result<_>>()?,
-                made: (0..SLOTS * MAX_MADE as usize).map(|_| texture(device, size, format, READ)).collect::<Result<Vec<_>>>()?,
+                made: (0..SLOTS * MAX_MADE as usize)
+                    .map(|_| {
+                        texture_with(
+                            device,
+                            size,
+                            format,
+                            READ,
+                            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()?,
                 stages: (0..STAGES).map(|n| texture(device, levels[LEVELS - 1 - n], MOTION, READ)).collect::<Result<_>>()?,
                 motion: texture(device, levels[1], MOTION, READ)?,
                 choice: [texture(device, levels[1], CHOICE[0], READ)?, texture(device, levels[1], CHOICE[1], READ)?],
@@ -1114,6 +1279,7 @@ impl Textures {
                 targets: heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, TARGETS, D3D12_DESCRIPTOR_HEAP_FLAG_NONE)?,
                 view_step: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize,
                 target_step: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize,
+                mvfg: None,
             };
             let first = new.views.GetCPUDescriptorHandleForHeapStart().ptr;
             let view = |n: usize, of: &ID3D12Resource, format| {
@@ -1197,6 +1363,142 @@ impl Textures {
             list.ResourceBarrier(&turn(D3D12_RESOURCE_STATE_RENDER_TARGET, READ));
         }
     }
+}
+
+/// MVFG's own resources for one picture size, resting in unordered access.
+/// The descriptor tables (one per slot and made picture) point at the pair of
+/// real pictures, the smoothed flow and the made picture of [`Textures`], so
+/// they are written once here and only the table changes per dispatch. (The
+/// resources themselves are only read through those descriptors; the fields
+/// keep them alive.)
+#[allow(dead_code)]
+struct MvfgTextures {
+    /// The converted motion (`prep` writes it), at the motion size.
+    dil: ID3D12Resource,
+    /// Scatter keys, one a motion texel.
+    keys: ID3D12Resource,
+    /// The gap-fill pyramid, level 0 at the motion size.
+    levels: Vec<ID3D12Resource>,
+    level_sizes: Vec<(u32, u32)>,
+    views: ID3D12DescriptorHeap,
+    view_step: usize,
+}
+
+impl MvfgTextures {
+    fn new(device: &ID3D12Device, t: &Textures) -> Result<Self> {
+        let rsz = t.levels[1];
+        let mut level_sizes = Vec::with_capacity(MVFG_LEVELS + 1);
+        let mut size = rsz;
+        for level in 0..=MVFG_LEVELS {
+            if level > 0 {
+                size = (size.0.div_ceil(2).max(1), size.1.div_ceil(2).max(1));
+            }
+            level_sizes.push(size);
+        }
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        let motion_format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let dil = texture_with(device, rsz, motion_format, state, uav).context("mvfg dilated motion")?;
+        let levels = level_sizes
+            .iter()
+            .map(|&s| texture_with(device, s, motion_format, state, uav))
+            .collect::<Result<Vec<_>>>()
+            .context("mvfg motion levels")?;
+        let keys = uav_buffer(device, u64::from(rsz.0) * u64::from(rsz.1) * 4).context("mvfg scatter keys")?;
+        // SAFETY: a heap and views of the textures made here and of `t`'s,
+        // which live as long as this does (both are fields of `Textures`).
+        unsafe {
+            let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: (SLOTS * MAX_MADE as usize * MVFG_TABLE) as u32,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })?;
+            let new = Self {
+                dil,
+                keys,
+                levels,
+                level_sizes,
+                views,
+                view_step: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize,
+            };
+            let first = new.views.GetCPUDescriptorHandleForHeapStart().ptr;
+            let at = |n: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: first + n * new.view_step };
+            let srv = |n: usize, of: &ID3D12Resource, format| {
+                let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+                    },
+                };
+                device.CreateShaderResourceView(of, Some(&desc), at(n));
+            };
+            let uav_tex = |n: usize, of: &ID3D12Resource, format| {
+                let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
+                    },
+                };
+                device.CreateUnorderedAccessView(of, None::<&ID3D12Resource>, Some(&desc), at(n));
+            };
+            for now in 0..SLOTS {
+                for k in 0..MAX_MADE as usize {
+                    let table = (now * MAX_MADE as usize + k) * MVFG_TABLE;
+                    srv(table, &t.pictures[before(now)], t.format);
+                    srv(table + 1, &t.pictures[now], t.format);
+                    srv(table + 2, &t.motion, MOTION);
+                    uav_tex(table + 3, &new.dil, motion_format);
+                    let keys = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: DXGI_FORMAT_R32_UINT,
+                        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: rsz.0 * rsz.1, ..Default::default() },
+                        },
+                    };
+                    device.CreateUnorderedAccessView(&new.keys, None::<&ID3D12Resource>, Some(&keys), at(table + 4));
+                    for (level, of) in new.levels.iter().enumerate() {
+                        uav_tex(table + 5 + level, of, motion_format);
+                    }
+                    uav_tex(table + 12, &t.made[now * MAX_MADE as usize + k], t.format);
+                }
+            }
+            Ok(new)
+        }
+    }
+
+    /// The table for the made picture `k` before slot `now`'s real one.
+    fn table(&self, now: usize, k: usize) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+        // SAFETY: a heap of ours.
+        let first = unsafe { self.views.GetGPUDescriptorHandleForHeapStart() }.ptr;
+        let n = (now * MAX_MADE as usize + k.min(MAX_MADE as usize - 1)) * MVFG_TABLE;
+        D3D12_GPU_DESCRIPTOR_HANDLE { ptr: first + (n * self.view_step) as u64 }
+    }
+}
+
+/// A default-heap buffer shaders write through unordered access.
+fn uav_buffer(device: &ID3D12Device, bytes: u64) -> Result<ID3D12Resource> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut made = None;
+    // SAFETY: a plain buffer.
+    unsafe {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut made)?;
+    }
+    made.context("no buffer")
 }
 
 /// A queue of the card, one list at a time.
@@ -1340,18 +1642,41 @@ struct Maker {
     /// How far half of the picture moved between the last two, in pixels.
     moved_px: f32,
     ms: [f32; PARTS],
+    /// The slot MVFG's prep already ran for (its motion is per pair).
+    mvfg_prepared: Option<usize>,
+    /// What the last made picture was drawn with; logged when it changes.
+    mvfg_active: Option<bool>,
+    /// MVFG was asked for but is unavailable; said once.
+    mvfg_warned: bool,
+    /// Building MVFG (pipelines and resources) was tried; once is enough,
+    /// a failure falls back to FSR for the rest of the run.
+    mvfg_tried: bool,
 }
 
 impl Maker {
     fn new(device: &ID3D12Device, ahead: bool, pipes: Pipes, size: (u32, u32), format: DXGI_FORMAT) -> Result<Self> {
         let runner = Runner::new(device, ahead)?;
         let bench = Bench { pipes, textures: Textures::new(device, size, format)?, clock: Clock::new(&runner)?, now: 0 };
-        Ok(Self { runner, bench, moved_px: 0.0, ms: [0.0; PARTS] })
+        Ok(Self {
+            runner,
+            bench,
+            moved_px: 0.0,
+            ms: [0.0; PARTS],
+            mvfg_prepared: None,
+            mvfg_active: None,
+            mvfg_warned: false,
+            mvfg_tried: false,
+        })
     }
 
     /// For pictures of another size; nobody uses the old ones any more.
     fn fit(&mut self, size: (u32, u32), format: DXGI_FORMAT) -> Result<()> {
         self.bench.textures = Textures::new(&self.runner.device, size, format)?;
+        self.mvfg_prepared = None;
+        // The new size needs its own MVFG resources, made on next asking.
+        if self.bench.pipes.mvfg.is_some() {
+            self.mvfg_tried = false;
+        }
         Ok(())
     }
 
@@ -1367,6 +1692,7 @@ impl Maker {
     unsafe fn take(&mut self, rows_at: *const u8, moves: bool) -> Result<()> {
         self.bench.now = self.next_slot();
         self.moved_px = 0.0;
+        self.mvfg_prepared = None;
         let bench = &self.bench;
         let size = bench.textures.size;
         let began = Instant::now();
@@ -1384,11 +1710,50 @@ impl Maker {
         Ok(())
     }
 
-    /// Draws the picture at `t` between the last two.
-    fn make(&mut self, t: f32, hud: [f32; 4], k: usize) -> Result<()> {
+    /// Draws the picture at `t` between the last two, with MVFG when
+    /// `want_mvfg` (`FRAME_GENERATOR=1`) and it is available, else the FSR
+    /// warp. Asking for MVFG without it falls back and says so once.
+    fn make(&mut self, t: f32, hud: [f32; 4], k: usize, want_mvfg: bool) -> Result<()> {
+        if want_mvfg && !self.mvfg_tried {
+            self.mvfg_tried = true;
+            let device = self.runner.device.clone();
+            if self.bench.pipes.mvfg.is_none() {
+                match MvfgPipes::new(&device) {
+                    Ok(pipes) => self.bench.pipes.mvfg = Some(pipes),
+                    Err(error) => println!("oldwolf frame gen | mvfg unavailable ({error:#}); falling back to fsr"),
+                }
+            }
+            if self.bench.pipes.mvfg.is_some() && self.bench.textures.mvfg.is_none() {
+                match MvfgTextures::new(&device, &self.bench.textures) {
+                    Ok(mvfg) => self.bench.textures.mvfg = Some(mvfg),
+                    Err(error) => {
+                        println!("oldwolf frame gen | mvfg resources unavailable ({error:#}); falling back to fsr")
+                    }
+                }
+            }
+        }
         let bench = &self.bench;
+        let mvfg = use_mvfg(want_mvfg, bench.pipes.mvfg.is_some(), bench.textures.mvfg.is_some());
+        if want_mvfg && !mvfg && !self.mvfg_warned {
+            println!("oldwolf frame gen | FRAME_GENERATOR=1 (mvfg) unavailable; falling back to fsr");
+            self.mvfg_warned = true;
+        }
+        if self.mvfg_active != Some(mvfg) {
+            println!("oldwolf frame gen | generator={}", if mvfg { "mvfg" } else { "fsr" });
+            self.mvfg_active = Some(mvfg);
+        }
+        let prep = mvfg && self.mvfg_prepared != Some(bench.now);
         // SAFETY: an open list.
-        self.runner.run(|list| unsafe { bench.record_picture(list, t, hud, k) })?;
+        self.runner.run(|list| unsafe {
+            if mvfg {
+                bench.record_picture_mvfg(list, t, hud, k, prep);
+            } else {
+                bench.record_picture(list, t, hud, k);
+            }
+        })?;
+        if mvfg {
+            self.mvfg_prepared = Some(self.bench.now);
+        }
         (self.ms[3], self.ms[4]) = (bench.clock.ms(3), bench.clock.ms(4));
         Ok(())
     }
@@ -1476,6 +1841,72 @@ impl Bench {
             let pipe = &self.pipes.warp[usize::from(x.format == DXGI_FORMAT_B8G8R8A8_UNORM)];
             let at = self.now * MAX_MADE as usize + k.min(MAX_MADE as usize - 1);
             x.draw(list, (T_MADE + at, &x.made[at..at + 1]), x.size, pipe, &constants, views);
+            self.clock.note(list, 5);
+            self.clock.give(list, 3);
+        }
+    }
+
+    /// Draws the picture at `t` between the last two with MVFG: prep (once a
+    /// pair of real pictures), then per made picture clear, scatter keys,
+    /// scatter motion, the pyramid down and up, and resolve. The clock's
+    /// fourth time is before resolve, as the FSR path's is before the warp.
+    ///
+    /// # Safety
+    /// `list` is open, and MVFG's pipelines and resources are there.
+    unsafe fn record_picture_mvfg(&self, list: &ID3D12GraphicsCommandList, t: f32, hud: [f32; 4], k: usize, prep: bool) {
+        let x = &self.textures;
+        let (Some(pipes), Some(mvfg)) = (&self.pipes.mvfg, &x.mvfg) else { return };
+        let rsz = x.levels[1];
+        let at = self.now * MAX_MADE as usize + k.min(MAX_MADE as usize - 1);
+        let (a, b, made) = (&x.pictures[before(self.now)], &x.pictures[self.now], &x.made[at]);
+        let base = MvfgConstants { rsz: [rsz.0, rsz.1], osz: [x.size.0, x.size.1], t, hud, ..Default::default() };
+        let all_uav = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: ManuallyDrop::new(None) }),
+            },
+        };
+        // SAFETY: the caller's promise; the pair and the flow rest in READ
+        // (pixel-shader read), so they are turned to the compute read state
+        // and back; the made picture rests in READ and is written as UAV.
+        unsafe {
+            self.clock.note(list, 3);
+            list.ResourceBarrier(&[
+                transition(a, READ, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(b, READ, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(&x.motion, READ, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(made, READ, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            ]);
+            list.SetDescriptorHeaps(&[Some(mvfg.views.clone())]);
+            list.SetComputeRootSignature(&pipes.root);
+            list.SetComputeRootDescriptorTable(1, mvfg.table(self.now, k));
+            let dispatch = |pass: usize, constants: &MvfgConstants, (w, h): (u32, u32)| {
+                list.SetPipelineState(&pipes.passes[pass]);
+                list.SetComputeRoot32BitConstants(0, MVFG_CONSTANTS, (constants as *const MvfgConstants).cast(), 0);
+                list.Dispatch(w.div_ceil(8), h.div_ceil(8), 1);
+                list.ResourceBarrier(std::slice::from_ref(&all_uav));
+            };
+            if prep {
+                dispatch(MVFG_PREP, &base, rsz);
+            }
+            dispatch(MVFG_CLEAR, &base, rsz);
+            dispatch(MVFG_KEYS, &base, rsz);
+            dispatch(MVFG_SCATTER, &base, rsz);
+            for level in 0..MVFG_LEVELS {
+                dispatch(MVFG_DOWN, &MvfgConstants { level: level as u32, ..base }, mvfg.level_sizes[level + 1]);
+            }
+            for level in (0..MVFG_LEVELS).rev() {
+                dispatch(MVFG_UP, &MvfgConstants { level: level as u32, ..base }, mvfg.level_sizes[level]);
+            }
+            self.clock.note(list, 4);
+            dispatch(MVFG_RESOLVE, &base, x.size);
+            list.ResourceBarrier(&[
+                transition(a, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, READ),
+                transition(b, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, READ),
+                transition(&x.motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, READ),
+                transition(made, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, READ),
+            ]);
             self.clock.note(list, 5);
             self.clock.give(list, 3);
         }
@@ -1702,7 +2133,7 @@ mod tests {
         let device = no_card();
         let mut maker = Maker::new(&device, false, Pipes::new(&device).unwrap(), size, format).unwrap();
         let picture = |maker: &mut Maker, hud: [f32; 4]| {
-            maker.make(0.5, hud, 0).unwrap();
+            maker.make(0.5, hud, 0, false).unwrap();
             let made = maker.bench.textures.made[maker.bench.now * MAX_MADE as usize].clone();
             rows_of(maker, &made)
         };
@@ -1720,6 +2151,47 @@ mod tests {
         let (off, blend) = (apart(&made, &between), apart(&old, &between).min(apart(&new, &between)));
         println!("made picture off by {off:.2}, the real ones by {blend:.2}");
         assert!(off * 4.0 < blend, "{off} against {blend}");
+        // The HUD stays where it is.
+        let kept = picture(&mut maker, [100.0, 50.0, 300.0, 150.0]);
+        let row = |p: &[u8]| p[(100 * pitch(size.0) + 150 * 4) as usize..][..400].to_vec();
+        assert!(apart(&row(&kept), &row(&new)) < 0.6);
+        assert!(apart(&row(&made), &row(&new)) > 2.0);
+    }
+
+    /// MVFG is used only when asked for and built; otherwise FSR (fallback).
+    #[test]
+    fn frame_gen_generator_selection_falls_back_to_fsr() {
+        assert!(use_mvfg(true, true, true));
+        assert!(!use_mvfg(false, true, true), "FRAME_GENERATOR=0 is FSR");
+        assert!(!use_mvfg(true, false, true), "no pipelines: FSR");
+        assert!(!use_mvfg(true, true, false), "no resources: FSR");
+        assert_eq!(size_of::<MvfgConstants>(), MVFG_CONSTANTS as usize * 4);
+    }
+
+    /// The MVFG made picture of a moving pattern is where it was half way,
+    /// and the HUD rectangle comes from the real frame. (Estimated flow and
+    /// flat depth: looser than the FSR warp's bound, still far from a blend.)
+    #[test]
+    fn frame_gen_mvfg_makes_the_picture_half_way() {
+        let (size, format) = ((1280, 720), DXGI_FORMAT_R8G8B8A8_UNORM);
+        let device = no_card();
+        let mut maker = Maker::new(&device, false, Pipes::new(&device).unwrap(), size, format).unwrap();
+        let picture = |maker: &mut Maker, hud: [f32; 4]| {
+            maker.make(0.5, hud, 0, true).unwrap();
+            let made = maker.bench.textures.made[maker.bench.now * MAX_MADE as usize].clone();
+            rows_of(maker, &made)
+        };
+        let (old, new, between) = (pattern(size, 0.0), pattern(size, 20.0), pattern(size, 10.0));
+        // SAFETY: rows of that size.
+        unsafe {
+            maker.take(old.as_ptr(), false).unwrap();
+            maker.take(new.as_ptr(), true).unwrap();
+        }
+        let made = picture(&mut maker, [0.0; 4]);
+        assert_eq!(maker.mvfg_active, Some(true), "mvfg shaders compile and its resources are made");
+        let (off, blend) = (apart(&made, &between), apart(&old, &between).min(apart(&new, &between)));
+        println!("mvfg made picture off by {off:.2}, the real ones by {blend:.2}");
+        assert!(off * 2.0 < blend, "{off} against {blend}");
         // The HUD stays where it is.
         let kept = picture(&mut maker, [100.0, 50.0, 300.0, 150.0]);
         let row = |p: &[u8]| p[(100 * pitch(size.0) + 150 * 4) as usize..][..400].to_vec();

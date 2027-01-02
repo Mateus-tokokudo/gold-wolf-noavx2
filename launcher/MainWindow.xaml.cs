@@ -468,6 +468,10 @@ public partial class MainWindow : Window
                 [(0, Loc.T("Off")), (2, "2x"), (3, "3x"), (4, "4x"), (5, "5x"), (6, "6x (MVFG-style)")],
                 live.FrameGen);
 
+            PopulateCombo(GameFrameGeneratorCombo,
+                [(0, "FSR"), (1, "MVFG")],
+                live.FrameGenerator);
+
             PopulateCombo(GameHudCombo,
                 [("off", Loc.T("Off")), ("compact", Loc.T("Compact")), ("full", Loc.T("Full"))],
                 hudMode);
@@ -1488,6 +1492,16 @@ public partial class MainWindow : Window
         }
 
         LiveSettingsService.WriteSingle(_paths.LiveFilePath, LiveSettingsService.KeyFrameGen, val);
+    }
+
+    private void GameFrameGeneratorCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_initializing || _loadingGameSettings || GameFrameGeneratorCombo.SelectedItem is not ComboBoxItem { Tag: int val })
+        {
+            return;
+        }
+
+        LiveSettingsService.WriteSingle(_paths.LiveFilePath, LiveSettingsService.KeyFrameGenerator, val);
     }
 
     private void GameHudCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
