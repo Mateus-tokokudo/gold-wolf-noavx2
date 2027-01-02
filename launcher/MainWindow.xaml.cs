@@ -465,7 +465,7 @@ public partial class MainWindow : Window
             PopulateCombo(GameQualityCombo, qualityChoices, live.QualityPreset);
 
             PopulateCombo(GameFrameGenCombo,
-                [(0, Loc.T("Off")), (2, Loc.T("On (experimental)"))],
+                [(0, Loc.T("Off")), (2, "2x"), (3, "3x"), (4, "4x"), (5, "5x"), (6, "6x (MVFG-style)")],
                 live.FrameGen);
 
             PopulateCombo(GameHudCombo,

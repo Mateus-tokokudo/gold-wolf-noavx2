@@ -1,5 +1,8 @@
-//! Frame generation (`FRAME_GEN=2` in the menu or the live file): one made
-//! picture between each two of the title's.
+//! Frame generation (`FRAME_GEN=2..6` in the menu or the live file): that
+//! many pictures shown for each of the title's, the made ones at even steps
+//! between each two real ones (multiplier idea after Acontese AMD Legacy's
+//! MVFG, Equipe Acontese/baianoleek2; the motion and shaders here are this
+//! project's own).
 //!
 //! The finished window picture is copied into host memory at the end of the
 //! present's own commands (`wsi.rs`); nobody waits for it there. A thread here
@@ -291,6 +294,8 @@ impl Drop for FrameGen {
 /// Real pictures kept: the two the motion is worked out from, and those that
 /// are still to be shown.
 const SLOTS: usize = 4;
+/// Most made pictures between two real ones (`FRAME_GEN=6`).
+const MAX_MADE: u32 = 5;
 
 /// Closer to its real picture than this a made one is left out.
 const SHORT: Duration = Duration::from_millis(4);
@@ -321,10 +326,12 @@ impl Pace {
         true
     }
 
-    /// For the made one and for the real one that came at `at`.
-    fn dues(&self, at: Instant) -> [Instant; 2] {
-        let made = at + self.delay;
-        [made, made + (self.every / 2).min(Duration::from_millis(140))]
+    /// For the `n - 1` made ones and last the real one that came at `at`:
+    /// even steps of `every / n` from the first made one to the real one.
+    fn dues(&self, at: Instant, n: u32) -> Vec<Instant> {
+        let n = n.clamp(2, MAX_MADE + 1);
+        let step = (self.every / n).min(Duration::from_millis(140));
+        (0..n).map(|k| at + self.delay + step * k).collect()
     }
 
     /// A made one was ready `after` its real one came and took `work`. The
@@ -402,7 +409,7 @@ impl<T> Default for Line<T> {
 impl<T> Line<T> {
     /// A made one goes before its real one, if that has not gone yet.
     fn add(&mut self, due: Due<T>) {
-        let at = if due.made { self.dues.iter().position(|d| d.turn == due.turn) } else { Some(self.dues.len()) };
+        let at = if due.made { self.dues.iter().position(|d| d.turn == due.turn && !d.made) } else { Some(self.dues.len()) };
         match at {
             Some(at) => {
                 self.uses[due.slot] += 1;
@@ -556,7 +563,9 @@ fn make(shared: &Shared, lineup: &Lineup, device: &ID3D12Device, pipes: Pipes, n
         // One that waited for us came earlier: about when it was to be expected.
         let came = pace.last.filter(|_| waited_for_us).map_or(started, |last| (last + pace.every).min(started));
         let goes_on = pace.came(came);
-        let [made_due, real_due] = pace.dues(came);
+        let n = live::int(Id::FrameGen).clamp(2, 6) as u32;
+        let dues = pace.dues(came, n);
+        let real_due = *dues.last().unwrap();
         let makes = goes_on && started + pace.work + SHORT < real_due;
         let from = buffer.mapping().context("picture memory")?;
         // SAFETY: the card has written the rows, and the place is ours until `free`.
@@ -572,11 +581,13 @@ fn make(shared: &Shared, lineup: &Lineup, device: &ID3D12Device, pipes: Pipes, n
         if maker.moved_px > FAST_PX {
             count.fast += 1;
         } else if makes {
-            let made = due(made_due, true, &t.made[slot]);
-            maker.make(0.5, picture.hud)?;
+            for k in 1..n {
+                let made = due(dues[(k - 1) as usize], true, &t.made[slot * MAX_MADE as usize + (k - 1) as usize]);
+                maker.make(k as f32 / n as f32, picture.hud, (k - 1) as usize)?;
+                lineup.change(|l| l.add(made));
+            }
             pace.made(came.elapsed(), started.elapsed());
             count.made(started.elapsed(), &maker.ms);
-            lineup.change(|l| l.add(made));
         } else if goes_on {
             count.slow += 1;
             pace.left_out();
@@ -1036,7 +1047,7 @@ const VIEWS: usize = V_SMOOTH + 5;
 const T_MOTION: usize = 0;
 const T_CHOICE: usize = 1;
 const T_MADE: usize = T_CHOICE + 2;
-const T_PYRAMIDS: usize = T_MADE + SLOTS;
+const T_PYRAMIDS: usize = T_MADE + SLOTS * MAX_MADE as usize;
 const T_STAGES: usize = T_PYRAMIDS + SLOTS * LEVELS;
 const TARGETS: usize = T_STAGES + STAGES;
 
@@ -1094,7 +1105,7 @@ impl Textures {
                 pictures: pictures()?,
                 levels,
                 pyramids: (0..SLOTS).map(|_| pyramid()).collect::<Result<_>>()?,
-                made: pictures()?,
+                made: (0..SLOTS * MAX_MADE as usize).map(|_| texture(device, size, format, READ)).collect::<Result<Vec<_>>>()?,
                 stages: (0..STAGES).map(|n| texture(device, levels[LEVELS - 1 - n], MOTION, READ)).collect::<Result<_>>()?,
                 motion: texture(device, levels[1], MOTION, READ)?,
                 choice: [texture(device, levels[1], CHOICE[0], READ)?, texture(device, levels[1], CHOICE[1], READ)?],
@@ -1374,10 +1385,10 @@ impl Maker {
     }
 
     /// Draws the picture at `t` between the last two.
-    fn make(&mut self, t: f32, hud: [f32; 4]) -> Result<()> {
+    fn make(&mut self, t: f32, hud: [f32; 4], k: usize) -> Result<()> {
         let bench = &self.bench;
         // SAFETY: an open list.
-        self.runner.run(|list| unsafe { bench.record_picture(list, t, hud) })?;
+        self.runner.run(|list| unsafe { bench.record_picture(list, t, hud, k) })?;
         (self.ms[3], self.ms[4]) = (bench.clock.ms(3), bench.clock.ms(4));
         Ok(())
     }
@@ -1449,7 +1460,7 @@ impl Bench {
 
     /// # Safety
     /// `list` is open.
-    unsafe fn record_picture(&self, list: &ID3D12GraphicsCommandList, t: f32, hud: [f32; 4]) {
+    unsafe fn record_picture(&self, list: &ID3D12GraphicsCommandList, t: f32, hud: [f32; 4], k: usize) {
         let x = &self.textures;
         let (w, h) = (x.size.0 as f32, x.size.1 as f32);
         let (mw, mh) = x.levels[1];
@@ -1463,7 +1474,8 @@ impl Bench {
             x.draw(list, (T_CHOICE, &x.choice), x.levels[1], &self.pipes.choose, &constants, views);
             self.clock.note(list, 4);
             let pipe = &self.pipes.warp[usize::from(x.format == DXGI_FORMAT_B8G8R8A8_UNORM)];
-            x.draw(list, (T_MADE + self.now, &x.made[self.now..self.now + 1]), x.size, pipe, &constants, views);
+            let at = self.now * MAX_MADE as usize + k.min(MAX_MADE as usize - 1);
+            x.draw(list, (T_MADE + at, &x.made[at..at + 1]), x.size, pipe, &constants, views);
             self.clock.note(list, 5);
             self.clock.give(list, 3);
         }
@@ -1629,11 +1641,11 @@ mod tests {
         let (mut pace, mut at) = (Pace::new(), Instant::now());
         let ms = |d: Duration| d.as_secs_f32() * 1e3;
         assert!(!pace.came(at));
-        let mut last = pace.dues(at);
+        let mut last = pace.dues(at, 2);
         for n in 0..200 {
             at += Duration::from_millis(34);
             assert!(pace.came(at));
-            let dues = pace.dues(at);
+            let dues = pace.dues(at, 2);
             pace.made(Duration::from_millis(20), Duration::from_millis(18));
             if n > 50 {
                 assert!((ms(dues[0] - last[1]) - 17.0).abs() < 0.5 && (ms(dues[1] - dues[0]) - 17.0).abs() < 0.5);
@@ -1644,7 +1656,7 @@ mod tests {
         assert!((ms(last[1] - at) - 22.0 - 17.0).abs() < 1.0);
         // One slow one moves the next by little.
         pace.made(Duration::from_millis(90), Duration::from_millis(90));
-        assert!(ms(pace.dues(at)[0] - last[0]) <= 2.1);
+        assert!(ms(pace.dues(at, 2)[0] - last[0]) <= 2.1);
     }
 
     /// Soft spots of many sizes, `shift` pixels to the left of where they were.
@@ -1690,8 +1702,8 @@ mod tests {
         let device = no_card();
         let mut maker = Maker::new(&device, false, Pipes::new(&device).unwrap(), size, format).unwrap();
         let picture = |maker: &mut Maker, hud: [f32; 4]| {
-            maker.make(0.5, hud).unwrap();
-            let made = maker.bench.textures.made[maker.bench.now].clone();
+            maker.make(0.5, hud, 0).unwrap();
+            let made = maker.bench.textures.made[maker.bench.now * MAX_MADE as usize].clone();
             rows_of(maker, &made)
         };
         let (old, new, between) = (pattern(size, 0.0), pattern(size, 20.0), pattern(size, 10.0));
