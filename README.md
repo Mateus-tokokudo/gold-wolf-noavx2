@@ -5,27 +5,8 @@
 <p align="center"><b>Runs the Xbox Series build of GTA VI on an AMD RX 580, on native Vulkan.</b><br>
 No DirectX 12 layer, no DXIL, and no mesh shader support needed.</p>
 
-
-
 <p align="center">
 <a href="#download">Download</a> ·
-<a > ## ⚠️ This is a modified fork — Gold Wolf without AVX2
->
-> This fork of [bymsec/gold-wolf](https://github.com/bymsec/gold-wolf) adds a static
-> Ivy Bridge translator (AVX2 → AVX1) so Gold Wolf runs on CPUs **without AVX2**
-> (Ivy Bridge, Xeon E5 v2 and similar) with an AMD RX 580. It also adds frame
-> generation from 2x to 6x with a choice of FSR or MVFG.
->
-> - **Download:** see [Releases](https://github.com/Mateus-tokokudo/gold-wolf-noavx2/releases).
->   The current build is a **pre-release** based on Gold Wolf 0.1.6; the 0.1.6 base
->   and MVFG are not hardware-tested yet.
-> - **Tested on:** Xeon E5-2650 v2 (no AVX2) + RX 580 2048SP 8 GB — 33 minutes
->   without a crash, ~399k instructions translated (previous base).
-> - **Issues:** please report problems with this fork here, not in the official
->   Gold Wolf repository. If you have a CPU with AVX2, use the
->   [official Gold Wolf](https://github.com/bymsec/gold-wolf) instead.
->
-> Everything below is the upstream Gold Wolf README.href="#requirements">Requirements</a> ·
 <a href="#what-works">What works</a> ·
 <a href="#known-issues">Known issues</a> ·
 <a href="#build">Build</a> ·
